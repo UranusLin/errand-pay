@@ -268,6 +268,35 @@ contract AgentVaultCommerceTest is Test {
         assertEq(token.balanceOf(address(escrow)), MAX_PER);
     }
 
+    function test_approve_worksOnExpiredTask() public {
+        bytes32 task2 = keccak256("task-2");
+        address[] memory m = new address[](1);
+        m[0] = merchant;
+        VaultTypes.Intent memory i = VaultTypes.Intent(
+            task2,
+            sessionKey,
+            BUDGET,
+            0,
+            uint64(vm.getBlockTimestamp() + 2 hours),
+            m,
+            MAX_PER,
+            keccak256("constraints")
+        );
+        vm.prank(owner);
+        vault.createTask(i);
+
+        VaultTypes.Cart memory c = _cart(MAX_PER);
+        c.taskId = task2;
+        c.intentHash = vault.intentHashOf(i);
+        uint256 id = _pay(c);
+
+        vm.warp(vm.getBlockTimestamp() + 3 hours); // task expired, approval still within TTL
+        vm.prank(owner);
+        vault.approve(id);
+        assertEq(token.balanceOf(address(escrow)), MAX_PER);
+        assertEq(uint8(escrow.getOrder(_key(c.orderId)).status), uint8(Escrow.Status.Funded));
+    }
+
     function test_approve_strangerReverts() public {
         uint256 id = _pay(_cart(MAX_PER));
         vm.prank(stranger);
