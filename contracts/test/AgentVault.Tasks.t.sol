@@ -496,6 +496,19 @@ contract AgentVaultTasksTest is Test {
         assertEq(token.balanceOf(payee), 3e6);
     }
 
+    function test_closeTask_afterRevoke_unwindsChannels() public {
+        _relayCreate(_defaultIntent());
+        bytes32 id = _open(TASK, 10e6, keccak256("a"));
+        vm.prank(owner);
+        vault.revokeTask(TASK);
+        vm.prank(owner);
+        vault.closeTask(TASK);
+        assertEq(channel.getChannel(id).closeRequestedAt, vm.getBlockTimestamp());
+        vm.warp(vm.getBlockTimestamp() + 900);
+        vault.withdrawChannel(id);
+        assertEq(token.balanceOf(address(vault)), FUNDED);
+    }
+
     function test_closeTask_skipsFinalizedAndRequestedChannels() public {
         _relayCreate(_defaultIntent());
         bytes32 finalizedId = _open(TASK, 2e6, keccak256("a"));
