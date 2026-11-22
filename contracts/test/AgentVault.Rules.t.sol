@@ -33,6 +33,9 @@ contract AgentVaultRulesTest is Test {
     address internal stranger = address(0xCAFE);
     address internal payee = address(0xB0B);
 
+    bytes32 internal constant KAT_DIGEST =
+        0x210d62467f87eb218baad6a4c70d96cc938395588f4da28d7cf8a17af2ef746b;
+
     event RulesUpdated(VaultTypes.Rules rules);
     event PayeeSet(address indexed payee, bool allowed);
 
@@ -226,5 +229,35 @@ contract AgentVaultRulesTest is Test {
         h.spend(100e6);
         assertEq(h.windowStart(), start + 1 days);
         assertEq(h.windowSpent(), 100e6);
+    }
+
+    function test_ownerOpDigest_matchesIndependentComputation() public view {
+        bytes memory data = abi.encodeCall(AgentVault.setPayee, (payee, true));
+        assertEq(
+            vault.getOwnerOpDigest(keccak256(data), 7, 123),
+            Sigs.ownerOpDigest(address(vault), data, 7, 123)
+        );
+    }
+
+    /// @dev Known-answer vector for the Go side: chainId 44005, vault 0x...fA17, owner key 0xA11CE,
+    /// data = setPaused(true), nonce 1, deadline 2000000000.
+    function test_ownerOpDigest_knownAnswer() public {
+        vm.chainId(44005);
+        address vaultAddr = address(0x000000000000000000000000000000000000fA17);
+        deployCodeTo(
+            "AgentVault.sol:AgentVault",
+            abi.encode(
+                vm.addr(0xA11CE),
+                IERC20(address(token)),
+                channel,
+                escrow,
+                VaultTypes.Rules(100e6, 10e6, false)
+            ),
+            vaultAddr
+        );
+        bytes memory data = abi.encodeCall(AgentVault.setPaused, (true));
+        bytes32 digest = AgentVault(vaultAddr).getOwnerOpDigest(keccak256(data), 1, 2000000000);
+        assertEq(digest, Sigs.ownerOpDigest(vaultAddr, data, 1, 2000000000));
+        assertEq(digest, KAT_DIGEST);
     }
 }

@@ -4,7 +4,6 @@ pragma solidity 0.8.28;
 import {Vm} from "forge-std/Vm.sol";
 import {PaymentChannel} from "../../src/PaymentChannel.sol";
 import {AgentVault} from "../../src/AgentVault.sol";
-import {VaultTypes} from "../../src/libraries/VaultTypes.sol";
 import {MockTUSD8} from "../mocks/MockTUSD8.sol";
 
 /// @notice Signature helpers for tests. Output is 65-byte r||s||v.
@@ -38,6 +37,98 @@ library Sigs {
         return abi.encodePacked(r, s, v);
     }
 
+    /// @dev Independent of VaultTypes/AgentVault: literal strings only, so a wrong domain or
+    /// type string in the contract is caught instead of mirrored.
+    function vaultDomainSep(address vault) internal view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                keccak256(
+                    "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+                ),
+                keccak256("AgentVault"),
+                keccak256("1"),
+                block.chainid,
+                vault
+            )
+        );
+    }
+
+    function vaultDigest(address vault, bytes32 structHash) internal view returns (bytes32) {
+        return keccak256(abi.encodePacked("\x19\x01", vaultDomainSep(vault), structHash));
+    }
+
+    function ownerOpDigest(address vault, bytes memory data, uint256 nonce, uint64 deadline)
+        internal
+        view
+        returns (bytes32)
+    {
+        return vaultDigest(
+            vault,
+            keccak256(
+                abi.encode(
+                    keccak256("OwnerOp(bytes32 dataHash,uint256 nonce,uint64 deadline)"),
+                    keccak256(data),
+                    nonce,
+                    deadline
+                )
+            )
+        );
+    }
+
+    function sessionOpDigest(
+        address vault,
+        bytes32 taskId,
+        bytes32 actionHash,
+        uint256 nonce,
+        uint64 deadline
+    ) internal view returns (bytes32) {
+        return vaultDigest(
+            vault,
+            keccak256(
+                abi.encode(
+                    keccak256(
+                        "SessionOp(bytes32 taskId,bytes32 actionHash,uint256 nonce,uint64 deadline)"
+                    ),
+                    taskId,
+                    actionHash,
+                    nonce,
+                    deadline
+                )
+            )
+        );
+    }
+
+    function cartDigest(
+        address vault,
+        bytes32 taskId,
+        bytes32 intentHash,
+        bytes32 orderId,
+        address merchant,
+        uint128 amount,
+        bytes32 itemsHash,
+        uint64 fulfillBy,
+        uint64 expiry
+    ) internal view returns (bytes32) {
+        return vaultDigest(
+            vault,
+            keccak256(
+                abi.encode(
+                    keccak256(
+                        "Cart(bytes32 taskId,bytes32 intentHash,bytes32 orderId,address merchant,uint128 amount,bytes32 itemsHash,uint64 fulfillBy,uint64 expiry)"
+                    ),
+                    taskId,
+                    intentHash,
+                    orderId,
+                    merchant,
+                    amount,
+                    itemsHash,
+                    fulfillBy,
+                    expiry
+                )
+            )
+        );
+    }
+
     function ownerOpSig(
         AgentVault vault,
         uint256 pk,
@@ -45,8 +136,8 @@ library Sigs {
         uint256 nonce,
         uint64 deadline
     ) internal view returns (bytes memory) {
-        bytes32 digest = vault.getOwnerOpDigest(keccak256(data), nonce, deadline);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
+        (uint8 v, bytes32 r, bytes32 s) =
+            vm.sign(pk, ownerOpDigest(address(vault), data, nonce, deadline));
         return abi.encodePacked(r, s, v);
     }
 }
