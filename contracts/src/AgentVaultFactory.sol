@@ -21,6 +21,8 @@ contract AgentVaultFactory {
     event VaultCreated(address indexed owner, address vault);
 
     error VaultExists();
+    error ZeroAddress();
+    error TokenMismatch();
 
     constructor(
         IERC20 token_,
@@ -28,6 +30,11 @@ contract AgentVaultFactory {
         Escrow escrow_,
         VaultTypes.Rules memory defaultRules
     ) {
+        if (
+            address(token_) == address(0) || address(channel_) == address(0)
+                || address(escrow_) == address(0)
+        ) revert ZeroAddress();
+        if (escrow_.token() != token_) revert TokenMismatch();
         token = token_;
         channel = channel_;
         escrow = escrow_;

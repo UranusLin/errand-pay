@@ -138,6 +138,7 @@ contract AgentVault is EIP712, ReentrancyGuard {
     error CartUsed();
     error ApprovalExpired();
     error BadApprovalStatus();
+    error ChannelClosing();
 
     modifier onlyOwnerOrSelf() {
         if (msg.sender != owner && msg.sender != address(this)) revert NotOwner();
@@ -319,7 +320,9 @@ contract AgentVault is EIP712, ReentrancyGuard {
         emit ChannelOpened(a.taskId, channelId, payee, deposit);
     }
 
-    /// @notice Add funds to a channel this task opened.
+    /// @notice Add funds to a channel this task opened. Reverts once a close is pending, so a
+    /// session key cannot undo the owner's `requestCloseChannel`/`closeTask` (a top-up would
+    /// clear the channel's close request).
     /// actionHash = keccak256(abi.encode(topUpChannel.selector, channelId, amount)).
     function topUpChannel(SessionAuth calldata a, bytes32 channelId, uint128 amount)
         external
@@ -329,7 +332,9 @@ contract AgentVault is EIP712, ReentrancyGuard {
             a, keccak256(abi.encode(this.topUpChannel.selector, channelId, amount))
         );
         if (channelTask[channelId] != a.taskId) revert ChannelNotInTask();
-        if (!isPayee[channel.getChannel(channelId).payee]) revert NotAllowedPayee();
+        PaymentChannel.Channel memory ch = channel.getChannel(channelId);
+        if (ch.closeRequestedAt != 0) revert ChannelClosing();
+        if (!isPayee[ch.payee]) revert NotAllowedPayee();
         _charge(t, amount);
 
         token.forceApprove(address(channel), amount);
@@ -460,8 +465,10 @@ contract AgentVault is EIP712, ReentrancyGuard {
 
     function _setRules(VaultTypes.Rules memory r) internal {
         if (r.autoApproveThreshold > r.dailyLimit) revert ThresholdAboveLimit();
+        bool pausedChanged = _rules.paused != r.paused;
         _rules = r;
         emit RulesUpdated(r);
+        if (pausedChanged) emit Paused(r.paused);
     }
 
     function _existing(bytes32 taskId) internal view returns (Task storage t) {
@@ -534,7 +541,8 @@ contract AgentVault is EIP712, ReentrancyGuard {
         emit CartPaid(taskId, orderKey, merchant, orderId, amount);
     }
 
-    /// @dev Rolling 24h window: resets once a full day has elapsed since it opened.
+    /// @dev Fixed 24h window that starts at the first spend after the previous window expired;
+    /// up to ~2x dailyLimit can be spent across a window boundary (see docs/security.md).
     function _spend(uint128 amount) internal {
         if (block.timestamp >= uint256(windowStart) + 1 days) {
             // forge-lint: disable-next-line(unsafe-typecast)

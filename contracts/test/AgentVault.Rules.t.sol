@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import {Test} from "forge-std/Test.sol";
+import {Test, Vm} from "forge-std/Test.sol";
 import {AgentVault} from "../src/AgentVault.sol";
 import {PaymentChannel} from "../src/PaymentChannel.sol";
 import {Escrow} from "../src/Escrow.sol";
@@ -38,6 +38,7 @@ contract AgentVaultRulesTest is Test {
 
     event RulesUpdated(VaultTypes.Rules rules);
     event PayeeSet(address indexed payee, bool allowed);
+    event Paused(bool paused);
 
     function setUp() public {
         vm.warp(1_000_000);
@@ -106,6 +107,44 @@ contract AgentVaultRulesTest is Test {
         assertEq(got.dailyLimit, 50e6);
         assertEq(got.autoApproveThreshold, 5e6);
         assertEq(vault.remainingToday(), 50e6);
+    }
+
+    function test_setRules_emitsPausedWhenFlagChanges() public {
+        VaultTypes.Rules memory r = VaultTypes.Rules(50e6, 5e6, true);
+        vm.expectEmit(address(vault));
+        emit RulesUpdated(r);
+        vm.expectEmit(address(vault));
+        emit Paused(true);
+        vm.prank(owner);
+        vault.setRules(r);
+        assertTrue(vault.rules().paused);
+
+        r.paused = false;
+        vm.expectEmit(address(vault));
+        emit RulesUpdated(r);
+        vm.expectEmit(address(vault));
+        emit Paused(false);
+        vm.prank(owner);
+        vault.setRules(r);
+        assertFalse(vault.rules().paused);
+    }
+
+    function test_setRules_noPausedEventWhenFlagUnchanged() public {
+        vm.recordLogs();
+        vm.prank(owner);
+        vault.setRules(VaultTypes.Rules(50e6, 5e6, false));
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1);
+        assertEq(logs[0].topics[0], RulesUpdated.selector);
+        assertTrue(logs[0].topics[0] != Paused.selector);
+    }
+
+    function test_constructor_pausedRulesEmitPaused() public {
+        vm.expectEmit(false, false, false, true);
+        emit Paused(true);
+        new AgentVault(
+            owner, IERC20(address(token)), channel, escrow, VaultTypes.Rules(1e6, 0, true)
+        );
     }
 
     function test_setRules_thresholdAboveLimitReverts() public {

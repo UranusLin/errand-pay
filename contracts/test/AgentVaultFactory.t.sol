@@ -72,6 +72,39 @@ contract AgentVaultFactoryTest is Test {
         assertTrue(factory.vaultOf(owner) != factory.vaultOf(relayer));
     }
 
+    function test_constructor_zeroTokenReverts() public {
+        vm.expectRevert(AgentVaultFactory.ZeroAddress.selector);
+        new AgentVaultFactory(
+            IERC20(address(0)), channel, escrow, VaultTypes.Rules(5e6, 2e6, false)
+        );
+    }
+
+    function test_constructor_zeroChannelReverts() public {
+        vm.expectRevert(AgentVaultFactory.ZeroAddress.selector);
+        new AgentVaultFactory(
+            IERC20(address(token)),
+            PaymentChannel(address(0)),
+            escrow,
+            VaultTypes.Rules(5e6, 2e6, false)
+        );
+    }
+
+    function test_constructor_zeroEscrowReverts() public {
+        vm.expectRevert(AgentVaultFactory.ZeroAddress.selector);
+        new AgentVaultFactory(
+            IERC20(address(token)), channel, Escrow(address(0)), VaultTypes.Rules(5e6, 2e6, false)
+        );
+    }
+
+    function test_constructor_escrowTokenMismatchReverts() public {
+        MockTUSD8 other = new MockTUSD8(address(this));
+        Escrow otherEscrow = new Escrow(IERC20(address(other)), 600, address(0xA2B));
+        vm.expectRevert(AgentVaultFactory.TokenMismatch.selector);
+        new AgentVaultFactory(
+            IERC20(address(token)), channel, otherEscrow, VaultTypes.Rules(5e6, 2e6, false)
+        );
+    }
+
     function test_createVault_zeroOwnerReverts() public {
         vm.expectRevert(AgentVault.ZeroAddress.selector);
         factory.createVault(address(0));

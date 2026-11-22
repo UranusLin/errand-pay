@@ -18,7 +18,7 @@ jobs:
           submodules: recursive
       - uses: foundry-rs/foundry-toolchain@v1
         with:
-          version: stable
+          version: v1.10.0
       - run: forge fmt --check
       - run: forge lint
       - run: forge build --sizes

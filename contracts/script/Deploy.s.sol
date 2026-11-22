@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Script, console} from "forge-std/Script.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {PaymentChannel} from "../src/PaymentChannel.sol";
 import {Escrow} from "../src/Escrow.sol";
 import {AgentVaultFactory} from "../src/AgentVaultFactory.sol";
@@ -18,7 +19,7 @@ contract Deploy is Script {
         uint256 pk = vm.envUint("DEPLOYER_PK");
         address deployer = vm.addr(pk);
         address arbiter = vm.envOr("ARBITER", deployer);
-        uint64 disputeWindow = uint64(vm.envOr("DISPUTE_WINDOW", uint256(600)));
+        uint64 disputeWindow = SafeCast.toUint64(vm.envOr("DISPUTE_WINDOW", uint256(600)));
 
         vm.startBroadcast(pk);
         PaymentChannel channel = new PaymentChannel();

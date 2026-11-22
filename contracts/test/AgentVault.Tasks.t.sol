@@ -501,6 +501,78 @@ contract AgentVaultTasksTest is Test {
         vault.topUpChannel(a, id, 2e6);
     }
 
+    function test_topUpChannel_afterRequestCloseReverts() public {
+        _relayCreate(_defaultIntent());
+        bytes32 id = _open(TASK, 5e6, keccak256("a"));
+        vm.prank(owner);
+        vault.requestCloseChannel(id);
+        uint64 requestedAt = channel.getChannel(id).closeRequestedAt;
+        assertTrue(requestedAt != 0);
+
+        AgentVault.SessionAuth memory a = _auth(
+            TASK,
+            keccak256(abi.encode(AgentVault.topUpChannel.selector, id, uint128(2e6))),
+            sessionPk
+        );
+        vm.prank(relayer);
+        vm.expectRevert(AgentVault.ChannelClosing.selector);
+        vault.topUpChannel(a, id, 2e6);
+        assertEq(channel.getChannel(id).closeRequestedAt, requestedAt);
+        assertEq(vault.getTask(TASK).spent, 5e6);
+    }
+
+    function test_topUpChannel_afterCloseTaskReverts() public {
+        bytes32 task2 = keccak256("task-2");
+        _relayCreate(_defaultIntent());
+        _relayCreate(_intent(task2, 50e6, 0, uint64(block.timestamp + 1 days)));
+        bytes32 id = _open(TASK, 5e6, keccak256("a"));
+        // closeTask also marks the task closed; the channel check is the one that matters for
+        // a channel the owner asked to close while its task stays live.
+        vm.prank(owner);
+        vault.requestCloseChannel(id);
+        vm.prank(owner);
+        vault.closeTask(TASK);
+        AgentVault.SessionAuth memory a = _auth(
+            TASK,
+            keccak256(abi.encode(AgentVault.topUpChannel.selector, id, uint128(1e6))),
+            sessionPk
+        );
+        vm.prank(relayer);
+        vm.expectRevert(AgentVault.TaskIsClosed.selector);
+        vault.topUpChannel(a, id, 1e6);
+    }
+
+    // ------------------------------------------------------ cross-chain replay
+
+    function test_crossChainReplay_ownerAndSessionOpsRevert() public {
+        _relayCreate(_defaultIntent());
+        uint256 chainBefore = vm.getChainId();
+
+        // Sign both ops under the real chain id (the Sigs helpers read block.chainid).
+        bytes memory data = abi.encodeCall(AgentVault.setPayee, (stranger, true));
+        uint256 n = ++ownerNonce;
+        uint64 dl = uint64(block.timestamp + 1 hours);
+        bytes memory ownerSig = Sigs.ownerOpSig(vault, ownerPk, data, n, dl);
+        AgentVault.SessionAuth memory a = _hotAuth(TASK, 1e6);
+
+        vm.chainId(1);
+        vm.prank(relayer);
+        vm.expectRevert(AgentVault.InvalidSignature.selector);
+        vault.executeOwnerOp(data, n, dl, ownerSig);
+        vm.prank(relayer);
+        vm.expectRevert(AgentVault.InvalidSignature.selector);
+        vault.fundHot(a, 1e6);
+
+        // Back on the signing chain the very same signatures are accepted.
+        vm.chainId(chainBefore);
+        vm.prank(relayer);
+        vault.executeOwnerOp(data, n, dl, ownerSig);
+        assertTrue(vault.isPayee(stranger));
+        vm.prank(relayer);
+        vault.fundHot(a, 1e6);
+        assertEq(token.balanceOf(sessionKey), 1e6);
+    }
+
     // ------------------------------------------------- close / withdraw / e2e
 
     function test_closeTask_requestsCloseOnChannels_thenWithdrawRefundsVault() public {
