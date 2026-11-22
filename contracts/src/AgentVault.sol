@@ -6,6 +6,7 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {PaymentChannel} from "./PaymentChannel.sol";
 import {Escrow} from "./Escrow.sol";
 import {VaultTypes} from "./libraries/VaultTypes.sol";
@@ -54,6 +55,31 @@ contract AgentVault is EIP712, ReentrancyGuard {
     mapping(bytes32 => bytes32[]) private _taskChannels;
     mapping(bytes32 => bytes32) public channelTask;
 
+    enum ApprovalStatus {
+        None,
+        Pending,
+        Approved,
+        Rejected,
+        Expired
+    }
+
+    struct Approval {
+        bytes32 taskId;
+        bytes32 orderId;
+        address merchant;
+        uint128 amount;
+        uint64 fulfillBy;
+        uint64 createdAt;
+        ApprovalStatus status;
+    }
+
+    /// @notice How long an over-threshold cart waits for the owner before it can be expired.
+    uint64 public constant APPROVAL_TTL = 1 days;
+
+    mapping(bytes32 => bool) public usedCart;
+    mapping(uint256 => Approval) private _approvals;
+    uint256 public approvalCount;
+
     event RulesUpdated(VaultTypes.Rules rules);
     event PayeeSet(address indexed payee, bool allowed);
     event Paused(bool paused);
@@ -71,6 +97,21 @@ contract AgentVault is EIP712, ReentrancyGuard {
         bytes32 indexed taskId, bytes32 indexed channelId, address indexed payee, uint128 deposit
     );
     event HotFunded(bytes32 indexed taskId, uint128 amount);
+    event ApprovalRequested(
+        uint256 indexed id,
+        bytes32 indexed taskId,
+        bytes32 orderId,
+        address merchant,
+        uint128 amount
+    );
+    event ApprovalResolved(uint256 indexed id, uint8 status);
+    event CartPaid(
+        bytes32 indexed taskId,
+        bytes32 indexed orderKey,
+        address indexed merchant,
+        bytes32 orderId,
+        uint128 amount
+    );
 
     error NotOwner();
     error NonceUsed();
@@ -91,6 +132,12 @@ contract AgentVault is EIP712, ReentrancyGuard {
     error HotAllowanceExceeded();
     error ChannelNotInTask();
     error TooManyChannels();
+    error IntentMismatch();
+    error OverIntentMax();
+    error CartExpired();
+    error CartUsed();
+    error ApprovalExpired();
+    error BadApprovalStatus();
 
     modifier onlyOwnerOrSelf() {
         if (msg.sender != owner && msg.sender != address(this)) revert NotOwner();
@@ -308,6 +355,93 @@ contract AgentVault is EIP712, ReentrancyGuard {
         channel.withdraw(channelId);
     }
 
+    // ------------------------------------------------------------- commerce
+
+    /// @notice Pay a merchant-signed CartMandate from the task budget. At or under the vault's
+    /// auto-approve threshold the order is funded in Escrow at once (returns 0); above it the
+    /// amount is reserved and an approval is queued for the owner (returns its id).
+    /// actionHash = keccak256(abi.encode(payCart.selector, cartHashOf(cart))).
+    function payCart(
+        SessionAuth calldata a,
+        VaultTypes.Cart calldata cart,
+        bytes calldata merchantSig
+    ) external nonReentrant returns (uint256 approvalId) {
+        bytes32 cartHash = cartHashOf(cart);
+        Task storage t = _useSession(a, keccak256(abi.encode(this.payCart.selector, cartHash)));
+        if (cart.taskId != a.taskId || cart.intentHash != t.intentHash) revert IntentMismatch();
+        if (!taskMerchant[a.taskId][cart.merchant] || !isPayee[cart.merchant]) {
+            revert NotAllowedPayee();
+        }
+        if (cart.amount > t.maxPerPurchase) revert OverIntentMax();
+        // forge-lint: disable-next-line(block-timestamp)
+        if (block.timestamp > cart.expiry) revert CartExpired();
+        (address signer, ECDSA.RecoverError err,) = ECDSA.tryRecover(cartHash, merchantSig);
+        if (err != ECDSA.RecoverError.NoError || signer != cart.merchant) {
+            revert InvalidSignature();
+        }
+        if (usedCart[cartHash]) revert CartUsed();
+        usedCart[cartHash] = true;
+        _charge(t, cart.amount);
+
+        if (cart.amount <= _rules.autoApproveThreshold) {
+            _fundEscrow(a.taskId, cart.orderId, cart.merchant, cart.amount, cart.fulfillBy);
+            return 0;
+        }
+        approvalId = ++approvalCount;
+        _approvals[approvalId] = Approval({
+            taskId: a.taskId,
+            orderId: cart.orderId,
+            merchant: cart.merchant,
+            amount: cart.amount,
+            fulfillBy: cart.fulfillBy,
+            // forge-lint: disable-next-line(unsafe-typecast)
+            createdAt: uint64(block.timestamp), // safe: timestamps fit in uint64
+            status: ApprovalStatus.Pending
+        });
+        emit ApprovalRequested(approvalId, a.taskId, cart.orderId, cart.merchant, cart.amount);
+    }
+
+    /// @notice Fund a queued cart. The amount was already reserved by `payCart`, so this does
+    /// not re-charge, and it works while paused or after the task closed (explicit owner act).
+    function approve(uint256 id) external nonReentrant onlyOwnerOrSelf {
+        Approval storage ap = _pending(id);
+        // forge-lint: disable-next-line(block-timestamp)
+        if (block.timestamp > uint256(ap.createdAt) + APPROVAL_TTL) revert ApprovalExpired();
+        ap.status = ApprovalStatus.Approved;
+        emit ApprovalResolved(id, uint8(ApprovalStatus.Approved));
+        _fundEscrow(ap.taskId, ap.orderId, ap.merchant, ap.amount, ap.fulfillBy);
+    }
+
+    function reject(uint256 id) external onlyOwnerOrSelf {
+        _release(id, _pending(id), ApprovalStatus.Rejected);
+    }
+
+    /// @notice Permissionless: release the reservation of an approval left pending too long.
+    function expireApproval(uint256 id) external {
+        Approval storage ap = _pending(id);
+        // forge-lint: disable-next-line(block-timestamp)
+        if (block.timestamp <= uint256(ap.createdAt) + APPROVAL_TTL) revert BadApprovalStatus();
+        _release(id, ap, ApprovalStatus.Expired);
+    }
+
+    /// @notice Release a fulfilled order to the merchant. Owner only; session keys cannot.
+    function confirmOrder(bytes32 orderKey) external onlyOwnerOrSelf {
+        escrow.confirm(orderKey);
+    }
+
+    function disputeOrder(bytes32 orderKey) external onlyOwnerOrSelf {
+        escrow.dispute(orderKey);
+    }
+
+    function getApproval(uint256 id) external view returns (Approval memory) {
+        return _approvals[id];
+    }
+
+    /// @notice Full EIP-712 digest of a Cart under this vault's domain; the merchant signs it.
+    function cartHashOf(VaultTypes.Cart calldata cart) public view returns (bytes32) {
+        return _hashTypedDataV4(VaultTypes.hashCart(cart));
+    }
+
     // ----------------------------------------------------------- task views
 
     function getTask(bytes32 taskId) external view returns (Task memory) {
@@ -366,6 +500,38 @@ contract AgentVault is EIP712, ReentrancyGuard {
         if (uint256(t.spent) + amount > t.budget) revert BudgetExceeded();
         t.spent += amount;
         _spend(amount);
+    }
+
+    function _pending(uint256 id) internal view returns (Approval storage ap) {
+        ap = _approvals[id];
+        if (ap.status != ApprovalStatus.Pending) revert BadApprovalStatus();
+    }
+
+    /// @dev Undo `payCart`'s reservation. The window share is only returned if the approval
+    /// was created in the current window; an old window's spend has already rolled off.
+    function _release(uint256 id, Approval storage ap, ApprovalStatus status) internal {
+        ap.status = status;
+        uint128 amount = ap.amount;
+        _tasks[ap.taskId].spent -= amount;
+        if (ap.createdAt >= windowStart) {
+            windowSpent = windowSpent > amount ? windowSpent - amount : 0;
+        }
+        emit ApprovalResolved(id, uint8(status));
+    }
+
+    function _fundEscrow(
+        bytes32 taskId,
+        bytes32 orderId,
+        address merchant,
+        uint128 amount,
+        uint64 fulfillBy
+    ) internal returns (bytes32 orderKey) {
+        token.forceApprove(address(escrow), amount);
+        // Callers are nonReentrant and settle their own state first; `_status` here is that
+        // guard. Escrow is immutable and only pulls the approved amount.
+        // forge-lint: disable-next-line(reentrancy-no-eth)
+        orderKey = escrow.createOrder(orderId, merchant, amount, fulfillBy);
+        emit CartPaid(taskId, orderKey, merchant, orderId, amount);
     }
 
     /// @dev Rolling 24h window: resets once a full day has elapsed since it opened.
