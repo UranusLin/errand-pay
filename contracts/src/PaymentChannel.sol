@@ -118,10 +118,14 @@ contract PaymentChannel is EIP712, ReentrancyGuard {
         channelId = _create(payer, payee, token, deposit, salt, authorizedSigner);
         bytes32 nonce = keccak256(abi.encode(payer, payee, token, salt, authorizedSigner));
         uint256 before = IERC20(token).balanceOf(address(this));
+        // The flagged `_status` write is nonReentrant's own exit reset; credit state is final and
+        // `_verifyReceived` reverts the whole call unless exactly the amount arrived.
+        // forge-lint: disable-start(reentrancy-no-eth)
         IEIP3009(token)
             .receiveWithAuthorization(
                 payer, address(this), deposit, validAfter, validBefore, nonce, signature
             );
+        // forge-lint: disable-end(reentrancy-no-eth)
         _verifyReceived(token, before, deposit);
     }
 
@@ -169,10 +173,14 @@ contract PaymentChannel is EIP712, ReentrancyGuard {
         bytes32 nonce = keccak256(abi.encode(channelId, additionalDeposit, payer, topUpSalt));
         address token = ch.token;
         uint256 before = IERC20(token).balanceOf(address(this));
+        // The flagged `_status` write is nonReentrant's own exit reset; credit state is final and
+        // `_verifyReceived` reverts the whole call unless exactly the amount arrived.
+        // forge-lint: disable-start(reentrancy-no-eth)
         IEIP3009(token)
             .receiveWithAuthorization(
                 payer, address(this), additionalDeposit, validAfter, validBefore, nonce, signature
             );
+        // forge-lint: disable-end(reentrancy-no-eth)
         _verifyReceived(token, before, additionalDeposit);
     }
 

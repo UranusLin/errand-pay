@@ -198,9 +198,16 @@ contract VaultHandler is Test {
         } catch {}
     }
 
+    /// @dev Lets the approval's TTL lapse (if it has not already), then expires it. The warp
+    /// can cross a daily-window boundary, which exercises `_release`'s window check.
     function expireApproval(uint256 seed) external {
         if (_approvalIds.length == 0) return;
         uint256 id = _approvalIds[seed % _approvalIds.length];
+        AgentVault.Approval memory ap = vault.getApproval(id);
+        uint256 lapse = uint256(ap.createdAt) + vault.APPROVAL_TTL() + 1;
+        if (ap.status == AgentVault.ApprovalStatus.Pending && block.timestamp < lapse) {
+            vm.warp(lapse);
+        }
         try vault.expireApproval(id) {
             ok["expireApproval"]++;
         } catch {}

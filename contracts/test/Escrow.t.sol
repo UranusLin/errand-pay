@@ -56,7 +56,7 @@ contract EscrowTest is Test {
         _create();
         vm.prank(merchant);
         esc.markFulfilled(KEY, PROOF);
-        at = uint64(block.timestamp);
+        at = uint64(vm.getBlockTimestamp());
     }
 
     function test_happyPath_confirm() public {

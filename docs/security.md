@@ -21,7 +21,7 @@ A leaked key can only use its own task, and only until it expires or the owner r
 - move hot allowance to its own address with `fundHot`. Those funds belong to whoever holds the key;
 - submit merchant-signed carts that match the task's intent.
 
-It cannot confirm or dispute escrow orders, approve its own over-threshold carts, change rules or payees, withdraw, or act for another task. Every session op is EIP-712 signed with a per-key nonce and a deadline, and the domain includes the chain id and the vault address. A cross-chain replay test checks that ops signed for 44005 revert with `InvalidSignature` on another chain.
+It cannot confirm or dispute escrow orders, approve its own over-threshold carts, change rules or payees, withdraw, or act for another task. Every session op is EIP-712 signed with a per-key nonce and a deadline, and the domain includes the chain id and the vault address. A cross-chain replay test checks that ops signed under one chain id revert with `InvalidSignature` on another.
 
 Owner responses: `revokeTask` stops the key at once, `closeTask` also starts the payer exit on every live channel of the task, `requestCloseChannel` closes a single channel, and `setPaused` / `setRules(paused)` blocks all session ops on the vault.
 

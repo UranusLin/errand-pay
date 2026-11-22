@@ -198,7 +198,7 @@ contract AgentVaultRulesTest is Test {
 
     function test_executeOwnerOp_expiredReverts() public {
         bytes memory data = abi.encodeCall(AgentVault.setPayee, (payee, true));
-        uint64 dl = uint64(block.timestamp + 100);
+        uint64 dl = uint64(vm.getBlockTimestamp() + 100);
         bytes memory sig = Sigs.ownerOpSig(vault, ownerPk, data, 1, dl);
         vm.warp(dl + 1);
         vm.expectRevert(AgentVault.Expired.selector);
