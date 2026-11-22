@@ -46,6 +46,9 @@ contract AgentVault is EIP712, ReentrancyGuard {
         bytes signature;
     }
 
+    /// @dev Bounds `closeTask`'s loop so a leaked session key cannot make it run out of gas.
+    uint256 public constant MAX_CHANNELS_PER_TASK = 16;
+
     mapping(bytes32 => Task) private _tasks;
     mapping(bytes32 => mapping(address => bool)) public taskMerchant;
     mapping(bytes32 => bytes32[]) private _taskChannels;
@@ -87,6 +90,7 @@ contract AgentVault is EIP712, ReentrancyGuard {
     error BudgetExceeded();
     error HotAllowanceExceeded();
     error ChannelNotInTask();
+    error TooManyChannels();
 
     modifier onlyOwnerOrSelf() {
         if (msg.sender != owner && msg.sender != address(this)) revert NotOwner();
@@ -239,6 +243,13 @@ contract AgentVault is EIP712, ReentrancyGuard {
         }
     }
 
+    /// @notice Start the payer exit on a single vault channel, independent of `closeTask`.
+    /// Already-requested channels are a no-op; finalized ones revert in the channel.
+    function requestCloseChannel(bytes32 channelId) external onlyOwnerOrSelf {
+        if (channelTask[channelId] == bytes32(0)) revert ChannelNotInTask();
+        channel.requestClose(channelId);
+    }
+
     // ---------------------------------------------------------- session ops
 
     /// @notice Open an MPP channel to an allowlisted payee, funded from the task budget.
@@ -251,6 +262,7 @@ contract AgentVault is EIP712, ReentrancyGuard {
         Task storage t =
             _useSession(a, keccak256(abi.encode(this.openChannel.selector, payee, deposit, salt)));
         if (!isPayee[payee]) revert NotAllowedPayee();
+        if (_taskChannels[a.taskId].length >= MAX_CHANNELS_PER_TASK) revert TooManyChannels();
         _charge(t, deposit);
 
         token.forceApprove(address(channel), deposit);
@@ -270,6 +282,7 @@ contract AgentVault is EIP712, ReentrancyGuard {
             a, keccak256(abi.encode(this.topUpChannel.selector, channelId, amount))
         );
         if (channelTask[channelId] != a.taskId) revert ChannelNotInTask();
+        if (!isPayee[channel.getChannel(channelId).payee]) revert NotAllowedPayee();
         _charge(t, amount);
 
         token.forceApprove(address(channel), amount);

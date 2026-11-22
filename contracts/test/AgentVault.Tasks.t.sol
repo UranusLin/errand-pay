@@ -262,6 +262,21 @@ contract AgentVaultTasksTest is Test {
         assertEq(token.allowance(address(vault), address(channel)), 0);
     }
 
+    function test_openChannel_capReverts() public {
+        _relayCreate(_intent(TASK, 50e6, 0, uint64(block.timestamp + 1 days)));
+        uint256 cap = vault.MAX_CHANNELS_PER_TASK();
+        assertEq(cap, 16);
+        for (uint256 k = 0; k < cap; ++k) {
+            _open(TASK, 1, bytes32(k + 1));
+        }
+        assertEq(vault.taskChannels(TASK).length, 16);
+        bytes32 salt = bytes32(cap + 1);
+        AgentVault.SessionAuth memory a = _auth(TASK, _openHash(payee, 1, salt), sessionPk);
+        vm.prank(relayer);
+        vm.expectRevert(AgentVault.TooManyChannels.selector);
+        vault.openChannel(a, payee, 1, salt);
+    }
+
     function test_openChannel_payeeNotAllowedReverts() public {
         _relayCreate(_defaultIntent());
         bytes32 salt = keccak256("s1");
@@ -456,6 +471,21 @@ contract AgentVaultTasksTest is Test {
         assertEq(token.balanceOf(address(vault)), FUNDED - 7e6);
     }
 
+    function test_topUpChannel_payeeRemovedReverts() public {
+        _relayCreate(_defaultIntent());
+        bytes32 id = _open(TASK, 5e6, keccak256("a"));
+        vm.prank(owner);
+        vault.setPayee(payee, false);
+        AgentVault.SessionAuth memory a = _auth(
+            TASK,
+            keccak256(abi.encode(AgentVault.topUpChannel.selector, id, uint128(2e6))),
+            sessionPk
+        );
+        vm.prank(relayer);
+        vm.expectRevert(AgentVault.NotAllowedPayee.selector);
+        vault.topUpChannel(a, id, 2e6);
+    }
+
     function test_topUpChannel_wrongTaskReverts() public {
         bytes32 task2 = keccak256("task-2");
         _relayCreate(_defaultIntent());
@@ -507,6 +537,43 @@ contract AgentVaultTasksTest is Test {
         vm.warp(vm.getBlockTimestamp() + 900);
         vault.withdrawChannel(id);
         assertEq(token.balanceOf(address(vault)), FUNDED);
+    }
+
+    function test_requestCloseChannel_ownerOnly_thenWithdraw() public {
+        _relayCreate(_defaultIntent());
+        bytes32 id = _open(TASK, 10e6, keccak256("a"));
+
+        vm.prank(stranger);
+        vm.expectRevert(AgentVault.NotOwner.selector);
+        vault.requestCloseChannel(id);
+
+        vm.prank(owner);
+        vm.expectRevert(AgentVault.ChannelNotInTask.selector);
+        vault.requestCloseChannel(keccak256("nope"));
+
+        // Relayed owner op works too; task stays open.
+        bytes memory data = abi.encodeCall(AgentVault.requestCloseChannel, (id));
+        uint64 dl = uint64(vm.getBlockTimestamp() + 1 hours);
+        bytes memory sig = Sigs.ownerOpSig(vault, ownerPk, data, 55, dl);
+        vm.prank(relayer);
+        vault.executeOwnerOp(data, 55, dl, sig);
+        uint256 t0 = vm.getBlockTimestamp();
+        assertEq(channel.getChannel(id).closeRequestedAt, t0);
+        assertFalse(vault.getTask(TASK).closed);
+
+        // Second request is a no-op (timestamp unchanged).
+        vm.warp(t0 + 10);
+        vm.prank(owner);
+        vault.requestCloseChannel(id);
+        assertEq(channel.getChannel(id).closeRequestedAt, t0);
+
+        vm.warp(t0 + 900);
+        vault.withdrawChannel(id);
+        assertEq(token.balanceOf(address(vault)), FUNDED);
+
+        vm.prank(owner);
+        vm.expectRevert(PaymentChannel.ChannelFinalized.selector);
+        vault.requestCloseChannel(id);
     }
 
     function test_closeTask_skipsFinalizedAndRequestedChannels() public {
