@@ -37,6 +37,25 @@ library Sigs {
         return abi.encodePacked(r, s, v);
     }
 
+    /// @dev Same as `eip3009Sig` but for any token: takes its domain separator directly, so it
+    /// can sign for the real tUSD8 on a fork.
+    function eip3009SigFor(
+        bytes32 domainSeparator,
+        uint256 pk,
+        bytes32 typehash,
+        address from,
+        address to,
+        uint256 value,
+        uint256 va,
+        uint256 vb,
+        bytes32 nonce
+    ) internal pure returns (bytes memory) {
+        bytes32 structHash = keccak256(abi.encode(typehash, from, to, value, va, vb, nonce));
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
+        return abi.encodePacked(r, s, v);
+    }
+
     /// @dev Independent of VaultTypes/AgentVault: literal strings only, so a wrong domain or
     /// type string in the contract is caught instead of mirrored.
     function vaultDomainSep(address vault) internal view returns (bytes32) {

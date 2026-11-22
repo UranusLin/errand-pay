@@ -2,5 +2,6 @@ contracts/out
 contracts/cache
 contracts/broadcast
 .env*
+!.env.example
 .superpowers/
 .DS_Store

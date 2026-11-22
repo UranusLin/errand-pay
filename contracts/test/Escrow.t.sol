@@ -213,6 +213,11 @@ contract EscrowTest is Test {
         esc.createOrder(ID, merchant, AMOUNT, fulfillBy);
     }
 
+    function test_constructor_zeroDisputeWindowReverts() public {
+        vm.expectRevert(Escrow.BadDeadline.selector);
+        new Escrow(IERC20(address(token)), 0, arbiter);
+    }
+
     function test_createOrder_badInputs() public {
         vm.startPrank(buyer);
         vm.expectRevert(Escrow.BadDeadline.selector);

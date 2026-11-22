@@ -33,7 +33,9 @@ tasks:
       - forge test --match-path 'test/fork/*' --fork-url aevum -vvv
 
   contracts:deploy:
-    desc: Deploy contracts to Aevum (requires .env with DEPLOYER_PRIVATE_KEY)
+    desc: Deploy contracts to Aevum (reads contracts/.env - DEPLOYER_PK, ARBITER, DISPUTE_WINDOW)
     dir: contracts
     cmds:
-      - forge script script/Deploy.s.sol --rpc-url aevum --broadcast
+      - |
+        set -a && . ./.env && set +a
+        forge script script/Deploy.s.sol --rpc-url aevum --broadcast --verify --verifier blockscout --verifier-url https://explorer-test.qday.info/api/

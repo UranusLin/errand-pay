@@ -66,6 +66,7 @@ contract Escrow is ReentrancyGuard {
 
     constructor(IERC20 token_, uint64 disputeWindow_, address arbiter_) {
         if (address(token_) == address(0) || arbiter_ == address(0)) revert ZeroAddress();
+        if (disputeWindow_ == 0) revert BadDeadline();
         token = token_;
         disputeWindow = disputeWindow_;
         arbiter = arbiter_;
