@@ -1,0 +1,5 @@
+pre-commit:
+  commands:
+    contracts-fmt:
+      glob: "contracts/**/*.sol"
+      run: cd contracts && forge fmt --check

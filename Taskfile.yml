@@ -1,0 +1,39 @@
+version: "3"
+
+tasks:
+  contracts:build:
+    desc: Build contracts
+    dir: contracts
+    cmds:
+      - forge build --sizes
+
+  contracts:test:
+    desc: Run unit tests (excludes fork tests)
+    dir: contracts
+    cmds:
+      - forge test --no-match-path 'test/fork/*' -vvv
+
+  contracts:fmt:
+    desc: Format Solidity sources
+    dir: contracts
+    cmds:
+      - forge fmt
+
+  contracts:lint:
+    desc: Lint and check formatting
+    dir: contracts
+    cmds:
+      - forge lint
+      - forge fmt --check
+
+  contracts:fork-test:
+    desc: Run fork tests against QDay Aevum testnet
+    dir: contracts
+    cmds:
+      - forge test --match-path 'test/fork/*' --fork-url aevum -vvv
+
+  contracts:deploy:
+    desc: Deploy contracts to Aevum (requires .env with DEPLOYER_PRIVATE_KEY)
+    dir: contracts
+    cmds:
+      - forge script script/Deploy.s.sol --rpc-url aevum --broadcast
