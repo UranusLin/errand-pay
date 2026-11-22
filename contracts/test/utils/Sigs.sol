@@ -98,6 +98,47 @@ library Sigs {
         );
     }
 
+    /// @dev Independent Intent struct hash: literal type string and a manual loop over the
+    /// merchants (each left-padded to 32 bytes), not abi.encodePacked(address[]).
+    function intentStructHash(
+        bytes32 taskId,
+        address sessionKey,
+        uint128 budget,
+        uint128 hotAllowance,
+        uint64 expiry,
+        address[] memory merchants,
+        uint128 maxPerPurchase,
+        bytes32 constraintsHash
+    ) internal pure returns (bytes32) {
+        bytes memory packed;
+        for (uint256 k = 0; k < merchants.length; k++) {
+            packed = bytes.concat(packed, bytes32(uint256(uint160(merchants[k]))));
+        }
+        return keccak256(
+            abi.encode(
+                keccak256(
+                    "Intent(bytes32 taskId,address sessionKey,uint128 budget,uint128 hotAllowance,uint64 expiry,address[] merchants,uint128 maxPerPurchase,bytes32 constraintsHash)"
+                ),
+                taskId,
+                sessionKey,
+                budget,
+                hotAllowance,
+                expiry,
+                keccak256(packed),
+                maxPerPurchase,
+                constraintsHash
+            )
+        );
+    }
+
+    function intentDigest(address vault, bytes32 intentStructHash_)
+        internal
+        view
+        returns (bytes32)
+    {
+        return vaultDigest(vault, intentStructHash_);
+    }
+
     function cartDigest(
         address vault,
         bytes32 taskId,
