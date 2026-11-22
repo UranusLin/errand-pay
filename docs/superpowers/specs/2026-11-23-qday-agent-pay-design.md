@@ -78,7 +78,7 @@ Wallet
 **AgentVault** (one per owner; factory for deployment)
 
 - Holds tUSD8. Owner = user EOA.
-- Rules: merchant/payee allowlist, daily limit (rolling 24h), auto-approve threshold, global pause, per-task budget.
+- Rules: merchant/payee allowlist, daily limit (fixed 24h window from first spend; see docs/security.md), auto-approve threshold, global pause, per-task budget.
 - **Tasks**: owner (or owner-signed EIP-712 message relayed) creates a task `{taskId, sessionKey, budget, expiry, hotAllowance, intentHash}`. Session key can only act within the task; owner can revoke; on close/expiry, unspent returns to the vault balance.
 - Session-key actions are EIP-712 signed by the session key and **submitted by the relayer** (agent holds no gas):
   - `openChannel(task, payee, deposit)` → funds a PaymentChannel with `authorizedSigner = sessionKey`.
