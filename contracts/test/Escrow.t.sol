@@ -21,18 +21,20 @@ contract EscrowTest is Test {
     uint128 internal constant AMOUNT = 10e6;
     uint64 internal constant WINDOW = 600;
     uint64 internal fulfillBy;
+    bytes32 internal KEY;
 
     event OrderCreated(
-        bytes32 indexed orderId,
+        bytes32 indexed orderKey,
         address indexed buyer,
         address indexed merchant,
+        bytes32 orderId,
         uint128 amount,
         uint64 fulfillBy
     );
-    event OrderFulfilled(bytes32 indexed orderId, bytes32 proofHash);
-    event OrderReleased(bytes32 indexed orderId);
-    event OrderDisputed(bytes32 indexed orderId);
-    event OrderRefunded(bytes32 indexed orderId);
+    event OrderFulfilled(bytes32 indexed orderKey, bytes32 proofHash);
+    event OrderReleased(bytes32 indexed orderKey);
+    event OrderDisputed(bytes32 indexed orderKey);
+    event OrderRefunded(bytes32 indexed orderKey);
 
     function setUp() public {
         vm.warp(1_000_000);
@@ -42,6 +44,7 @@ contract EscrowTest is Test {
         vm.prank(buyer);
         token.approve(address(esc), type(uint256).max);
         fulfillBy = uint64(block.timestamp + 1 days);
+        KEY = esc.orderKeyOf(buyer, ID);
     }
 
     function _create() internal {
@@ -52,32 +55,33 @@ contract EscrowTest is Test {
     function _fulfill() internal returns (uint64 at) {
         _create();
         vm.prank(merchant);
-        esc.markFulfilled(ID, PROOF);
+        esc.markFulfilled(KEY, PROOF);
         at = uint64(block.timestamp);
     }
 
     function test_happyPath_confirm() public {
         vm.expectEmit(true, true, true, true, address(esc));
-        emit OrderCreated(ID, buyer, merchant, AMOUNT, fulfillBy);
+        emit OrderCreated(KEY, buyer, merchant, ID, AMOUNT, fulfillBy);
         _create();
         assertEq(token.balanceOf(address(esc)), AMOUNT);
         assertEq(token.balanceOf(buyer), 90e6);
 
         vm.expectEmit(true, false, false, true, address(esc));
-        emit OrderFulfilled(ID, PROOF);
+        emit OrderFulfilled(KEY, PROOF);
         vm.prank(merchant);
-        esc.markFulfilled(ID, PROOF);
+        esc.markFulfilled(KEY, PROOF);
 
         vm.expectEmit(true, false, false, false, address(esc));
-        emit OrderReleased(ID);
+        emit OrderReleased(KEY);
         vm.prank(buyer);
-        esc.confirm(ID);
+        esc.confirm(KEY);
 
         assertEq(token.balanceOf(merchant), AMOUNT);
         assertEq(token.balanceOf(address(esc)), 0);
-        Escrow.Order memory o = esc.getOrder(ID);
+        Escrow.Order memory o = esc.getOrder(KEY);
         assertEq(uint8(o.status), uint8(Escrow.Status.Released));
         assertEq(o.proofHash, PROOF);
+        assertEq(o.orderId, ID);
         assertEq(o.buyer, buyer);
         assertEq(o.merchant, merchant);
         assertEq(o.amount, AMOUNT);
@@ -88,13 +92,13 @@ contract EscrowTest is Test {
         vm.warp(at + WINDOW - 1);
         vm.prank(stranger);
         vm.expectRevert(Escrow.WindowOpen.selector);
-        esc.release(ID);
+        esc.release(KEY);
 
         vm.warp(at + WINDOW);
         vm.expectEmit(true, false, false, false, address(esc));
-        emit OrderReleased(ID);
+        emit OrderReleased(KEY);
         vm.prank(stranger);
-        esc.release(ID);
+        esc.release(KEY);
         assertEq(token.balanceOf(merchant), AMOUNT);
     }
 
@@ -102,59 +106,60 @@ contract EscrowTest is Test {
         _create();
         vm.warp(fulfillBy);
         vm.prank(merchant);
-        esc.markFulfilled(ID, PROOF);
+        esc.markFulfilled(KEY, PROOF);
 
         bytes32 id2 = keccak256("order-2");
+        bytes32 key2 = esc.orderKeyOf(buyer, id2);
         vm.prank(buyer);
         esc.createOrder(id2, merchant, AMOUNT, fulfillBy + 100);
         vm.warp(fulfillBy + 101);
         vm.prank(merchant);
         vm.expectRevert(Escrow.DeadlinePassed.selector);
-        esc.markFulfilled(id2, PROOF);
+        esc.markFulfilled(key2, PROOF);
     }
 
     function test_refund_afterDeadlineWhenUnfulfilled() public {
         _create();
         vm.warp(fulfillBy);
         vm.expectRevert(Escrow.DeadlineNotPassed.selector);
-        esc.refund(ID);
+        esc.refund(KEY);
 
         vm.warp(fulfillBy + 1);
         vm.expectEmit(true, false, false, false, address(esc));
-        emit OrderRefunded(ID);
+        emit OrderRefunded(KEY);
         vm.prank(stranger);
-        esc.refund(ID);
+        esc.refund(KEY);
         assertEq(token.balanceOf(buyer), 100e6);
-        assertEq(uint8(esc.getOrder(ID).status), uint8(Escrow.Status.Refunded));
+        assertEq(uint8(esc.getOrder(KEY).status), uint8(Escrow.Status.Refunded));
     }
 
     function test_dispute_thenArbiterRefunds() public {
         _fulfill();
         vm.expectEmit(true, false, false, false, address(esc));
-        emit OrderDisputed(ID);
+        emit OrderDisputed(KEY);
         vm.prank(buyer);
-        esc.dispute(ID);
-        assertEq(uint8(esc.getOrder(ID).status), uint8(Escrow.Status.Disputed));
+        esc.dispute(KEY);
+        assertEq(uint8(esc.getOrder(KEY).status), uint8(Escrow.Status.Disputed));
 
         vm.prank(arbiter);
-        esc.resolve(ID, true);
+        esc.resolve(KEY, true);
         assertEq(token.balanceOf(buyer), 100e6);
         assertEq(token.balanceOf(address(esc)), 0);
-        assertEq(uint8(esc.getOrder(ID).status), uint8(Escrow.Status.Refunded));
+        assertEq(uint8(esc.getOrder(KEY).status), uint8(Escrow.Status.Refunded));
     }
 
     function test_dispute_thenArbiterPaysMerchant() public {
         _fulfill();
         vm.prank(buyer);
-        esc.dispute(ID);
+        esc.dispute(KEY);
         vm.prank(arbiter);
-        esc.resolve(ID, false);
+        esc.resolve(KEY, false);
         assertEq(token.balanceOf(merchant), AMOUNT);
-        assertEq(uint8(esc.getOrder(ID).status), uint8(Escrow.Status.Released));
+        assertEq(uint8(esc.getOrder(KEY).status), uint8(Escrow.Status.Released));
         // terminal
         vm.prank(arbiter);
         vm.expectRevert(Escrow.BadStatus.selector);
-        esc.resolve(ID, true);
+        esc.resolve(KEY, true);
     }
 
     function test_dispute_afterWindowReverts() public {
@@ -162,34 +167,35 @@ contract EscrowTest is Test {
         vm.warp(at + WINDOW);
         vm.prank(buyer);
         vm.expectRevert(Escrow.WindowClosed.selector);
-        esc.dispute(ID);
+        esc.dispute(KEY);
         // last second still ok on a fresh order
         bytes32 id2 = keccak256("order-2");
+        bytes32 key2 = esc.orderKeyOf(buyer, id2);
         vm.prank(buyer);
         esc.createOrder(id2, merchant, AMOUNT, fulfillBy);
         vm.prank(merchant);
-        esc.markFulfilled(id2, PROOF);
+        esc.markFulfilled(key2, PROOF);
         vm.warp(block.timestamp + WINDOW - 1);
         vm.prank(buyer);
-        esc.dispute(id2);
+        esc.dispute(key2);
     }
 
     function test_cancel_byMerchantRefunds() public {
         _create();
         vm.expectEmit(true, false, false, false, address(esc));
-        emit OrderRefunded(ID);
+        emit OrderRefunded(KEY);
         vm.prank(merchant);
-        esc.cancel(ID);
+        esc.cancel(KEY);
         assertEq(token.balanceOf(buyer), 100e6);
-        assertEq(uint8(esc.getOrder(ID).status), uint8(Escrow.Status.Refunded));
+        assertEq(uint8(esc.getOrder(KEY).status), uint8(Escrow.Status.Refunded));
     }
 
     function test_cancel_fromDisputedRefunds() public {
         _fulfill();
         vm.prank(buyer);
-        esc.dispute(ID);
+        esc.dispute(KEY);
         vm.prank(merchant);
-        esc.cancel(ID);
+        esc.cancel(KEY);
         assertEq(token.balanceOf(buyer), 100e6);
     }
 
@@ -197,7 +203,7 @@ contract EscrowTest is Test {
         _fulfill();
         vm.prank(merchant);
         vm.expectRevert(Escrow.BadStatus.selector);
-        esc.cancel(ID);
+        esc.cancel(KEY);
     }
 
     function test_duplicateOrderIdReverts() public {
@@ -221,47 +227,48 @@ contract EscrowTest is Test {
     function test_onlyRolesEnforced() public {
         _create();
         vm.prank(merchant);
-        esc.markFulfilled(ID, PROOF);
+        esc.markFulfilled(KEY, PROOF);
 
         vm.prank(stranger);
         vm.expectRevert(Escrow.NotBuyer.selector);
-        esc.confirm(ID);
+        esc.confirm(KEY);
         vm.prank(stranger);
         vm.expectRevert(Escrow.NotBuyer.selector);
-        esc.dispute(ID);
+        esc.dispute(KEY);
 
         bytes32 id2 = keccak256("order-2");
+        bytes32 key2 = esc.orderKeyOf(buyer, id2);
         vm.prank(buyer);
         esc.createOrder(id2, merchant, AMOUNT, fulfillBy);
         vm.prank(stranger);
         vm.expectRevert(Escrow.NotMerchant.selector);
-        esc.markFulfilled(id2, PROOF);
+        esc.markFulfilled(key2, PROOF);
         vm.prank(stranger);
         vm.expectRevert(Escrow.NotMerchant.selector);
-        esc.cancel(id2);
+        esc.cancel(key2);
 
         vm.prank(buyer);
-        esc.dispute(ID);
+        esc.dispute(KEY);
         vm.prank(stranger);
         vm.expectRevert(Escrow.NotArbiter.selector);
-        esc.resolve(ID, true);
+        esc.resolve(KEY, true);
     }
 
     function test_badStatusTransitions() public {
         vm.expectRevert(Escrow.BadStatus.selector);
-        esc.release(ID);
+        esc.release(KEY);
         _create();
         vm.prank(buyer);
         vm.expectRevert(Escrow.BadStatus.selector);
-        esc.confirm(ID);
+        esc.confirm(KEY);
         vm.prank(merchant);
-        esc.markFulfilled(ID, PROOF);
+        esc.markFulfilled(KEY, PROOF);
         vm.prank(merchant);
         vm.expectRevert(Escrow.BadStatus.selector);
-        esc.markFulfilled(ID, PROOF);
+        esc.markFulfilled(KEY, PROOF);
         vm.warp(fulfillBy + 1);
         vm.expectRevert(Escrow.BadStatus.selector);
-        esc.refund(ID); // fulfilled orders cannot be refunded by deadline
+        esc.refund(KEY); // fulfilled orders cannot be refunded by deadline
     }
 
     function test_createOrder_feeTokenReverts() public {
@@ -281,5 +288,20 @@ contract EscrowTest is Test {
         vm.prank(buyer);
         vm.expectRevert(Escrow.DepositNotReceived.selector);
         e.createOrder(ID, merchant, AMOUNT, fulfillBy);
+    }
+
+    function test_sameOrderIdDifferentBuyers_independent() public {
+        token.mint(stranger, 10);
+        vm.startPrank(stranger);
+        token.approve(address(esc), type(uint256).max);
+        bytes32 atkKey = esc.createOrder(ID, stranger, 1, fulfillBy);
+        esc.cancel(atkKey);
+        vm.stopPrank();
+        assertTrue(atkKey != KEY);
+
+        _create(); // victim's same orderId still works
+        assertEq(esc.getOrder(KEY).buyer, buyer);
+        assertEq(uint8(esc.getOrder(KEY).status), uint8(Escrow.Status.Funded));
+        assertEq(uint8(esc.getOrder(atkKey).status), uint8(Escrow.Status.Refunded));
     }
 }
