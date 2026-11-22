@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {PaymentChannel} from "../src/PaymentChannel.sol";
 import {MockTUSD8} from "./mocks/MockTUSD8.sol";
+import {PhantomToken, NoopAuthToken, FeeToken} from "./mocks/BadTokens.sol";
 import {Sigs} from "./utils/Sigs.sol";
 
 /// @dev Minimal ERC-1271 wallet: valid iff the signature is the 65-byte sig of `owner`.
@@ -370,5 +371,43 @@ contract PaymentChannelTest is Test {
         vm.prank(payee);
         pc.settle(id, 2e6, sig);
         assertEq(token.balanceOf(payee), 2e6);
+    }
+
+    function test_openWithAuthorization_noopAuthReverts() public {
+        NoopAuthToken bad = new NoopAuthToken();
+        vm.prank(relayer);
+        vm.expectRevert(PaymentChannel.DepositNotReceived.selector);
+        pc.openWithAuthorization(
+            payer, payee, address(bad), DEPOSIT, SALT, signer, 0, block.timestamp + 1 hours, ""
+        );
+    }
+
+    function test_open_phantomTokenReverts() public {
+        PhantomToken bad = new PhantomToken();
+        vm.prank(payer);
+        vm.expectRevert(PaymentChannel.DepositNotReceived.selector);
+        pc.open(payee, address(bad), DEPOSIT, SALT, signer);
+    }
+
+    function test_topUpWithAuthorization_noopAuthReverts() public {
+        NoopAuthToken bad = new NoopAuthToken();
+        bad.mint(payer, 100e6);
+        vm.startPrank(payer);
+        bad.approve(address(pc), type(uint256).max);
+        bytes32 id = pc.open(payee, address(bad), DEPOSIT, SALT, signer);
+        vm.stopPrank();
+        vm.prank(relayer);
+        vm.expectRevert(PaymentChannel.DepositNotReceived.selector);
+        pc.topUpWithAuthorization(id, 1e6, bytes32(0), 0, block.timestamp + 1 hours, "");
+    }
+
+    function test_open_feeOnTransferReverts() public {
+        FeeToken fee = new FeeToken();
+        fee.mint(payer, 100e6);
+        vm.startPrank(payer);
+        fee.approve(address(pc), type(uint256).max);
+        vm.expectRevert(PaymentChannel.DepositNotReceived.selector);
+        pc.open(payee, address(fee), DEPOSIT, SALT, signer);
+        vm.stopPrank();
     }
 }

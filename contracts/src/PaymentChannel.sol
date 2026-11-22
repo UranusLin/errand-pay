@@ -55,6 +55,7 @@ contract PaymentChannel is EIP712, ReentrancyGuard {
     error GraceNotElapsed();
     error CloseNotRequested();
     error ZeroDeposit();
+    error DepositNotReceived();
 
     constructor() EIP712("EVM Payment Channel", "1") {}
 
@@ -97,7 +98,7 @@ contract PaymentChannel is EIP712, ReentrancyGuard {
         address authorizedSigner
     ) external nonReentrant returns (bytes32 channelId) {
         channelId = _create(msg.sender, payee, token, deposit, salt, authorizedSigner);
-        IERC20(token).safeTransferFrom(msg.sender, address(this), deposit);
+        _pull(token, msg.sender, deposit);
     }
 
     /// @notice Open a channel funded by an EIP-3009 authorization signed by `payer`.
@@ -116,10 +117,12 @@ contract PaymentChannel is EIP712, ReentrancyGuard {
         if (authorizedSigner == address(0)) authorizedSigner = payer;
         channelId = _create(payer, payee, token, deposit, salt, authorizedSigner);
         bytes32 nonce = keccak256(abi.encode(payer, payee, token, salt, authorizedSigner));
+        uint256 before = IERC20(token).balanceOf(address(this));
         IEIP3009(token)
             .receiveWithAuthorization(
                 payer, address(this), deposit, validAfter, validBefore, nonce, signature
             );
+        _verifyReceived(token, before, deposit);
     }
 
     function _create(
@@ -149,7 +152,7 @@ contract PaymentChannel is EIP712, ReentrancyGuard {
         Channel storage ch = _live(channelId);
         if (msg.sender != ch.payer) revert NotPayer();
         _credit(channelId, ch, additionalDeposit);
-        IERC20(ch.token).safeTransferFrom(msg.sender, address(this), additionalDeposit);
+        _pull(ch.token, msg.sender, additionalDeposit);
     }
 
     function topUpWithAuthorization(
@@ -164,10 +167,13 @@ contract PaymentChannel is EIP712, ReentrancyGuard {
         address payer = ch.payer;
         _credit(channelId, ch, additionalDeposit);
         bytes32 nonce = keccak256(abi.encode(channelId, additionalDeposit, payer, topUpSalt));
-        IEIP3009(ch.token)
+        address token = ch.token;
+        uint256 before = IERC20(token).balanceOf(address(this));
+        IEIP3009(token)
             .receiveWithAuthorization(
                 payer, address(this), additionalDeposit, validAfter, validBefore, nonce, signature
             );
+        _verifyReceived(token, before, additionalDeposit);
     }
 
     function _credit(bytes32 channelId, Channel storage ch, uint128 additionalDeposit) private {
@@ -253,6 +259,20 @@ contract PaymentChannel is EIP712, ReentrancyGuard {
     }
 
     // ------------------------------------------------------------ internals
+
+    /// @dev State is written first; the pull then must deliver exactly `amount` or the whole
+    /// transaction (including the credit) reverts. Guards against phantom-success and
+    /// fee-on-transfer tokens. All callers are nonReentrant.
+    function _pull(address token, address from, uint128 amount) private {
+        uint256 before = IERC20(token).balanceOf(address(this));
+        IERC20(token).safeTransferFrom(from, address(this), amount);
+        _verifyReceived(token, before, amount);
+    }
+
+    function _verifyReceived(address token, uint256 before, uint128 amount) private view {
+        // forge-lint: disable-next-line(incorrect-strict-equality)
+        if (IERC20(token).balanceOf(address(this)) - before != amount) revert DepositNotReceived();
+    }
 
     function _live(bytes32 channelId) private view returns (Channel storage ch) {
         ch = _channels[channelId];
