@@ -148,6 +148,9 @@ export NEXT_TELEMETRY_DISABLED=1
 # loading), so a developer's local files cannot point the e2e build elsewhere.
 export NEXT_PUBLIC_WC_PROJECT_ID=""
 export ERRAND_WEB_DEPLOYMENTS="$ROOT/contracts/script/deployments/44005.json"
+# The dashboard's independent vault check reads factory.vaultOf(owner) from this chain.
+export ERRAND_WEB_RPC_URL="$RPC"
+export ERRAND_WEB_FACTORY="$FACTORY"
 shopt -s nullglob
 for f in "$ROOT"/web/.env*; do
   [[ "$(basename "$f")" == ".env.example" ]] && continue

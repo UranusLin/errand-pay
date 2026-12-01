@@ -104,8 +104,8 @@ test("connect → sign in → create vault → rules → payee → reload, witho
   wallet.signDelayMs = 1500;
   await rules.getByRole("button", { name: "Save rules" }).click();
   // The summary next to the control comes from the verified calldata.
-  await expect(rules.getByTestId("op-summary")).toHaveText(
-    /^You are signing: set rules: daily limit 50\.00 tUSD8, auto-approve up to 5\.50 tUSD8, not paused\. Expires in \d+ min\. This sends nothing from your wallet\.$/,
+  await expect(rules.getByTestId("op-summary-text")).toHaveText(
+    /^You are signing new rules for your vault\. Daily limit: 50\.00 tUSD8\. Auto-approve up to: 5\.50 tUSD8\. Paused: No\. Signature expires: in \d+ min\. This sends nothing from your wallet\.$/,
   );
   wallet.signDelayMs = 0;
   await expect(rules.locator('[data-op-state="indexed"]')).toContainText("Rules saved and indexed.", { timeout: 90_000 });
@@ -116,7 +116,22 @@ test("connect → sign in → create vault → rules → payee → reload, witho
   await payees.getByRole("button", { name: "Allow payee" }).click();
   await expect(payees.getByText(/checksum doesn't match/)).toBeVisible();
   await payees.getByTestId("payee-input").fill(PAYEE.toLowerCase());
+  wallet.signDelayMs = WRITE_SHOTS ? 6000 : 1500;
   await payees.getByRole("button", { name: "Allow payee" }).click();
+  // The payee is shown in full and checksummed, even though it was typed in lower case.
+  const summary = payees.getByTestId("op-summary");
+  await expect(summary).toBeVisible();
+  await expect(summary).toContainText(PAYEE);
+  await expect(payees.getByTestId("op-summary-text")).toContainText(`Payee: ${PAYEE}.`);
+  if (WRITE_SHOTS) {
+    await page.emulateMedia({ colorScheme: "light", reducedMotion: "reduce" });
+    await payees.screenshot({ path: path.join(SHOTS, "summary-light-desktop.png"), animations: "disabled" });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await payees.scrollIntoViewIfNeeded();
+    await payees.screenshot({ path: path.join(SHOTS, "summary-light-mobile.png"), animations: "disabled" });
+    await page.setViewportSize({ width: 1440, height: 900 });
+  }
+  wallet.signDelayMs = 0;
   await expect(payees.locator('[data-op-state="indexed"]')).toContainText("Payee allowed.", { timeout: 90_000 });
 
   // Reload: everything comes back from the API (cookie session + indexer)
