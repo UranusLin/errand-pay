@@ -1,0 +1,288 @@
+package api
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/big"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+
+	"github.com/UranusLin/errand-pay/core/config"
+	"github.com/UranusLin/errand-pay/core/relayer"
+	"github.com/UranusLin/errand-pay/core/store"
+	"github.com/UranusLin/errand-pay/core/vaultops"
+)
+
+var errBadOrigin = errors.New("ERRAND_PUBLIC_ORIGIN must be an http(s) origin such as https://app.example.com")
+
+type jsonRaw = json.RawMessage
+
+// VaultService is the slice of *vaultops.Service the API uses.
+type VaultService interface {
+	EnsureVault(ctx context.Context, owner common.Address) (common.Address, relayer.Result, error)
+	PrepareOwnerOp(ctx context.Context, owner common.Address, data []byte) (json.RawMessage, *big.Int, uint64, error)
+	RelayOwnerOp(ctx context.Context, req vaultops.OwnerOpRequest) (relayer.Result, error)
+	RelaySessionOp(ctx context.Context, req vaultops.SessionOpRequest) (relayer.Result, error)
+}
+
+// Store is the slice of *store.Store the API uses.
+type Store interface {
+	CreateNonce(ctx context.Context, nonce string, expires time.Time) error
+	ConsumeNonce(ctx context.Context, nonce string, now time.Time) (bool, error)
+	IndexCursor(ctx context.Context) (int64, bool, error)
+	VaultByOwner(ctx context.Context, owner common.Address) (store.Vault, error)
+	ListEvents(ctx context.Context, vault common.Address, after store.EventPos, limit int) ([]store.Event, error)
+	ListTasks(ctx context.Context, vault common.Address) ([]store.Task, error)
+	ListApprovals(ctx context.Context, vault common.Address) ([]store.Approval, error)
+	ListOrders(ctx context.Context, vault common.Address) ([]store.Order, error)
+	ListPayees(ctx context.Context, vault common.Address) ([]store.Payee, error)
+	GetRelayTx(ctx context.Context, id uuid.UUID) (store.RelayTx, error)
+}
+
+// Chain is the small set of node reads the API needs.
+type Chain interface {
+	Head(ctx context.Context) (uint64, error)
+	// VaultOf returns the deterministic vault address of owner.
+	VaultOf(ctx context.Context, owner common.Address) (addr common.Address, deployed bool, err error)
+	// VaultBalances returns the vault's token balance and remainingToday.
+	VaultBalances(ctx context.Context, vault common.Address) (balance, remainingToday *big.Int, err error)
+}
+
+// EventSource is satisfied by *indexer.Indexer.
+type EventSource interface {
+	Subscribe() (<-chan store.Event, func())
+}
+
+// Deps wires the API.
+type Deps struct {
+	Config         config.Config // ChainID, PublicOrigin, SessionSecret, TrustProxy
+	RelayerAddress common.Address
+	Vaults         VaultService
+	Store          Store
+	Chain          Chain
+	Events         EventSource
+	Logger         *slog.Logger     // default slog.Default()
+	Now            func() time.Time // default time.Now
+	// HeartbeatInterval is the SSE comment interval (default 15s).
+	HeartbeatInterval time.Duration
+}
+
+// Server holds the handler state.
+type Server struct {
+	cfg         config.Config
+	origin      string
+	host        string
+	secure      bool
+	secret      []byte
+	relayerAddr common.Address
+	vaults      VaultService
+	store       Store
+	chain       Chain
+	events      EventSource
+	log         *slog.Logger
+	now         func() time.Time
+	heartbeat   time.Duration
+	ipLim       *limiter
+	taskLim     *limiter
+}
+
+// New validates d and builds the HTTP handler.
+func New(d Deps) (http.Handler, error) {
+	origin, host, secure, err := parseOrigin(d.Config.PublicOrigin)
+	if err != nil {
+		return nil, err
+	}
+	if len(d.Config.SessionSecret) < 32 {
+		return nil, errors.New("api: session secret must be at least 32 bytes")
+	}
+	if d.Vaults == nil || d.Store == nil || d.Chain == nil || d.Events == nil {
+		return nil, errors.New("api: Vaults, Store, Chain and Events are required")
+	}
+	s := &Server{
+		cfg: d.Config, origin: origin, host: host, secure: secure, secret: []byte(d.Config.SessionSecret),
+		relayerAddr: d.RelayerAddress, vaults: d.Vaults, store: d.Store, chain: d.Chain, events: d.Events,
+		log: d.Logger, now: d.Now, heartbeat: d.HeartbeatInterval,
+	}
+	if s.log == nil {
+		s.log = slog.Default()
+	}
+	if s.now == nil {
+		s.now = time.Now
+	}
+	if s.heartbeat <= 0 {
+		s.heartbeat = 15 * time.Second
+	}
+	s.ipLim = newLimiter(ipRequestsPerMinute, s.now)
+	s.taskLim = newLimiter(sessionOpsPerMinute, s.now)
+	return s.routes(), nil
+}
+
+func (s *Server) routes() http.Handler {
+	r := chi.NewRouter()
+	r.Use(s.requestID, s.logRequests, securityHeaders, s.cors, limitBody)
+	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		problem(w, r, http.StatusNotFound, "not-found", "Not Found", "no such endpoint")
+	})
+	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
+		problem(w, r, http.StatusMethodNotAllowed, "method-not-allowed", "Method Not Allowed", "method not allowed")
+	})
+
+	r.Get("/healthz", s.handleHealthz)
+	r.Route("/v1", func(r chi.Router) {
+		// Unauthenticated: per-IP budget.
+		r.Group(func(r chi.Router) {
+			r.Use(s.ipLimit)
+			r.Get("/auth/nonce", s.handleNonce)
+			r.With(s.sameOrigin).Post("/auth/verify", s.handleVerify)
+			r.Post("/session/ops", s.handleSessionOp)
+		})
+		// Owner (cookie session).
+		r.Group(func(r chi.Router) {
+			r.Use(s.requireOwner)
+			r.Get("/vault", s.handleGetVault)
+			r.Get("/txs/{id}", s.handleTx)
+			r.Get("/tasks", s.handleTasks)
+			r.Get("/tasks/{taskId}", s.handleTask)
+			r.Get("/approvals", s.handleApprovals)
+			r.Get("/orders", s.handleOrders)
+			r.Get("/payees", s.handlePayees)
+			r.Get("/events", s.handleEvents)
+			r.Get("/stream", s.handleStream)
+			r.Group(func(r chi.Router) {
+				r.Use(s.sameOrigin)
+				r.Post("/auth/logout", s.handleLogout)
+				r.Post("/vault", s.handleCreateVault)
+				r.Post("/vault/ops/prepare", s.handlePrepare)
+				r.Post("/vault/ops", s.handleRelay)
+			})
+		})
+	})
+	return r
+}
+
+// NewServer builds an http.Server with the hardening timeouts. WriteTimeout is
+// generous for plain responses; the SSE handler extends its own deadline per
+// write via http.ResponseController. baseCtx is the parent of every request
+// context so shutdown ends open streams.
+func NewServer(baseCtx context.Context, addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr: addr, Handler: h,
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
+		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
+		MaxHeaderBytes: 16 << 10,
+		BaseContext:    func(_ net.Listener) context.Context { return baseCtx },
+	}
+}
+
+// ---- middleware ----
+
+func withOwner(ctx context.Context, o common.Address) context.Context {
+	return context.WithValue(ctx, keyOwner, o)
+}
+
+func (s *Server) requestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := newRequestID()
+		w.Header().Set("X-Request-Id", id)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), keyRequestID, id)))
+	})
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+// Unwrap lets http.ResponseController reach Flush and deadlines.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// logRequests logs method, path and status only: never headers, cookies, query
+// strings or bodies.
+func (s *Server) logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w}
+		next.ServeHTTP(sw, r)
+		s.log.InfoContext(r.Context(), "http", "request_id", requestID(r.Context()), "method", r.Method,
+			"path", r.URL.Path, "status", sw.status, "dur_ms", time.Since(start).Milliseconds())
+	})
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func limitBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// cors allows only the public origin, with credentials.
+func (s *Server) cors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Add("Vary", "Origin")
+		if o := r.Header.Get("Origin"); o != "" && o == s.origin {
+			h.Set("Access-Control-Allow-Origin", o)
+			h.Set("Access-Control-Allow-Credentials", "true")
+			if r.Method == http.MethodOptions {
+				h.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+				h.Set("Access-Control-Allow-Headers", "Content-Type, Idempotency-Key, Last-Event-ID")
+				h.Set("Access-Control-Max-Age", "600")
+			}
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ---- small helpers ----
+
+func isNotFound(err error) bool { return errors.Is(err, store.ErrNotFound) }
+
+func hex0x(b []byte) string { return "0x" + hex.EncodeToString(b) }
+
+func u64s(n uint64) string { return strconv.FormatUint(n, 10) }
+
+var opList = strings.Join(vaultops.OwnerOpNames, ", ")
+
+func marshalEvent(e store.Event) ([]byte, error) {
+	b, err := json.Marshal(newEventView(e))
+	if err != nil {
+		return nil, fmt.Errorf("marshal event: %w", err)
+	}
+	return b, nil
+}

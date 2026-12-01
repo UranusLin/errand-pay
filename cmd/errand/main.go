@@ -29,8 +29,7 @@ func run(args []string, stderr io.Writer) int {
 	}
 	switch args[0] {
 	case "serve":
-		_, _ = fmt.Fprintf(stderr, "errand %s: not implemented yet\n", args[0])
-		return 1
+		return serve(stderr)
 	case "migrate":
 		return migrate(stderr)
 	default:

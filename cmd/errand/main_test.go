@@ -17,7 +17,6 @@ func TestRun(t *testing.T) {
 	}{
 		{"no args", nil, 2, "usage:"},
 		{"unknown", []string{"bogus"}, 2, "unknown command"},
-		{"serve stub", []string{"serve"}, 1, "not implemented yet"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -50,5 +49,49 @@ func TestMigrate_appliesAndIsRepeatable(t *testing.T) {
 		if got := run([]string{"migrate"}, &buf); got != 0 {
 			t.Fatalf("exit code = %d, stderr %q", got, buf.String())
 		}
+	}
+}
+
+const testSecret = "0123456789abcdef0123456789abcdef"
+
+func serveEnv(t *testing.T, pk string) {
+	t.Helper()
+	t.Setenv("ERRAND_DATABASE_URL", "postgres://errand:errand@127.0.0.1:1/errand")
+	t.Setenv("ERRAND_SESSION_SECRET", testSecret)
+	t.Setenv("ERRAND_RELAYER_PK", pk)
+	t.Setenv("ERRAND_DEPLOYMENTS", "/nonexistent/deployments.json")
+}
+
+func TestServe_requiresRelayerKey(t *testing.T) {
+	serveEnv(t, "")
+	var buf bytes.Buffer
+	if got := run([]string{"serve"}, &buf); got != 1 {
+		t.Fatalf("exit code = %d, want 1", got)
+	}
+	if !strings.Contains(buf.String(), "ERRAND_RELAYER_PK") {
+		t.Fatalf("stderr %q must name ERRAND_RELAYER_PK", buf.String())
+	}
+}
+
+func TestServe_invalidRelayerKeyIsNotEchoed(t *testing.T) {
+	for _, pk := range []string{"0xTOPSECRETnotAHexKey123", "0x1234", strings.Repeat("00", 32)} {
+		serveEnv(t, pk)
+		var buf bytes.Buffer
+		if got := run([]string{"serve"}, &buf); got != 1 {
+			t.Fatalf("pk %q: exit code = %d, want 1", pk, got)
+		}
+		out := buf.String()
+		if !strings.Contains(out, "ERRAND_RELAYER_PK") || strings.Contains(out, "TOPSECRET") || strings.Contains(out, "1234") {
+			t.Fatalf("pk %q: stderr %q", pk, out)
+		}
+	}
+}
+
+func TestServe_configErrorsFailFast(t *testing.T) {
+	serveEnv(t, "")
+	t.Setenv("ERRAND_DATABASE_URL", "")
+	var buf bytes.Buffer
+	if got := run([]string{"serve"}, &buf); got != 1 || !strings.Contains(buf.String(), "ERRAND_DATABASE_URL") {
+		t.Fatalf("exit %d, stderr %q", got, buf.String())
 	}
 }

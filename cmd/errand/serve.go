@@ -1,0 +1,113 @@
+package main
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/ethereum/go-ethereum/crypto"
+	"golang.org/x/sync/errgroup"
+
+	"github.com/UranusLin/errand-pay/api"
+	"github.com/UranusLin/errand-pay/core/chain"
+	"github.com/UranusLin/errand-pay/core/config"
+	"github.com/UranusLin/errand-pay/core/indexer"
+	"github.com/UranusLin/errand-pay/core/relayer"
+	"github.com/UranusLin/errand-pay/core/store"
+	"github.com/UranusLin/errand-pay/core/vaultops"
+)
+
+const shutdownGrace = 10 * time.Second
+
+// relayerKey parses ERRAND_RELAYER_PK. The returned error never contains any
+// part of the value (parser errors can echo characters of it).
+func relayerKey(raw string) (*ecdsa.PrivateKey, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, errors.New("ERRAND_RELAYER_PK is required")
+	}
+	key, err := crypto.HexToECDSA(strings.TrimPrefix(strings.TrimPrefix(raw, "0x"), "0X"))
+	if err != nil {
+		return nil, errors.New("ERRAND_RELAYER_PK is not a valid private key (expected 64 hex characters)")
+	}
+	return key, nil
+}
+
+// serve runs the relayer, indexer and HTTP API until SIGINT/SIGTERM.
+func serve(stderr io.Writer) int {
+	fail := func(err error) int {
+		_, _ = fmt.Fprintf(stderr, "errand serve: %v\n", err)
+		return 1
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return fail(err)
+	}
+	key, err := relayerKey(cfg.RelayerKey)
+	if err != nil {
+		return fail(err)
+	}
+	log := slog.New(slog.NewTextHandler(stderr, nil))
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	c, err := chain.Dial(sigCtx, cfg)
+	if err != nil {
+		return fail(err)
+	}
+	defer c.Eth.Close()
+	st, err := store.Open(sigCtx, cfg.DatabaseURL)
+	if err != nil {
+		return fail(err)
+	}
+	defer st.Close()
+	if err := store.Migrate(sigCtx, st.Pool()); err != nil {
+		return fail(err)
+	}
+
+	rl := relayer.New(c, st, key, relayer.Options{Logger: log})
+	ix := indexer.New(c, st, indexer.Options{Confirmations: cfg.Confirmations, PollInterval: cfg.PollInterval, Logger: log})
+	handler, err := api.New(api.Deps{
+		Config: cfg, RelayerAddress: rl.Address(), Vaults: vaultops.New(c, rl), Store: st,
+		Chain: api.ChainReader{C: c}, Events: ix, Logger: log,
+	})
+	if err != nil {
+		return fail(err)
+	}
+
+	g, gctx := errgroup.WithContext(sigCtx)
+	srv := api.NewServer(gctx, cfg.HTTPAddr, handler)
+	g.Go(func() error { return rl.Run(gctx) })
+	g.Go(func() error { return ix.Run(gctx) })
+	g.Go(func() error {
+		log.Info("http listening", "addr", cfg.HTTPAddr, "relayer", rl.Address().Hex())
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("http server: %w", err)
+		}
+		return nil
+	})
+	g.Go(func() error {
+		<-gctx.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
+		return nil
+	})
+	if err := g.Wait(); err != nil {
+		return fail(err)
+	}
+	log.Info("shut down cleanly")
+	return 0
+}
