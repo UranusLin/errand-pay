@@ -101,7 +101,7 @@ func mappingSlot(holder common.Address, slot int) common.Hash {
 
 // apiClient is an HTTP client with its own cookie jar for one test user.
 type apiClient struct {
-	t      testing.TB
+	t      testing.TB // the CURRENT (sub)test; rebound by fixture.bind so Fatal never targets a parent
 	base   string
 	origin string
 	hc     *http.Client
@@ -295,7 +295,8 @@ type sseReader struct {
 	err    error
 }
 
-// openSSE connects and returns once the response headers (200) arrived.
+// openSSE connects and returns once the response headers (200) arrived. The
+// caller owns closing the reader (fixture.openSSE registers it on the parent test).
 func (c *apiClient) openSSE(lastEventID string) *sseReader {
 	c.t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -351,7 +352,6 @@ func (c *apiClient) openSSE(lastEventID string) *sseReader {
 			s.mu.Unlock()
 		}
 	}()
-	c.t.Cleanup(s.close)
 	return s
 }
 

@@ -8,7 +8,6 @@
 package e2e_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"encoding/json"
@@ -17,6 +16,8 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -52,6 +53,9 @@ const (
 
 // fixture is the shared state of the ordered subtests.
 type fixture struct {
+	parent *testing.T // the top-level test: owns long-lived resources (SSE readers)
+	deps   api.Deps
+	cfg    config.Config
 	rpcURL string
 	raw    rawRPC
 	eth    *ethclient.Client
@@ -98,6 +102,49 @@ func (w *testLogWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// startServer serves a fresh api.New (own limiters) over the shared real
+// dependencies and returns its origin. mut tweaks the config (daily caps, ...).
+// The server is closed when the test ends.
+func (f *fixture) startServer(t *testing.T, mut func(*config.Config)) string {
+	t.Helper()
+	// The origin is only known once the listener exists: build the server unstarted.
+	srv := httptest.NewUnstartedServer(nil)
+	origin := "http://" + srv.Listener.Addr().String()
+	d := f.deps
+	d.Config = f.cfg
+	d.Config.PublicOrigin = origin
+	if mut != nil {
+		mut(&d.Config)
+	}
+	handler, err := api.New(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Config.Handler = handler
+	srv.Start()
+	f.parent.Cleanup(func() {
+		srv.CloseClientConnections()
+		srv.Close()
+	})
+	return origin
+}
+
+// bind points the shared API clients at the running (sub)test t. Helpers on the
+// clients call t.Fatal; with a parent's t that would FailNow the parent from a
+// child goroutine and abort the whole binary instead of failing one subtest.
+func (f *fixture) bind(t *testing.T) {
+	f.owner1.t, f.attacker.t = t, t
+}
+
+// openSSE opens a stream for c; the reader is closed when the whole test ends.
+func (f *fixture) openSSE(t *testing.T, c *apiClient, lastEventID string) *sseReader {
+	t.Helper()
+	c.t = t
+	s := c.openSSE(lastEventID)
+	f.parent.Cleanup(s.close)
+	return s
+}
+
 // probeRPC does an eth_chainId + eth_blockNumber with a 5s timeout.
 func probeRPC(t *testing.T) uint64 {
 	t.Helper()
@@ -135,10 +182,19 @@ func TestE2E(t *testing.T) {
 	st := storetest.New(t) // skips with a clear message when Postgres (task db:up) is unreachable
 
 	f := &fixture{
-		txIDs: map[string]string{}, relayBody: map[string]json.RawMessage{}, relayKey: map[string]string{},
+		parent: t,
+		txIDs:  map[string]string{}, relayBody: map[string]json.RawMessage{}, relayKey: map[string]string{},
 		opSig: map[string][]byte{}, passed: map[string]bool{},
 	}
 	t0 := time.Now()
+	if v := os.Getenv("E2E_FORK_BLOCK"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil || n == 0 || n > head {
+			t.Fatalf("E2E_FORK_BLOCK=%q must be a block number between 1 and the current head %d", v, head)
+		}
+		head = n
+	}
+	t.Logf("forking at block %d", head)
 	f.rpcURL = chaintest.StartAnvilFork(t, forkRPC, head)
 	t.Logf("anvil fork of %s at block %d ready in %s", forkRPC, head, time.Since(t0).Round(time.Millisecond))
 	f.raw = dialRPC(t, f.rpcURL)
@@ -216,23 +272,14 @@ func TestE2E(t *testing.T) {
 			}
 		}()
 	}
-	// The origin is only known once the listener exists: build the server unstarted.
-	srv := httptest.NewUnstartedServer(nil)
-	f.base = "http://" + srv.Listener.Addr().String()
-	cfg.PublicOrigin = f.base
-	handler, err := api.New(api.Deps{
-		Config: cfg, RelayerAddress: rl.Address(), Vaults: vaultops.New(f.c, rl), Store: st,
+	f.cfg = cfg
+	f.deps = api.Deps{
+		RelayerAddress: rl.Address(), Vaults: vaultops.New(f.c, rl), Store: st,
 		Chain: api.ChainReader{C: f.c}, Events: ix, Logger: logger,
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
-	srv.Config.Handler = handler
-	srv.Start()
+	f.base = f.startServer(t, nil)
 	t.Cleanup(func() {
 		stop()
-		srv.CloseClientConnections()
-		srv.Close()
 		wg.Wait()
 	})
 
@@ -253,10 +300,13 @@ func TestE2E(t *testing.T) {
 		{"06_pay_cart_needs_approval", []string{"05_pay_cart_auto_approved"}, f.testPayCartApproval},
 		{"07_blocked_attempts", []string{"06_pay_cart_needs_approval"}, f.testBlocked},
 		{"08_cross_owner", []string{"04_owner_ops"}, f.testCrossOwner},
+		{"08b_replay_used_op", []string{"04_owner_ops"}, f.testReplayUsedOp},
 		{"09_idempotency", []string{"04_owner_ops"}, f.testIdempotency},
 		{"10_sse", []string{"06_pay_cart_needs_approval"}, f.testSSE},
 		{"11_sse_starts_live_without_history", []string{"04_owner_ops"}, f.testSSEStartsLive},
 		{"12_healthz", []string{"02_create_vault"}, f.testHealthz},
+		{"13_owner_rate_limit", []string{"02_create_vault"}, f.testOwnerRateLimit},
+		{"14_daily_caps", []string{"02_create_vault"}, f.testDailyCaps},
 	}
 	for _, s := range steps {
 		t.Run(s.name, func(t *testing.T) {
@@ -266,6 +316,7 @@ func TestE2E(t *testing.T) {
 				}
 			}
 			defer func() { f.passed[s.name] = !t.Failed() && !t.Skipped() }()
+			f.bind(t)
 			s.fn(t)
 		})
 	}
@@ -535,7 +586,7 @@ func (f *fixture) testOwnerOps(t *testing.T) {
 	ctx := context.Background()
 	opts := &bind.CallOpts{Context: ctx}
 	// The stream is opened before createTask (and everything after the vault exists is replayable).
-	f.sse = f.owner1.openSSE("")
+	f.sse = f.openSSE(t, f.owner1, "")
 
 	f.ownerOp(t, "setRules", map[string]any{"dailyLimit": "100000000", "autoApproveThreshold": "5000000", "paused": false})
 	rules, err := f.vaultB.Rules(opts)
@@ -631,7 +682,7 @@ func (f *fixture) newCart(t *testing.T, merchant common.Address, amount int64) e
 
 // payCart builds and POSTs a session op payCart. merchantKey signs the cart and
 // sessionKey signs the session op. Both digests are checked against the chain.
-func (f *fixture) payCart(t *testing.T, cart eip712.Cart, merchantKey, sessionKey *ecdsa.PrivateKey) resp {
+func (f *fixture) payCart(t *testing.T, cart eip712.Cart, merchantKey, sessionKey *ecdsa.PrivateKey, mut ...func(map[string]any)) resp {
 	t.Helper()
 	dom := eip712.VaultDomain(chaintest.ChainID, f.vault)
 	cartDigest, err := eip712.CartDigest(dom, cart)
@@ -673,6 +724,9 @@ func (f *fixture) payCart(t *testing.T, cart eip712.Cart, merchantKey, sessionKe
 				"fulfillBy": fmt.Sprint(cart.FulfillBy), "expiry": fmt.Sprint(cart.Expiry),
 			},
 		},
+	}
+	for _, m := range mut {
+		m(body)
 	}
 	// session ops carry no cookie: use a bare client
 	return newAPIClient(t, f.base).post("/v1/session/ops", body, nil)
@@ -840,6 +894,7 @@ func (f *fixture) testBlocked(t *testing.T) {
 	nonceBefore := f.relayerNonce(t)
 
 	t.Run("non_allowlisted_merchant", func(t *testing.T) {
+		f.bind(t)
 		cart := f.newCart(t, f.merchant2, 1e6)
 		r := f.payCart(t, cart, f.merchant2Key, f.sessKey)
 		var p problemResp
@@ -860,16 +915,25 @@ func (f *fixture) testBlocked(t *testing.T) {
 		}
 	})
 	t.Run("wrong_session_key", func(t *testing.T) {
+		f.bind(t)
 		cart := f.newCart(t, f.merchant, 1e6)
 		r := f.payCart(t, cart, f.merchantKey, f.attackerKey) // session signature from the wrong key
-		if r.Status < 400 || r.Status > 499 {
-			t.Fatalf("payCart signed by wrong session key: %s, want 4xx", r)
-		}
 		var p problemResp
 		_ = json.Unmarshal(r.Body, &p)
-		t.Logf("wrong session key -> HTTP %d %s (%s)", r.Status, p.Title, p.Type)
+		if r.Status != 403 || p.Title != "ErrBadSigner" || p.Type != "urn:errand:problem:bad-signer" {
+			t.Fatalf("payCart signed by wrong session key: %s, want 403 ErrBadSigner (urn:errand:problem:bad-signer)", r)
+		}
+	})
+	t.Run("unrecoverable_signature", func(t *testing.T) {
+		f.bind(t)
+		cart := f.newCart(t, f.merchant, 1e6)
+		r := f.payCart(t, cart, f.merchantKey, f.sessKey, func(b map[string]any) { b["signature"] = hexSig(make([]byte, 65)) })
+		if r.Status != 400 {
+			t.Fatalf("payCart with an unrecoverable signature: %s, want 400", r)
+		}
 	})
 	t.Run("nothing_relayed", func(t *testing.T) {
+		f.bind(t)
 		if got := f.relayerNonce(t); got != nonceBefore {
 			t.Fatalf("relayer account nonce moved %d -> %d: a blocked op was relayed", nonceBefore, got)
 		}
@@ -930,9 +994,24 @@ func (f *fixture) testCrossOwner(t *testing.T) {
 		var out struct{ Items []json.RawMessage }
 		g := a.get(path)
 		g.decode(t, &out)
-		if g.Status != 200 || bytes.Contains(g.Body, []byte(f.merchant.Hex())) {
-			t.Fatalf("attacker GET %s leaks owner data: %s", path, g)
+		if g.Status != 200 || len(out.Items) != 0 || strings.Contains(strings.ToLower(string(g.Body)), strings.ToLower(f.merchant.Hex())) {
+			t.Fatalf("attacker GET %s must be an empty list without owner data: %s", path, g)
 		}
+	}
+}
+
+// testReplayUsedOp: the owner re-posting an already executed signed op under a
+// fresh Idempotency-Key must be rejected by the contract simulation (NonceUsed).
+func (f *fixture) testReplayUsedOp(t *testing.T) {
+	before := f.relayerNonce(t)
+	r := f.owner1.post("/v1/vault/ops", f.relayBody["setPayee"], map[string]string{"Idempotency-Key": "owner-replay-fresh-key"})
+	var p problemResp
+	_ = json.Unmarshal(r.Body, &p)
+	if r.Status != 422 || p.ErrorName != "NonceUsed" {
+		t.Fatalf("owner replays used signed op: %s, want 422 errorName NonceUsed", r)
+	}
+	if got := f.relayerNonce(t); got != before {
+		t.Fatalf("relayer nonce moved %d -> %d on a replayed used op", before, got)
 	}
 }
 
@@ -1020,13 +1099,17 @@ func (f *fixture) testSSE(t *testing.T) {
 	}
 
 	// reconnect with Last-Event-ID = TaskCreated: replay starts right after it, no duplicates
-	re := f.owner1.openSSE(created)
+	re := f.openSSE(t, f.owner1, created)
 	var got []sseEvent
 	eventually(t, 30*time.Second, "replay delivers the missed events", func() bool {
 		got = re.snapshot()
 		return len(got) >= len(want)
 	})
-	// a brief quiescence check: nothing extra arrives (e.g. duplicates) once caught up
+	// quiescence: after one more API round-trip nothing extra (e.g. a duplicate) has arrived
+	_ = f.owner1.get("/v1/events?limit=1")
+	if got := re.snapshot(); len(got) != len(want) {
+		t.Fatalf("replay delivered %d events, want exactly %d", len(got), len(want))
+	}
 	ids := map[string]bool{}
 	for i, e := range got {
 		if ids[e.ID] {
@@ -1093,7 +1176,7 @@ func (f *fixture) testSSEStartsLive(t *testing.T) {
 		return true
 	})
 
-	s := f.owner1.openSSE("")
+	s := f.openSSE(t, f.owner1, "")
 	relay("e2e-sse-live-trigger") // one new event; wait until it is delivered live
 	eventually(t, 30*time.Second, "stream delivers an event newer than the cursor", func() bool {
 		for _, e := range s.snapshot() {
@@ -1138,5 +1221,130 @@ func (f *fixture) testHealthz(t *testing.T) {
 	}
 	if strings.Contains(string(c.get("/healthz").Body), "ac0974bec39a") {
 		t.Fatal("healthz leaks key material")
+	}
+}
+
+// ---------------------------------------------------------------- limits
+
+// testOwnerRateLimit: owner POSTs that reach the relayer are limited per owner
+// (20/min shared by POST /v1/vault and POST /v1/vault/ops). A dedicated third
+// owner keeps the other subtests unaffected.
+func (f *fixture) testOwnerRateLimit(t *testing.T) {
+	key := newKey(t)
+	c := newAPIClient(t, f.base)
+	c.login(key, chaintest.ChainID)
+	r := c.post("/v1/vault", "{}", nil)
+	var cv struct {
+		Vault string
+		Tx    *txResp
+	}
+	r.decode(t, &cv)
+	if r.Status != 200 || cv.Tx == nil {
+		t.Fatalf("POST /v1/vault: %s", r)
+	}
+	c.waitTx(cv.Tx.ID)
+	vault := common.HexToAddress(cv.Vault)
+
+	pr := c.post("/v1/vault/ops/prepare", map[string]any{"op": "setPaused", "params": map[string]any{"paused": false}}, nil)
+	if pr.Status != 200 {
+		t.Fatalf("prepare: %s", pr)
+	}
+	var p prepareResp
+	pr.decode(t, &p)
+	data, _ := hexutil.Decode(p.Data)
+	nonce, _ := new(big.Int).SetString(p.Nonce, 10)
+	var deadline uint64
+	_, _ = fmt.Sscanf(p.Deadline, "%d", &deadline)
+	digest, err := eip712.OwnerOpDigest(eip712.VaultDomain(chaintest.ChainID, vault), data, nonce, deadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := eip712.Sign(digest, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(map[string]string{"data": p.Data, "nonce": p.Nonce, "deadline": p.Deadline, "signature": hexSig(sig)})
+
+	// first post executes; wait for it so every later replay is rejected as NonceUsed by simulation
+	first := c.post("/v1/vault/ops", body, map[string]string{"Idempotency-Key": "rl-0"})
+	if first.Status != 200 {
+		t.Fatalf("first relay: %s", first)
+	}
+	var tx txResp
+	first.decode(t, &tx)
+	c.waitTx(tx.ID)
+
+	nonceBefore := f.relayerNonce(t)
+	var statuses []int
+	var limited resp
+	for i := 1; i <= 25; i++ {
+		r := c.post("/v1/vault/ops", body, map[string]string{"Idempotency-Key": fmt.Sprintf("rl-%d", i)})
+		statuses = append(statuses, r.Status)
+		if r.Status == 429 && limited.Status == 0 {
+			limited = r
+		}
+	}
+	n429, firstLimited := 0, -1
+	for i, st := range statuses {
+		if st == 429 {
+			n429++
+			if firstLimited < 0 {
+				firstLimited = i
+			}
+		} else if firstLimited >= 0 {
+			t.Fatalf("non-429 (%d) after the limit was hit at attempt %d: %v", st, firstLimited+1, statuses)
+		}
+	}
+	// 20 charges per minute: createVault + first relay + at most 18 more
+	if n429 < 5 || firstLimited < 15 || firstLimited > 18 {
+		t.Fatalf("limiter behaviour unexpected: first 429 at attempt %d, %d x 429 of 25: %v", firstLimited+1, n429, statuses)
+	}
+	var pb problemResp
+	_ = json.Unmarshal(limited.Body, &pb)
+	if ra := limited.Header.Get("Retry-After"); ra == "" || pb.Type != "urn:errand:problem:rate-limited" {
+		t.Fatalf("429 = %s (Retry-After %q), want type rate-limited with Retry-After", limited, ra)
+	}
+	if got := f.relayerNonce(t); got != nonceBefore {
+		t.Fatalf("relayer nonce moved %d -> %d: replays/limited requests were relayed", nonceBefore, got)
+	}
+	// other owners are unaffected
+	if r := f.owner1.get("/v1/vault"); r.Status != 200 {
+		t.Fatalf("owner1 affected by owner3's limit: %s", r)
+	}
+}
+
+// testDailyCaps: the caps come from api.Deps.Config, so extra servers over the
+// same real dependencies with tiny caps exercise them. Rows already in
+// relay_txs from earlier subtests count toward the cap.
+func (f *fixture) testDailyCaps(t *testing.T) {
+	nonceBefore := f.relayerNonce(t)
+	t.Run("vault_cap", func(t *testing.T) {
+		base := f.startServer(t, func(c *config.Config) { c.MaxVaultsPerDay = 1 })
+		key := newKey(t)
+		c := newAPIClient(t, base)
+		c.login(key, chaintest.ChainID)
+		r := c.post("/v1/vault", "{}", nil)
+		var p problemResp
+		_ = json.Unmarshal(r.Body, &p)
+		if r.Status != 429 || p.Type != "urn:errand:problem:daily-vault-cap" || r.Header.Get("Retry-After") == "" {
+			t.Fatalf("POST /v1/vault over the daily vault cap: %s, want 429 daily-vault-cap with Retry-After", r)
+		}
+		if _, deployed, err := f.c.VaultOf(context.Background(), addrOf(key)); err != nil || deployed {
+			t.Fatalf("vault deployed despite the cap (deployed=%v err=%v)", deployed, err)
+		}
+	})
+	t.Run("relay_cap", func(t *testing.T) {
+		base := f.startServer(t, func(c *config.Config) { c.MaxRelaysPerDay = 1 })
+		c := newAPIClient(t, base)
+		c.login(f.ownerKey, chaintest.ChainID)
+		r := c.post("/v1/vault/ops", f.relayBody["setPayee"], map[string]string{"Idempotency-Key": "cap-relay"})
+		var p problemResp
+		_ = json.Unmarshal(r.Body, &p)
+		if r.Status != 429 || p.Type != "urn:errand:problem:daily-relay-cap" {
+			t.Fatalf("POST /v1/vault/ops over the daily relay cap: %s, want 429 daily-relay-cap", r)
+		}
+	})
+	if got := f.relayerNonce(t); got != nonceBefore {
+		t.Fatalf("relayer nonce moved %d -> %d while capped", nonceBefore, got)
 	}
 }
