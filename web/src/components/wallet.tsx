@@ -80,8 +80,7 @@ export function NetworkBadge() {
   return (
     <span title="Your wallet is on another network. That's fine: Errand only asks for signatures, and each one names chain 44005.">
       <StatusPill tone="pending">
-        <span className="hidden sm:inline">Wallet on chain</span>
-        <span className="sm:hidden">Chain</span> <span className="num">{chainId ?? "?"}</span>
+        Wallet on chain <span className="num">{chainId ?? "?"}</span>
       </StatusPill>
     </span>
   );

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import golden from "./__fixtures__/prepare-setPaused.json";
-import { isUserRejection, runCreateVault, runOwnerOp, type OwnerOpDeps, type OwnerOpState } from "./ownerOp";
+import { SignError, isUserRejection, runCreateVault, runOwnerOp, type OwnerOpDeps, type OwnerOpState } from "./ownerOp";
 
 type Handler = (url: string, init: RequestInit) => Response | Promise<Response>;
 
@@ -90,6 +90,13 @@ describe("runOwnerOp", () => {
     const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
     expect(out).toEqual({ state: "rejected" });
     expect(calls).toHaveLength(1);
+  });
+
+  it("a SignError reaches the user verbatim (wrong network, no wallet)", async () => {
+    const { fetch } = backend({ "POST /api/v1/vault/ops/prepare": [prepareOk] });
+    const { d } = deps(fetch, { signTypedData: vi.fn(async () => Promise.reject(new SignError("Switch the wallet to QDAY Aevum."))) });
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    expect(out).toEqual({ state: "error", message: "Switch the wallet to QDAY Aevum." });
   });
 
   it("relay 422 simulation revert → failed with errorName", async () => {

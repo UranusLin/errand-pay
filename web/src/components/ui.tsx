@@ -67,7 +67,7 @@ const TONES: Record<Tone, string> = {
   mined: "text-mined bg-mined-soft",
   ok: "text-leash bg-leash-soft",
   fail: "text-fail bg-fail-soft",
-  blocked: "text-ink hatch bg-sheet",
+  blocked: "text-ink bg-sunk ring-1 ring-inset ring-rule-strong",
   neutral: "text-ink-2 bg-sunk",
 };
 
@@ -95,7 +95,7 @@ function Glyph({ tone }: { tone: Tone }) {
         </span>
       );
     case "blocked":
-      return <span aria-hidden className="inline-block h-0.5 w-2 bg-current" />;
+      return <span aria-hidden className="hatch inline-block size-2.5 shrink-0 rounded-[2px] ring-1 ring-current" />;
     default:
       return <span aria-hidden className={cx(base, "rounded-full bg-current opacity-60")} />;
   }

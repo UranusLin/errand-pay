@@ -89,6 +89,11 @@ interface RelayTx {
   reason?: string;
 }
 
+/** A signing failure whose message is meant for the user (wrong network, no wallet). */
+export class SignError extends Error {
+  override name = "SignError";
+}
+
 export function isUserRejection(e: unknown): boolean {
   for (let cur = e, depth = 0; cur && typeof cur === "object" && depth < 8; depth++) {
     const o = cur as { code?: unknown; name?: unknown; cause?: unknown };
@@ -226,7 +231,7 @@ export async function runOwnerOp(req: OwnerOpRequest, deps: OwnerOpDeps): Promis
     signature = await deps.signTypedData(typed);
   } catch (e) {
     if (isUserRejection(e)) return emit({ state: "rejected" });
-    return emit({ state: "error", message: "The wallet could not sign this operation." });
+    return emit({ state: "error", message: e instanceof SignError ? e.message : "The wallet could not sign this operation." });
   }
 
   emit({ state: "relaying" });

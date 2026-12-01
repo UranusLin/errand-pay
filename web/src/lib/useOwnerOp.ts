@@ -2,20 +2,15 @@
 
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getConnection, signTypedData } from "wagmi/actions";
 import { isBusy, runCreateVault, runOwnerOp, type OwnerOpDeps, type OwnerOpRequest, type OwnerOpState } from "./ownerOp";
-import { wagmiConfig } from "./wagmi";
+import { signTypedDataWithWallet } from "./walletSign";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 function browserDeps(onState: (s: OwnerOpState) => void): OwnerOpDeps {
   return {
     fetch: (...a) => globalThis.fetch(...a),
-    signTypedData: async (td) => {
-      const { address } = getConnection(wagmiConfig);
-      if (!address) throw new Error("Connect your wallet to sign.");
-      return signTypedData(wagmiConfig, { account: address, ...td } as Parameters<typeof signTypedData>[1]);
-    },
+    signTypedData: signTypedDataWithWallet,
     sleep,
     uuid: () => crypto.randomUUID(),
     onState,

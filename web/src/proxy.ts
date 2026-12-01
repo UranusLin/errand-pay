@@ -5,6 +5,7 @@ import { NextResponse, type NextRequest } from "next/server";
  * next.config headers() would need 'unsafe-inline' for Next's inline bootstrap scripts.
  *
  * - script-src: nonce + 'strict-dynamic' only (dev adds 'unsafe-eval' for React's debug stacks).
+ * - style-src: nonce + self in production; dev uses 'unsafe-inline' for the dev overlay's styles.
  *   Wallet extensions inject their EIP-1193 provider from content scripts, which page CSP does not
  *   govern, so injected wallets keep working.
  * - connect-src: same origin (the /api proxy), the Aevum RPC, and WalletConnect's relay/RPC only
@@ -21,7 +22,8 @@ export function buildCsp(nonce: string, opts: { dev: boolean; walletConnect: boo
   return [
     "default-src 'self'",
     `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'${opts.dev ? " 'unsafe-eval'" : ""}`,
-    `style-src 'self' 'nonce-${nonce}'`,
+    // Dev only: Next's overlay/HMR inject <style> without a nonce (a nonce would void 'unsafe-inline').
+    opts.dev ? "style-src 'self' 'unsafe-inline'" : `style-src 'self' 'nonce-${nonce}'`,
     "style-src-attr 'unsafe-inline'",
     `img-src 'self' data: blob:${wcImg}`,
     "font-src 'self'",

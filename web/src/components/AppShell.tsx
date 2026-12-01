@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useConnection } from "wagmi";
 import { shortAddress } from "@/lib/chain";
 import { useVault } from "@/lib/queries";
@@ -10,7 +10,7 @@ import { useSession, useSignOut } from "@/lib/session";
 import { ThemeToggle } from "./ThemeToggle";
 import { ConnectButton, NetworkBadge, SignInPanel } from "./wallet";
 import { Wordmark } from "./Wordmark";
-import { CopyButton, ErrorPanel, Skeleton, StatusPill, cx } from "./ui";
+import { ErrorPanel, Skeleton, StatusPill, cx } from "./ui";
 
 const NAV = [
   { href: "/vault", label: "Vault" },
@@ -32,15 +32,37 @@ function AccountChip() {
   const { address, isConnected, isReconnecting } = useConnection();
   if (isReconnecting) return <Skeleton className="h-7 w-28" />;
   if (!isConnected || !address) return <ConnectButton label="Connect" className="[&_button]:min-h-9" />;
+  return <AddressChip address={address} />;
+}
+
+/** The connected address; the whole chip copies it (no separate button, so it fits 360 px). */
+function AddressChip({ address }: { address: string }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const t = setTimeout(() => setCopied(false), 1600);
+    return () => clearTimeout(t);
+  }, [copied]);
   return (
-    <span className="inline-flex items-center gap-1.5 rounded-md border border-rule bg-sheet py-1 pr-1 pl-2.5">
-      <span className="num text-xs whitespace-nowrap text-ink" title={address}>
-        {shortAddress(address)}
+    <button
+      type="button"
+      title={address}
+      onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(address);
+          setCopied(true);
+        } catch {
+          /* clipboard blocked */
+        }
+      }}
+      className="inline-flex min-h-9 items-center gap-2 rounded-md border border-rule bg-sheet px-2.5 hover:border-rule-strong"
+    >
+      <span className="num text-xs whitespace-nowrap text-ink">{shortAddress(address)}</span>
+      <span aria-live="polite" className="hidden text-xs font-medium text-ink-2 sm:inline">
+        {copied ? "Copied" : "Copy"}
       </span>
-      <span className="hidden sm:inline-flex">
-        <CopyButton value={address} />
-      </span>
-    </span>
+      <span className="sr-only">{copied ? "Address copied" : `Copy address ${address}`}</span>
+    </button>
   );
 }
 
@@ -116,7 +138,9 @@ export function AppShell({ children }: { children: ReactNode }) {
             </span>
           </div>
           <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
-            <NetworkBadge />
+            <span className="hidden sm:contents">
+              <NetworkBadge />
+            </span>
             <AccountChip />
             <ThemeToggle />
             <button
@@ -147,7 +171,8 @@ export function AppShell({ children }: { children: ReactNode }) {
               </Link>
             );
           })}
-          <span className="ml-auto pb-3 sm:hidden">
+          <span className="ml-auto flex shrink-0 items-center gap-1.5 pb-3 sm:hidden">
+            <NetworkBadge />
             <VaultPill />
           </span>
         </nav>

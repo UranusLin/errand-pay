@@ -65,7 +65,7 @@ All colours are OKLCH custom properties on `:root` (light) and `[data-theme="dar
 | `--ok` | `= --leash` | `= --leash` | indexed (final success) |
 | `--fail` | `oklch(0.5 0.17 28)` | `oklch(0.75 0.14 28)` | failed, rejected, errors |
 | `--fail-soft` | `oklch(0.95 0.03 28)` | `oklch(0.3 0.06 28)` | |
-| `--blocked` | `--ink` on a 45° hatch of `--rule-strong` | same | contract blocked a payment / paused vault |
+| `--blocked` | `--ink` text; 45° hatch of `--rule-strong` on tracks and glyphs only | same | contract blocked a payment / paused vault |
 
 Contrast is verified with `scripts`-free arithmetic in `src/lib/__tests__/contrast.test.ts`
 (text roles ≥ 4.5:1 on `--paper` and `--sheet` in both themes; `--leash-ink` on `--leash` ≥ 4.5:1).
@@ -120,7 +120,7 @@ uppercase, `letter-spacing: .08em`, `--ink-2`.
   - mined (confirmed on chain, not indexed) → `--mined` on `--mined-soft`, half-filled glyph;
   - indexed / active / allowed → `--leash` on `--leash-soft`, filled glyph;
   - failed / rejected → `--fail` on `--fail-soft`, cross glyph;
-  - blocked / paused → `--ink` on the hatch, bar glyph.
+  - blocked / paused → `--ink` on `--sunk` with a `--rule-strong` ring and a hatched square glyph (text never sits on the hatch).
 - **The leash meter.** A horizontal track (`--sunk`, 12 px tall, `r-sm`) with ticks every 10 % of
   the daily limit (`--rule-strong`, labelled at 0, 50 %, 100 % in `xs` mono). The used part is a
   solid `--ink` fill; remaining is `--leash`; the auto-approve threshold is a vertical marker

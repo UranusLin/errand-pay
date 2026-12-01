@@ -1,9 +1,10 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { getConnection, signMessage } from "wagmi/actions";
+import { getConnection } from "wagmi/actions";
 import { ApiError, apiFetch } from "./api";
 import { buildSiweMessage } from "./siwe";
+import { signMessageWithWallet } from "./walletSign";
 import { wagmiConfig } from "./wagmi";
 
 export type SessionStatus = "signed-in" | "signed-out";
@@ -41,7 +42,7 @@ export function useSignIn() {
       if (!address) throw new Error("Connect a wallet first.");
       const { nonce } = await apiFetch<{ nonce: string }>("/api/v1/auth/nonce");
       const message = buildSiweMessage({ address, nonce, location: window.location });
-      const signature = await signMessage(wagmiConfig, { account: address, message });
+      const signature = await signMessageWithWallet(message);
       return apiFetch<{ address: string }>("/api/v1/auth/verify", {
         method: "POST",
         json: { message, signature },
