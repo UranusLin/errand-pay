@@ -16,6 +16,7 @@ func clearEnv(t *testing.T) {
 		"ERRAND_RPC_URL", "ERRAND_CHAIN_ID", "ERRAND_DEPLOYMENTS", "ERRAND_DATABASE_URL",
 		"ERRAND_RELAYER_PK", "ERRAND_HTTP_ADDR", "ERRAND_PUBLIC_ORIGIN",
 		"ERRAND_SESSION_SECRET", "ERRAND_POLL_INTERVAL", "ERRAND_CONFIRMATIONS", "ERRAND_TRUST_PROXY", "ERRAND_MAX_VAULTS_PER_DAY", "ERRAND_MAX_RELAYS_PER_DAY",
+		"ERRAND_INDEXER_BATCH",
 	} {
 		t.Setenv(k, "")
 	}
@@ -42,6 +43,7 @@ func TestLoad_defaults(t *testing.T) {
 		Confirmations:   2,
 		MaxVaultsPerDay: 200,
 		MaxRelaysPerDay: 5000,
+		IndexerBatch:    1000,
 	}
 	if got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
@@ -131,6 +133,28 @@ func TestLoad_dailyCaps(t *testing.T) {
 		t.Setenv("ERRAND_MAX_VAULTS_PER_DAY", bad)
 		if _, err := config.Load(); err == nil || !strings.Contains(err.Error(), "ERRAND_MAX_VAULTS_PER_DAY") {
 			t.Fatalf("%q accepted: %v", bad, err)
+		}
+	}
+}
+
+func TestLoad_indexerBatch(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("ERRAND_DATABASE_URL", "postgres://x")
+	t.Setenv("ERRAND_SESSION_SECRET", validSecret)
+	for _, ok := range []struct {
+		v    string
+		want uint64
+	}{{"1", 1}, {"500", 500}, {"10000", 10000}} {
+		t.Setenv("ERRAND_INDEXER_BATCH", ok.v)
+		got, err := config.Load()
+		if err != nil || got.IndexerBatch != ok.want {
+			t.Fatalf("%s: %d, %v", ok.v, got.IndexerBatch, err)
+		}
+	}
+	for _, bad := range []string{"0", "10001", "-1", "lots"} {
+		t.Setenv("ERRAND_INDEXER_BATCH", bad)
+		if _, err := config.Load(); err == nil || !strings.Contains(err.Error(), "ERRAND_INDEXER_BATCH") {
+			t.Fatalf("%s: err = %v", bad, err)
 		}
 	}
 }

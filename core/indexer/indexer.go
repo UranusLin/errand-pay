@@ -25,7 +25,8 @@ type Options struct {
 	Confirmations uint64
 	// PollInterval is the idle wait between polls (default 2s).
 	PollInterval time.Duration
-	// BatchSize is the maximum block range per eth_getLogs call (default 2000).
+	// BatchSize is the maximum block range per eth_getLogs call (default 1000,
+	// the most QDay Aevum's eth_getLogs accepts).
 	BatchSize uint64
 	// SubscriberBuffer is the per-subscriber channel capacity (default 1024).
 	SubscriberBuffer int
@@ -33,7 +34,7 @@ type Options struct {
 }
 
 const (
-	defaultBatchSize    = 2000
+	defaultBatchSize    = 1000
 	defaultPollInterval = 2 * time.Second
 	defaultSubBuffer    = 1024
 	maxBackoff          = 10 * time.Second
@@ -158,18 +159,26 @@ func (i *Indexer) Step(ctx context.Context) (advanced bool, err error) {
 		events, err := i.processBatch(ctx, cur+1, to)
 		if err != nil {
 			var le *logsError
-			if errors.As(err, &le) && i.size > 1 {
+			if errors.As(err, &le) && i.size > 1 && !cancelled(ctx, err) {
 				i.size = max(i.size/2, 1)
 				i.log.Warn("eth_getLogs failed, halving batch", "err", le.err, "batch", i.size)
 				continue
 			}
 			return advanced, err
 		}
-		i.size = i.opts.BatchSize
+		// Grow back gradually: a range the node just refused is likely to be
+		// refused again if we jump straight back to the configured size.
+		i.size = min(i.size*2, i.opts.BatchSize)
 		cur, advanced = to, true
 		i.publish(events)
 	}
 	return advanced, nil
+}
+
+// cancelled reports an error caused by ctx ending (or an RPC deadline), which
+// says nothing about the block range.
+func cancelled(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func (i *Indexer) fetch(ctx context.Context, addrs []common.Address, from, to int64) ([]types.Log, error) {

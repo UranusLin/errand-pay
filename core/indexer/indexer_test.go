@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -512,7 +513,64 @@ func TestIndexer_batchHalvesOnLogsError(t *testing.T) {
 	if got := len(e.eventNames()); got != 4 {
 		t.Fatalf("indexed %d vault events, want 4", got)
 	}
-	eq(t, "size restored", e.idx.batchSize(), uint64(64))
+	if got := e.idx.batchSize(); got >= 64 {
+		t.Fatalf("batch size %d jumped back to the configured 64 instead of growing gradually", got)
+	}
+}
+
+func TestIndexer_defaultBatchIsAevumGetLogsLimit(t *testing.T) {
+	eq(t, "default batch", New(nil, nil, Options{}).batchSize(), uint64(1000))
+}
+
+func TestIndexer_batchGrowsBackGradually(t *testing.T) {
+	e := newEnv(t, Options{Confirmations: 0, BatchSize: 8})
+	if err := e.c.Eth.Client().Call(nil, "anvil_mine", "0x28"); err != nil { // 40 empty blocks
+		t.Fatal(err)
+	}
+	var (
+		mu     sync.Mutex
+		ranges [][2]uint64
+		calls  int
+	)
+	orig := e.idx.filterLogs
+	e.idx.filterLogs = func(ctx context.Context, q ethereum.FilterQuery) ([]types.Log, error) {
+		mu.Lock()
+		r := [2]uint64{q.FromBlock.Uint64(), q.ToBlock.Uint64()}
+		if n := len(ranges); n == 0 || ranges[n-1] != r { // a VaultCreated re-query repeats the range
+			ranges = append(ranges, r)
+		}
+		calls++
+		fail := calls <= 2
+		mu.Unlock()
+		if fail {
+			return nil, errors.New("block range is too large")
+		}
+		return orig(ctx, q)
+	}
+	e.step()
+	var widths []uint64
+	for _, r := range ranges {
+		widths = append(widths, r[1]-r[0]+1)
+	}
+	if len(widths) < 5 || fmt.Sprint(widths[:5]) != fmt.Sprint([]uint64{8, 4, 2, 4, 8}) {
+		t.Fatalf("batch widths = %v, want 8 4 2 (two halvings) then 4 8 (doubling back)", widths)
+	}
+}
+
+func TestIndexer_contextCancelDoesNotHalve(t *testing.T) {
+	e := newEnv(t, Options{Confirmations: 0, BatchSize: 64})
+	if err := e.c.Eth.Client().Call(nil, "anvil_mine", "0x2"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(e.ctx)
+	e.idx.filterLogs = func(ctx context.Context, _ ethereum.FilterQuery) ([]types.Log, error) {
+		cancel()
+		return nil, fmt.Errorf("post: %w", ctx.Err())
+	}
+	if _, err := e.idx.Step(ctx); err == nil {
+		t.Fatal("Step after cancel returned nil error")
+	}
+	eq(t, "size after cancelled getLogs", e.idx.batchSize(), uint64(64))
 }
 
 func TestIndexer_subscribeOrderAndOverflow(t *testing.T) {

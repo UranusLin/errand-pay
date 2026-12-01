@@ -87,7 +87,9 @@ func serve(stderr io.Writer) int {
 	}
 
 	rl := relayer.New(c, st, key, relayer.Options{Logger: log})
-	ix := indexer.New(c, st, indexer.Options{Confirmations: cfg.Confirmations, PollInterval: cfg.PollInterval, Logger: log})
+	ix := indexer.New(c, st, indexer.Options{
+		Confirmations: cfg.Confirmations, PollInterval: cfg.PollInterval, BatchSize: cfg.IndexerBatch, Logger: log,
+	})
 	handler, err := api.New(api.Deps{
 		Config: cfg, RelayerAddress: rl.Address(), Vaults: vaultops.New(c, rl), Store: st,
 		Chain: api.ChainReader{C: c}, Events: ix, Logger: log,
