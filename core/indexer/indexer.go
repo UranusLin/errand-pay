@@ -202,16 +202,16 @@ func (i *Indexer) knownVaults(ctx context.Context) ([]common.Address, error) {
 // collect gathers the batch's logs ordered by (block, logIndex). A VaultCreated
 // in the range triggers a second query of the same range for the new vaults so
 // their first events are not missed.
-func (i *Indexer) collect(ctx context.Context, from, to int64) ([]types.Log, error) {
+func (i *Indexer) collect(ctx context.Context, from, to int64) ([]types.Log, map[common.Address]bool, error) {
 	known, err := i.knownVaults(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	dep := i.c.Dep
 	addrs := append([]common.Address{dep.Factory, dep.Escrow, dep.PaymentChannel}, known...)
 	logs, err := i.fetch(ctx, addrs, from, to)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	seen := make(map[common.Address]bool, len(known))
@@ -232,7 +232,7 @@ func (i *Indexer) collect(ctx context.Context, from, to int64) ([]types.Log, err
 	if len(fresh) > 0 {
 		more, err := i.fetch(ctx, fresh, from, to)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		logs = append(logs, more...)
 	}
@@ -242,7 +242,7 @@ func (i *Indexer) collect(ctx context.Context, from, to int64) ([]types.Log, err
 		}
 		return logs[a].Index < logs[b].Index
 	})
-	return logs, nil
+	return logs, seen, nil
 }
 
 func (i *Indexer) blockTimes(ctx context.Context, logs []types.Log) (map[uint64]time.Time, error) {
@@ -263,7 +263,7 @@ func (i *Indexer) blockTimes(ctx context.Context, logs []types.Log) (map[uint64]
 // processBatch indexes blocks [from, to] in one DB transaction and returns the
 // events it newly stored (for subscribers).
 func (i *Indexer) processBatch(ctx context.Context, from, to int64) ([]store.Event, error) {
-	logs, err := i.collect(ctx, from, to)
+	logs, vaults, err := i.collect(ctx, from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +278,7 @@ func (i *Indexer) processBatch(ctx context.Context, from, to int64) ([]store.Eve
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	p := newProjector(ctx, tx, i)
+	p := newProjector(ctx, tx, i, vaults)
 	var events []store.Event
 	for _, lg := range logs {
 		ev, isNew, err := p.apply(lg, times[lg.BlockNumber])

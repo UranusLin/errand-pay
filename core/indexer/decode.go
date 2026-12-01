@@ -54,10 +54,17 @@ func newDecoder() (*decoder, error) {
 
 // decoded is a log after topic0 lookup. args holds the raw typed values (used
 // by projections); payload is the JSON form stored in events.payload.
+//
+// The accessors (addr, hash, num, u64) record every key that is absent or of an
+// unexpected type in *missing instead of returning silently zeroed values; the
+// projector rolls the event back and stores it as "unknown" when that happens
+// (see projector.apply), so a renamed ABI field can never write zeros into a
+// projection and can never wedge a batch.
 type decoded struct {
 	name    string
 	args    map[string]any
 	payload json.RawMessage
+	missing *[]string
 }
 
 // decode never fails: logs that match no event, or whose data cannot be
@@ -68,17 +75,27 @@ func (d *decoder) decode(k kind, lg types.Log) decoded {
 		if ev, err := d.abis[k].EventByID(lg.Topics[0]); err == nil {
 			if args, err := unpack(ev, lg); err == nil {
 				if payload, err := json.Marshal(jsonArgs(ev, args)); err == nil {
-					return decoded{name: ev.Name, args: args, payload: payload}
+					return decoded{name: ev.Name, args: args, payload: payload, missing: new([]string)}
 				}
 			}
 		}
 	}
+	return unknownLog(lg, "")
+}
+
+// unknownLog renders a log as an "unknown" event; reason (when set) records why
+// a recognised log was demoted.
+func unknownLog(lg types.Log, reason string) decoded {
 	topics := make([]string, len(lg.Topics))
 	for i, t := range lg.Topics {
 		topics[i] = t.Hex()
 	}
-	payload, _ := json.Marshal(map[string]any{"topics": topics, "data": "0x" + common.Bytes2Hex(lg.Data)})
-	return decoded{name: unknownEvent, payload: payload}
+	body := map[string]any{"topics": topics, "data": "0x" + common.Bytes2Hex(lg.Data)}
+	if reason != "" {
+		body["error"] = reason
+	}
+	payload, _ := json.Marshal(body)
+	return decoded{name: unknownEvent, payload: payload, missing: new([]string)}
 }
 
 func unpack(ev *abi.Event, lg types.Log) (map[string]any, error) {
@@ -153,26 +170,39 @@ func jsonValue(t abi.Type, v reflect.Value) any {
 	}
 }
 
+func (d decoded) miss(k string) {
+	if d.missing != nil {
+		*d.missing = append(*d.missing, k)
+	}
+}
+
 func (d decoded) addr(k string) common.Address {
-	a, _ := d.args[k].(common.Address)
+	a, ok := d.args[k].(common.Address)
+	if !ok {
+		d.miss(k)
+	}
 	return a
 }
 
 func (d decoded) hash(k string) common.Hash {
-	b, _ := d.args[k].([32]byte)
+	b, ok := d.args[k].([32]byte)
+	if !ok {
+		d.miss(k)
+	}
 	return common.Hash(b)
 }
 
 // num returns an integer argument (any width) as a decimal string for numeric
 // columns.
 func (d decoded) num(k string) string {
-	if b, ok := d.args[k].(*big.Int); ok {
+	if b, ok := d.args[k].(*big.Int); ok && b != nil {
 		return b.String()
 	}
 	v := reflect.ValueOf(d.args[k])
 	if v.IsValid() && v.CanUint() {
 		return strconv.FormatUint(v.Uint(), 10)
 	}
+	d.miss(k)
 	return "0"
 }
 
@@ -181,8 +211,17 @@ func (d decoded) u64(k string) int64 {
 	if v.IsValid() && v.CanUint() {
 		return int64(v.Uint())
 	}
-	if b, ok := d.args[k].(*big.Int); ok {
+	if b, ok := d.args[k].(*big.Int); ok && b != nil {
 		return b.Int64()
 	}
+	d.miss(k)
 	return 0
+}
+
+func (d decoded) flag(k string) bool {
+	b, ok := d.args[k].(bool)
+	if !ok {
+		d.miss(k)
+	}
+	return b
 }

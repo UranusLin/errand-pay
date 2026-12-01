@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"crypto/ecdsa"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -385,6 +386,8 @@ func TestIndexer_vaultLifecycle(t *testing.T) {
 	}
 	head, _ := e.c.Eth.BlockNumber(e.ctx)
 	eq(t, "cursor", uint64(cur), head)
+
+	e.assertReplayStable()
 }
 
 func mustAction(t *testing.T, e *env, deposit int64) common.Hash {
@@ -573,5 +576,316 @@ func TestIndexer_runFollowsHeadAndStopsOnCancel(t *testing.T) {
 	}
 	if got := e.count("events"); got != 4 {
 		t.Fatalf("events = %d, want 4", got)
+	}
+}
+
+// snapshot renders every projection table of the env's vault plus table sizes,
+// so two snapshots can be compared byte for byte.
+func (e *env) snapshot() string {
+	e.t.Helper()
+	v, err := e.st.GetVault(e.ctx, e.vault)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	parts := []any{v}
+	for _, f := range []func() (any, error){
+		func() (any, error) { return e.st.ListPayees(e.ctx, e.vault) },
+		func() (any, error) { return e.st.ListTasks(e.ctx, e.vault) },
+		func() (any, error) { return e.st.ListApprovals(e.ctx, e.vault) },
+		func() (any, error) { return e.st.ListOrders(e.ctx, e.vault) },
+		func() (any, error) { return e.st.ListChannels(e.ctx, e.vault) },
+		func() (any, error) { return e.st.ListEvents(e.ctx, e.vault, store.EventPos{}, 10000) },
+	} {
+		r, err := f()
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		parts = append(parts, r)
+	}
+	for _, tb := range []string{"events", "vaults", "payees", "tasks", "approvals", "orders", "channels"} {
+		parts = append(parts, e.count(tb))
+	}
+	b, err := json.Marshal(parts)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return string(b)
+}
+
+// assertReplayStable re-indexes already stored events and requires every
+// projection to stay exactly as it was and no event to be re-published.
+// Re-applying an old event must never overwrite newer state, e.g. a task's spent
+// refreshed at an earlier block, so the first replay deliberately stops a few
+// blocks short of the head, in small batches; the second one replays everything.
+func (e *env) assertReplayStable() {
+	e.t.Helper()
+	before := e.snapshot()
+	sub, unsub := e.idx.Subscribe()
+	defer unsub()
+	e.idx.opts.BatchSize = 3
+	for _, confirmations := range []uint64{3, 0} {
+		e.idx.opts.Confirmations, e.idx.size = confirmations, 3
+		if _, err := e.st.Pool().Exec(e.ctx, `UPDATE cursor SET block = 0`); err != nil {
+			e.t.Fatal(err)
+		}
+		adv, err := e.idx.Step(e.ctx)
+		if err != nil || !adv {
+			e.t.Fatalf("replay (confirmations %d) adv=%v err=%v", confirmations, adv, err)
+		}
+		if after := e.snapshot(); after != before {
+			e.t.Fatalf("replay (confirmations %d) changed state\nbefore: %s\nafter:  %s", confirmations, before, after)
+		}
+	}
+	select {
+	case ev, ok := <-sub:
+		e.t.Fatalf("replay re-published %v (open=%v)", ev.Name, ok)
+	default:
+	}
+}
+
+func (e *env) token() *testbind.MockTUSD8 {
+	e.t.Helper()
+	tok, err := testbind.NewMockTUSD8(e.c.Dep.Token, e.c.Eth)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return tok
+}
+
+// nullVaultEvents lists events stored without a vault, as "address-kind:name".
+func (e *env) nullVaultEvents() []string {
+	e.t.Helper()
+	rows, err := e.st.Pool().Query(e.ctx, `SELECT address, name FROM events WHERE vault IS NULL ORDER BY block, log_index`)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var a []byte
+		var n string
+		if err := rows.Scan(&a, &n); err != nil {
+			e.t.Fatal(err)
+		}
+		switch common.BytesToAddress(a) {
+		case e.c.Dep.Escrow:
+			n = "escrow:" + n
+		case e.c.Dep.PaymentChannel:
+			n = "channel:" + n
+		default:
+			n = "other:" + n
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+func TestIndexer_otherHandlersAndForeignEvents(t *testing.T) {
+	e := newEnv(t, Options{Confirmations: 0})
+	dep := e.c.Dep
+	e.createVault()
+	e.mint(10_000)
+	e.setRules(1000, 50, false)
+	e.mine(e.vaultB.SetPayee(e.auth(e.ownerK), e.merchant, true))
+	task1, task2 := common.Hash{0xaa, 0x01}, common.Hash{0xaa, 0x02}
+	_, ih := e.createTask(task1, 500, 100, 200)
+	e.createTask(task2, 100, 0, 50)
+	opts := &bind.CallOpts{Context: e.ctx}
+
+	// Foreign order and channel: payer/buyer is the deployer, not one of our vaults.
+	deployer := crypto.PubkeyToAddress(e.deployer.PublicKey)
+	tok := e.token()
+	e.mine(tok.Mint(e.auth(e.deployer), deployer, usdc(100)))
+	e.mine(tok.Approve(e.auth(e.deployer), dep.Escrow, usdc(50)))
+	e.mine(tok.Approve(e.auth(e.deployer), dep.PaymentChannel, usdc(50)))
+	foreignOrder := common.Hash{0xf0}
+	e.mine(e.c.Escrow.CreateOrder(e.auth(e.deployer), foreignOrder, e.merchant, usdc(10), e.latestTime()+3600))
+	foreignKey, err := e.c.Escrow.OrderKeyOf(opts, deployer, foreignOrder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mine(e.c.Escrow.MarkFulfilled(e.auth(e.merchK), foreignKey, common.Hash{0xf1}))
+	e.mine(e.c.Channel.Open(e.auth(e.deployer), e.merchant, dep.Token, usdc(10), common.Hash{0xf2}, common.Address{}))
+
+	// Disputed, then refunded order of our vault.
+	orderA := e.payCart(task1, ih, 30) // under the threshold: funded at once
+	keyA, err := e.c.Escrow.OrderKeyOf(opts, e.vault, orderA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mine(e.c.Escrow.MarkFulfilled(e.auth(e.merchK), keyA, common.Hash{0xa1}))
+	e.mine(e.vaultB.DisputeOrder(e.auth(e.ownerK), keyA))
+	e.step()
+	orders, err := e.st.ListOrders(e.ctx, e.vault)
+	if err != nil || len(orders) != 1 {
+		t.Fatalf("orders %v err %v (foreign orders must not be projected)", orders, err)
+	}
+	eq(t, "order status", orders[0].Status, "disputed")
+	e.mine(e.c.Escrow.Resolve(e.auth(e.deployer), keyA, true)) // arbiter refunds the buyer
+	e.step()
+	orders, _ = e.st.ListOrders(e.ctx, e.vault)
+	eq(t, "order status", orders[0].Status, "refunded")
+
+	// HotFunded, Withdrawn, TaskRevoked.
+	e.mine(e.vaultB.FundHot(e.auth(e.deployer), e.session(task1, mustHash(t)(eip712.ActionFundHot(usdc(10)))), usdc(10)))
+	e.mine(e.vaultB.Withdraw(e.auth(e.ownerK), e.owner, usdc(5)))
+	e.mine(e.vaultB.RevokeTask(e.auth(e.ownerK), task2))
+
+	// Channel: open, top up, settle, close with a final voucher.
+	e.mine(e.vaultB.OpenChannel(e.auth(e.deployer), e.session(task1, mustAction(t, e, 40)), e.merchant, usdc(40), common.Hash{7}))
+	chans, err := e.vaultB.TaskChannels(opts, task1)
+	if err != nil || len(chans) != 1 {
+		t.Fatalf("task channels %v err %v", chans, err)
+	}
+	chID := common.Hash(chans[0])
+	e.mine(e.vaultB.TopUpChannel(e.auth(e.deployer), e.session(task1, mustHash(t)(eip712.ActionTopUpChannel(chID, usdc(10)))), chID, usdc(10)))
+	voucher := func(cum int64) []byte {
+		d, err := eip712.VoucherDigest(eip712.ChannelDomain(chaintest.ChainID, dep.PaymentChannel), chID, usdc(cum))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig, err := eip712.Sign(d, e.sessK)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sig
+	}
+	e.mine(e.c.Channel.Settle(e.auth(e.merchK), chID, usdc(15), voucher(15)))
+	e.step()
+	chs, _ := e.st.ListChannels(e.ctx, e.vault)
+	if len(chs) != 1 {
+		t.Fatalf("channels %v", chs)
+	}
+	eqBig(t, "deposit after top-up", chs[0].Deposit, usdc(50))
+	eqBig(t, "settled", chs[0].Settled, usdc(15))
+	eq(t, "finalized", chs[0].Finalized, false)
+	e.mine(e.c.Channel.Close(e.auth(e.merchK), chID, usdc(20), voucher(20)))
+
+	// Unknown topic from our escrow and a log from an unrelated address go through the indexer.
+	otherAddr := common.Address{0x0b, 0xad}
+	orig := e.idx.filterLogs
+	e.idx.filterLogs = func(ctx context.Context, q ethereum.FilterQuery) ([]types.Log, error) {
+		logs, err := orig(ctx, q)
+		for _, a := range q.Addresses {
+			if a == dep.Escrow {
+				bn := q.ToBlock.Uint64()
+				logs = append(logs,
+					types.Log{Address: dep.Escrow, Topics: []common.Hash{{0xde, 0xad}}, Data: []byte{9}, BlockNumber: bn, TxHash: common.Hash{0x01}, Index: 9000},
+					types.Log{Address: otherAddr, Topics: []common.Hash{{0xbe, 0xef}}, BlockNumber: bn, TxHash: common.Hash{0x02}, Index: 9001})
+			}
+		}
+		return logs, err
+	}
+	e.step()
+	e.idx.filterLogs = orig
+
+	chs, _ = e.st.ListChannels(e.ctx, e.vault)
+	eqBig(t, "settled", chs[0].Settled, usdc(20))
+	eqBig(t, "deposit", chs[0].Deposit, usdc(50))
+	eq(t, "finalized", chs[0].Finalized, true)
+	if chs[0].CloseRequestedAt != nil {
+		t.Fatalf("close_requested_at = %d, want NULL", *chs[0].CloseRequestedAt)
+	}
+
+	tasks, _ := e.st.ListTasks(e.ctx, e.vault)
+	if len(tasks) != 2 {
+		t.Fatalf("tasks %v", tasks)
+	}
+	eq(t, "task1 status", tasks[0].Status, "open")
+	eqBig(t, "task1 spent (order 30 + hot 10 + channel 40 + top-up 10)", tasks[0].Spent, usdc(90))
+	onchain, err := e.vaultB.GetTask(opts, task1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqBig(t, "task1 spent vs chain", tasks[0].Spent, onchain.Spent)
+	eq(t, "task2 status", tasks[1].Status, "revoked")
+
+	names := e.eventNames()
+	for _, want := range []string{"OrderDisputed", "OrderRefunded", "HotFunded", "Withdrawn", "TaskRevoked", "ToppedUp", "Settled", "Closed"} {
+		found := false
+		for _, n := range names {
+			found = found || n == want
+		}
+		if !found {
+			t.Fatalf("event %s missing from vault events %v", want, names)
+		}
+	}
+
+	// Foreign events are stored without a vault; foreign rows are not projected.
+	got := e.nullVaultEvents()
+	want := []string{"escrow:OrderCreated", "escrow:OrderFulfilled", "channel:Opened", "escrow:unknown", "other:unknown"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("vault-less events = %v, want %v", got, want)
+	}
+	var foreignChannels, foreignOrders int
+	if err := e.st.Pool().QueryRow(e.ctx, `SELECT count(*) FROM channels WHERE vault IS NULL AND payer = $1`, deployer.Bytes()).Scan(&foreignChannels); err != nil {
+		t.Fatal(err)
+	}
+	eq(t, "foreign channel rows (vault NULL)", foreignChannels, 1)
+	if err := e.st.Pool().QueryRow(e.ctx, `SELECT count(*) FROM orders WHERE buyer = $1`, deployer.Bytes()).Scan(&foreignOrders); err != nil {
+		t.Fatal(err)
+	}
+	eq(t, "foreign order rows", foreignOrders, 0)
+
+	e.assertReplayStable()
+}
+
+func mustHash(t *testing.T) func(common.Hash, error) common.Hash {
+	return func(h common.Hash, err error) common.Hash {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+}
+
+// A projection that asks for a field the decoded event lacks must not write
+// zero values: the savepoint is rolled back and the caller stores the log as
+// "unknown" instead (projector.apply).
+func TestProjector_missingFieldRollsBack(t *testing.T) {
+	e := newEnv(t, Options{Confirmations: 0})
+	e.createVault()
+	e.step()
+
+	tx, err := e.st.Pool().Begin(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(e.ctx) }()
+	p := newProjector(e.ctx, tx, e.idx, map[common.Address]bool{e.vault: true})
+	lg := types.Log{Address: e.vault, TxHash: common.Hash{0x77}, Index: 1, BlockNumber: 1}
+	d := decoded{name: "PayeeSet", args: map[string]any{}, payload: json.RawMessage(`{}`), missing: new([]string)}
+	_, _, err = p.applyDecoded(kindVault, lg, d, time.Now())
+	var mf *errMissingField
+	if !errors.As(err, &mf) || len(mf.fields) != 2 {
+		t.Fatalf("err = %v, want errMissingField for payee and allowed", err)
+	}
+	var n int
+	if err := tx.QueryRow(e.ctx, `SELECT (SELECT count(*) FROM events WHERE tx_hash = $1) + (SELECT count(*) FROM payees)`, lg.TxHash.Bytes()).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	eq(t, "rows left by the rolled back event", n, 0)
+
+	// apply() demotes it to "unknown" and keeps going.
+	ev, isNew, err := p.applyDecoded(kindVault, lg, unknownLog(lg, mf.Error()), time.Now())
+	if err != nil || !isNew || ev.Name != unknownEvent {
+		t.Fatalf("unknown fallback ev=%v new=%v err=%v", ev.Name, isNew, err)
+	}
+}
+
+func TestProjector_unqueriedAddressIsNotAVault(t *testing.T) {
+	e := newEnv(t, Options{Confirmations: 0})
+	tx, err := e.st.Pool().Begin(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(e.ctx) }()
+	p := newProjector(e.ctx, tx, e.idx, map[common.Address]bool{})
+	if _, ok := p.kindOf(common.Address{0x42}); ok {
+		t.Fatal("an address the batch did not query was classified")
+	}
+	if k, ok := p.kindOf(e.c.Dep.Escrow); !ok || k != kindEscrow {
+		t.Fatalf("escrow kind = %v %v", k, ok)
 	}
 }

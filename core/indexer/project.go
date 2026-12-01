@@ -38,39 +38,63 @@ type projector struct {
 	tx  pgx.Tx
 	i   *Indexer
 
+	vaults   map[common.Address]bool // vaults queried for this batch
+	cur      pgx.Tx                  // savepoint of the event being applied
+	curEv    string                  // its name, for warnings
+	curVault *common.Address         // its vault attribution
+
 	rules map[common.Address]bool // vaults whose rules() must be re-read
 	tasks map[taskKey]bool        // tasks whose getTask() must be re-read
 }
 
-func newProjector(ctx context.Context, tx pgx.Tx, i *Indexer) *projector {
-	return &projector{ctx: ctx, tx: tx, i: i, rules: map[common.Address]bool{}, tasks: map[taskKey]bool{}}
+func newProjector(ctx context.Context, tx pgx.Tx, i *Indexer, vaults map[common.Address]bool) *projector {
+	return &projector{ctx: ctx, tx: tx, cur: tx, i: i, vaults: vaults, rules: map[common.Address]bool{}, tasks: map[taskKey]bool{}}
 }
 
-func (p *projector) kindOf(a common.Address) kind {
+// kindOf classifies a log's emitter. Addresses that are neither one of our
+// singleton contracts nor a vault the batch queried are not decoded.
+func (p *projector) kindOf(a common.Address) (kind, bool) {
 	dep := p.i.c.Dep
 	switch a {
 	case dep.Factory:
-		return kindFactory
+		return kindFactory, true
 	case dep.Escrow:
-		return kindEscrow
+		return kindEscrow, true
 	case dep.PaymentChannel:
-		return kindChannel
-	default:
-		return kindVault
+		return kindChannel, true
 	}
+	return kindVault, p.vaults[a]
 }
 
 func (p *projector) exec(sql string, args ...any) error {
-	if _, err := p.tx.Exec(p.ctx, sql, args...); err != nil {
+	if _, err := p.cur.Exec(p.ctx, sql, args...); err != nil {
 		return fmt.Errorf("project: %w", err)
 	}
 	return nil
 }
 
+// update runs a projection UPDATE. A vault-attributed event that changes no row
+// means the projection and the chain disagree, which is logged at WARN. Events of
+// foreign orders and channels (no vault) legitimately match nothing.
+func (p *projector) update(sql string, args ...any) error {
+	tag, err := p.cur.Exec(p.ctx, sql, args...)
+	if err != nil {
+		return fmt.Errorf("project: %w", err)
+	}
+	p.warnIfNoRows(tag.RowsAffected())
+	return nil
+}
+
+func (p *projector) warnIfNoRows(n int64) {
+	if n == 0 && p.curVault != nil {
+		p.i.log.Warn("projection update matched no row", "event", p.curEv, "vault", *p.curVault)
+	}
+}
+
 // optAddr scans a nullable single-column bytea query into an address.
 func (p *projector) optAddr(sql string, args ...any) (*common.Address, error) {
 	var b []byte
-	err := p.tx.QueryRow(p.ctx, sql, args...).Scan(&b)
+	err := p.cur.QueryRow(p.ctx, sql, args...).Scan(&b)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && b == nil) {
 		return nil, nil
 	}
@@ -83,7 +107,7 @@ func (p *projector) optAddr(sql string, args ...any) (*common.Address, error) {
 
 func (p *projector) isVault(a common.Address) (bool, error) {
 	var ok bool
-	if err := p.tx.QueryRow(p.ctx, `SELECT EXISTS (SELECT 1 FROM vaults WHERE address = $1)`, a.Bytes()).Scan(&ok); err != nil {
+	if err := p.cur.QueryRow(p.ctx, `SELECT EXISTS (SELECT 1 FROM vaults WHERE address = $1)`, a.Bytes()).Scan(&ok); err != nil {
 		return false, fmt.Errorf("project lookup: %w", err)
 	}
 	return ok, nil
@@ -93,6 +117,9 @@ func (p *projector) isVault(a common.Address) (bool, error) {
 func (p *projector) attribute(k kind, lg types.Log, d decoded) (*common.Address, error) {
 	switch k {
 	case kindVault:
+		if !p.vaults[lg.Address] {
+			return nil, nil // not a vault we queried: never attribute
+		}
 		a := lg.Address
 		return &a, nil
 	case kindFactory:
@@ -126,10 +153,57 @@ func (p *projector) attribute(k kind, lg types.Log, d decoded) (*common.Address,
 	return nil, nil
 }
 
-// apply stores one log and, when it is new, applies its projection.
+// errMissingField reports that a projection asked for an event argument the
+// decoded event does not have.
+type errMissingField struct{ fields []string }
+
+func (e *errMissingField) Error() string { return fmt.Sprintf("missing event fields %v", e.fields) }
+
+// apply stores one log and, when it is new, applies its projection. Logs from
+// addresses the batch did not ask for, and logs whose projection hits a missing
+// or mistyped argument, are stored as "unknown" (the latter logged at WARN)
+// instead of failing the batch: a renamed ABI field must never write zero
+// values into a projection nor wedge the indexer.
 func (p *projector) apply(lg types.Log, blockTime time.Time) (store.Event, bool, error) {
-	k := p.kindOf(lg.Address)
-	d := p.dec().decode(k, lg)
+	k, known := p.kindOf(lg.Address)
+	d := unknownLog(lg, "")
+	if known {
+		d = p.dec().decode(k, lg)
+	}
+	ev, isNew, err := p.applyDecoded(k, lg, d, blockTime)
+	var mf *errMissingField
+	if errors.As(err, &mf) {
+		p.i.log.Warn("event stored as unknown: projection could not read its fields",
+			"event", d.name, "block", lg.BlockNumber, "log", lg.Index, "fields", mf.fields)
+		return p.applyDecoded(k, lg, unknownLog(lg, mf.Error()), blockTime)
+	}
+	return ev, isNew, err
+}
+
+// applyDecoded runs inside a savepoint so a missing-field error undoes the
+// event row and any partial projection.
+func (p *projector) applyDecoded(k kind, lg types.Log, d decoded, blockTime time.Time) (store.Event, bool, error) {
+	sp, err := p.tx.Begin(p.ctx)
+	if err != nil {
+		return store.Event{}, false, fmt.Errorf("savepoint: %w", err)
+	}
+	p.cur = sp
+	defer func() { p.cur = p.tx }()
+	ev, isNew, err := p.store(k, lg, d, blockTime)
+	if err == nil && len(*d.missing) > 0 {
+		err = &errMissingField{fields: *d.missing}
+	}
+	if err != nil {
+		_ = sp.Rollback(p.ctx)
+		return store.Event{}, false, err
+	}
+	if err := sp.Commit(p.ctx); err != nil {
+		return store.Event{}, false, fmt.Errorf("release savepoint: %w", err)
+	}
+	return ev, isNew, nil
+}
+
+func (p *projector) store(k kind, lg types.Log, d decoded, blockTime time.Time) (store.Event, bool, error) {
 	vault, err := p.attribute(k, lg, d)
 	if err != nil {
 		return store.Event{}, false, err
@@ -138,7 +212,7 @@ func (p *projector) apply(lg types.Log, blockTime time.Time) (store.Event, bool,
 	if vault != nil {
 		vb = vault.Bytes()
 	}
-	tag, err := p.tx.Exec(p.ctx, `
+	tag, err := p.cur.Exec(p.ctx, `
 		INSERT INTO events (tx_hash, log_index, block, block_time, address, vault, name, payload)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (tx_hash, log_index) DO NOTHING`,
@@ -153,6 +227,7 @@ func (p *projector) apply(lg types.Log, blockTime time.Time) (store.Event, bool,
 		Block: lg.BlockNumber, LogIndex: lg.Index, TxHash: lg.TxHash, BlockTime: blockTime,
 		Address: lg.Address, Vault: vault, Name: d.name, Payload: d.payload,
 	}
+	p.curEv, p.curVault = d.name, vault
 	if err := p.project(k, lg, d, ev); err != nil {
 		return store.Event{}, false, fmt.Errorf("%s at block %d log %d: %w", d.name, lg.BlockNumber, lg.Index, err)
 	}
@@ -201,7 +276,7 @@ func (p *projector) vault(v common.Address, d decoded) error {
 		return p.exec(`
 			INSERT INTO payees (vault, payee, allowed) VALUES ($1, $2, $3)
 			ON CONFLICT (vault, payee) DO UPDATE SET allowed = EXCLUDED.allowed`,
-			v.Bytes(), d.addr("payee").Bytes(), d.args["allowed"])
+			v.Bytes(), d.addr("payee").Bytes(), d.flag("allowed"))
 	case "TaskCreated":
 		id := d.hash("taskId")
 		p.touchTask(v, id)
@@ -213,16 +288,16 @@ func (p *projector) vault(v common.Address, d decoded) error {
 	case "TaskClosed":
 		id := d.hash("taskId")
 		p.touchTask(v, id)
-		return p.exec(`UPDATE tasks SET status = 'closed', spent = $3::text::numeric WHERE vault = $1 AND task_id = $2`,
+		return p.update(`UPDATE tasks SET status = 'closed', spent = $3::text::numeric WHERE vault = $1 AND task_id = $2`,
 			v.Bytes(), id.Bytes(), d.num("spent"))
 	case "TaskRevoked":
 		id := d.hash("taskId")
 		p.touchTask(v, id)
-		return p.exec(`UPDATE tasks SET status = 'revoked' WHERE vault = $1 AND task_id = $2`, v.Bytes(), id.Bytes())
+		return p.update(`UPDATE tasks SET status = 'revoked' WHERE vault = $1 AND task_id = $2`, v.Bytes(), id.Bytes())
 	case "ChannelOpened":
 		id := d.hash("taskId")
 		p.touchTask(v, id)
-		return p.exec(`UPDATE channels SET vault = $2, task_id = $3 WHERE channel_id = $1`,
+		return p.update(`UPDATE channels SET vault = $2, task_id = $3 WHERE channel_id = $1`,
 			d.hash("channelId").Bytes(), v.Bytes(), id.Bytes())
 	case "HotFunded":
 		p.touchTask(v, d.hash("taskId"))
@@ -236,19 +311,20 @@ func (p *projector) vault(v common.Address, d decoded) error {
 			v.Bytes(), d.num("id"), id.Bytes(), d.hash("orderId").Bytes(), d.addr("merchant").Bytes(), d.num("amount"))
 	case "ApprovalResolved":
 		var task []byte
-		err := p.tx.QueryRow(p.ctx, `
+		err := p.cur.QueryRow(p.ctx, `
 			UPDATE approvals SET status = $3 WHERE vault = $1 AND id = $2::text::bigint RETURNING task_id`,
 			v.Bytes(), d.num("id"), int16(d.u64("status"))).Scan(&task)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("project: %w", err)
 		}
+		p.warnIfNoRows(int64(len(task) / 32))
 		if task != nil {
 			p.touchTask(v, common.BytesToHash(task)) // reject/expire hand the reservation back
 		}
 	case "CartPaid":
 		id := d.hash("taskId")
 		p.touchTask(v, id)
-		return p.exec(`UPDATE orders SET task_id = $2 WHERE order_key = $1`, d.hash("orderKey").Bytes(), id.Bytes())
+		return p.update(`UPDATE orders SET task_id = $2 WHERE order_key = $1`, d.hash("orderKey").Bytes(), id.Bytes())
 	}
 	return nil
 }
@@ -267,7 +343,7 @@ func (p *projector) escrow(d decoded) error {
 			d.hash("orderKey").Bytes(), buyer.Bytes(), d.addr("merchant").Bytes(), d.hash("orderId").Bytes(),
 			d.num("amount"), d.u64("fulfillBy"), orderCreated)
 	case "OrderFulfilled":
-		return p.exec(`UPDATE orders SET status = $2, proof_hash = $3 WHERE order_key = $1`,
+		return p.update(`UPDATE orders SET status = $2, proof_hash = $3 WHERE order_key = $1`,
 			d.hash("orderKey").Bytes(), orderFulfilled, d.hash("proofHash").Bytes())
 	case "OrderReleased":
 		return p.setOrder(d, orderReleased)
@@ -280,7 +356,7 @@ func (p *projector) escrow(d decoded) error {
 }
 
 func (p *projector) setOrder(d decoded, status string) error {
-	return p.exec(`UPDATE orders SET status = $2 WHERE order_key = $1`, d.hash("orderKey").Bytes(), status)
+	return p.update(`UPDATE orders SET status = $2 WHERE order_key = $1`, d.hash("orderKey").Bytes(), status)
 }
 
 func (p *projector) channel(d decoded, ev store.Event) error {
@@ -299,21 +375,23 @@ func (p *projector) channel(d decoded, ev store.Event) error {
 	case "ToppedUp":
 		// A top-up clears a pending close request (see PaymentChannel.topUp).
 		var vb, tb []byte
-		err := p.tx.QueryRow(p.ctx, `
+		err := p.cur.QueryRow(p.ctx, `
 			UPDATE channels SET deposit = $2::text::numeric, close_requested_at = NULL
 			WHERE channel_id = $1 RETURNING vault, task_id`, id.Bytes(), d.num("newDeposit")).Scan(&vb, &tb)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		if errors.Is(err, pgx.ErrNoRows) {
+			p.warnIfNoRows(0)
+		} else if err != nil {
 			return fmt.Errorf("project: %w", err)
 		}
 		if vb != nil && tb != nil {
 			p.touchTask(common.BytesToAddress(vb), common.BytesToHash(tb)) // top-ups are charged to the task
 		}
 	case "Settled":
-		return p.exec(`UPDATE channels SET settled = $2::text::numeric WHERE channel_id = $1`, id.Bytes(), d.num("cumulativeAmount"))
+		return p.update(`UPDATE channels SET settled = $2::text::numeric WHERE channel_id = $1`, id.Bytes(), d.num("cumulativeAmount"))
 	case "CloseRequested":
-		return p.exec(`UPDATE channels SET close_requested_at = $2 WHERE channel_id = $1`, id.Bytes(), d.u64("at"))
+		return p.update(`UPDATE channels SET close_requested_at = $2 WHERE channel_id = $1`, id.Bytes(), d.u64("at"))
 	case "Closed":
-		return p.exec(`UPDATE channels SET finalized = true, settled = $2::text::numeric WHERE channel_id = $1`, id.Bytes(), d.num("settled"))
+		return p.update(`UPDATE channels SET finalized = true, settled = $2::text::numeric WHERE channel_id = $1`, id.Bytes(), d.num("settled"))
 	}
 	return nil
 }
@@ -322,6 +400,7 @@ func (p *projector) channel(d decoded, ev store.Event) error {
 // batch touched: vault rules and task spend are read from the contract rather
 // than re-derived from events.
 func (p *projector) refresh(block int64) error {
+	p.curVault = nil
 	opts := callOpts(p.ctx, block)
 	for v := range p.rules {
 		vb, err := p.i.c.Vault(v)
@@ -332,7 +411,7 @@ func (p *projector) refresh(block int64) error {
 		if err != nil {
 			return fmt.Errorf("rules of %s at block %d: %w", v, block, err)
 		}
-		if err := p.exec(`
+		if err := p.update(`
 			UPDATE vaults SET daily_limit = $2::text::numeric, auto_approve_threshold = $3::text::numeric, paused = $4
 			WHERE address = $1`, v.Bytes(), r.DailyLimit.String(), r.AutoApproveThreshold.String(), r.Paused); err != nil {
 			return err
@@ -347,7 +426,7 @@ func (p *projector) refresh(block int64) error {
 		if err != nil {
 			return fmt.Errorf("task %s of %s at block %d: %w", tk.task, tk.vault, block, err)
 		}
-		if err := p.exec(`UPDATE tasks SET spent = $3::text::numeric WHERE vault = $1 AND task_id = $2`,
+		if err := p.update(`UPDATE tasks SET spent = $3::text::numeric WHERE vault = $1 AND task_id = $2`,
 			tk.vault.Bytes(), tk.task.Bytes(), t.Spent.String()); err != nil {
 			return err
 		}
