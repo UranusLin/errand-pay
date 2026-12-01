@@ -1,0 +1,239 @@
+@import "tailwindcss";
+
+/* Design tokens: see web/DESIGN.md. Light is the default; dark via [data-theme] or the OS. */
+:root {
+  color-scheme: light;
+  --paper: oklch(0.972 0.008 85);
+  --sheet: oklch(0.993 0.004 85);
+  --sunk: oklch(0.945 0.01 85);
+  --ink: oklch(0.235 0.02 255);
+  --ink-2: oklch(0.44 0.018 255);
+  --ink-3: oklch(0.53 0.015 255);
+  --rule: oklch(0.86 0.012 85);
+  --rule-strong: oklch(0.72 0.015 85);
+  --leash: oklch(0.47 0.085 168);
+  --leash-ink: oklch(0.985 0.01 168);
+  --leash-soft: oklch(0.93 0.03 168);
+  --pending: oklch(0.52 0.11 70);
+  --pending-soft: oklch(0.95 0.04 80);
+  --mined: oklch(0.49 0.12 250);
+  --mined-soft: oklch(0.94 0.03 250);
+  --fail: oklch(0.5 0.17 28);
+  --fail-soft: oklch(0.95 0.03 28);
+  --grid: oklch(0.86 0.012 85 / 0.45);
+  --lift: 0 1px 0 var(--rule), 0 12px 32px -20px oklch(0.2 0.02 255 / 0.35);
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --paper: oklch(0.185 0.008 250);
+    --sheet: oklch(0.225 0.01 250);
+    --sunk: oklch(0.16 0.008 250);
+    --ink: oklch(0.94 0.01 85);
+    --ink-2: oklch(0.76 0.012 85);
+    --ink-3: oklch(0.66 0.012 85);
+    --rule: oklch(0.34 0.012 250);
+    --rule-strong: oklch(0.48 0.012 250);
+    --leash: oklch(0.79 0.1 168);
+    --leash-ink: oklch(0.2 0.03 168);
+    --leash-soft: oklch(0.3 0.045 168);
+    --pending: oklch(0.82 0.12 80);
+    --pending-soft: oklch(0.3 0.05 75);
+    --mined: oklch(0.78 0.1 250);
+    --mined-soft: oklch(0.29 0.05 250);
+    --fail: oklch(0.75 0.14 28);
+    --fail-soft: oklch(0.3 0.06 28);
+    --grid: oklch(0.34 0.012 250 / 0.4);
+    --lift: 0 1px 0 var(--rule), 0 16px 40px -24px oklch(0 0 0 / 0.7);
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: oklch(0.185 0.008 250);
+  --sheet: oklch(0.225 0.01 250);
+  --sunk: oklch(0.16 0.008 250);
+  --ink: oklch(0.94 0.01 85);
+  --ink-2: oklch(0.76 0.012 85);
+  --ink-3: oklch(0.66 0.012 85);
+  --rule: oklch(0.34 0.012 250);
+  --rule-strong: oklch(0.48 0.012 250);
+  --leash: oklch(0.79 0.1 168);
+  --leash-ink: oklch(0.2 0.03 168);
+  --leash-soft: oklch(0.3 0.045 168);
+  --pending: oklch(0.82 0.12 80);
+  --pending-soft: oklch(0.3 0.05 75);
+  --mined: oklch(0.78 0.1 250);
+  --mined-soft: oklch(0.29 0.05 250);
+  --fail: oklch(0.75 0.14 28);
+  --fail-soft: oklch(0.3 0.06 28);
+  --grid: oklch(0.34 0.012 250 / 0.4);
+  --lift: 0 1px 0 var(--rule), 0 16px 40px -24px oklch(0 0 0 / 0.7);
+}
+
+@theme inline {
+  --color-paper: var(--paper);
+  --color-sheet: var(--sheet);
+  --color-sunk: var(--sunk);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-rule: var(--rule);
+  --color-rule-strong: var(--rule-strong);
+  --color-leash: var(--leash);
+  --color-leash-ink: var(--leash-ink);
+  --color-leash-soft: var(--leash-soft);
+  --color-pending: var(--pending);
+  --color-pending-soft: var(--pending-soft);
+  --color-mined: var(--mined);
+  --color-mined-soft: var(--mined-soft);
+  --color-fail: var(--fail);
+  --color-fail-soft: var(--fail-soft);
+  --font-sans: var(--font-plex-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-plex-mono), ui-monospace, "SFMono-Regular", monospace;
+  --font-display: var(--font-instrument), "Iowan Old Style", Georgia, serif;
+  --text-display: clamp(2.75rem, 6vw, 4.75rem);
+  --text-display--line-height: 1.05;
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --shadow-lift: var(--lift);
+  --ease-out-quiet: var(--ease);
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-feature-settings: "ss02";
+  min-height: 100dvh;
+}
+
+/* Every figure is tabular; addresses and amounts use mono. */
+.num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums slashed-zero;
+  letter-spacing: -0.01em;
+}
+
+.label {
+  font-size: 0.75rem;
+  line-height: 1rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+:focus-visible {
+  outline: 2px solid var(--leash);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+::selection {
+  background: var(--leash-soft);
+  color: var(--ink);
+}
+
+/* Graph paper behind the hero and the vault card; never behind body copy. */
+.graph-paper {
+  background-image:
+    linear-gradient(var(--grid) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+  background-size: 24px 24px;
+  background-position: -1px -1px;
+}
+
+/* Blocked / paused: a 45° hatch. */
+.hatch {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--rule-strong) 0 2px,
+    transparent 2px 7px
+  );
+}
+
+/* Skeletons: same box as the content, a slow pulse. */
+.skeleton {
+  background: var(--sunk);
+  border-radius: var(--radius-sm);
+  animation: skeleton-pulse 1.6s var(--ease) infinite;
+}
+@keyframes skeleton-pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+/* Pending tick: a dot walking along a 3-dot track. */
+.tick-track {
+  display: inline-flex;
+  gap: 3px;
+  align-items: center;
+}
+.tick-track > i {
+  width: 4px;
+  height: 4px;
+  border-radius: 1px;
+  background: currentColor;
+  opacity: 0.25;
+  animation: tick-walk 1.2s steps(1) infinite;
+}
+.tick-track > i:nth-child(2) {
+  animation-delay: 0.4s;
+}
+.tick-track > i:nth-child(3) {
+  animation-delay: 0.8s;
+}
+@keyframes tick-walk {
+  0%,
+  33% {
+    opacity: 1;
+  }
+  34%,
+  100% {
+    opacity: 0.25;
+  }
+}
+
+/* Leash fill on first paint. */
+.leash-fill {
+  transform-origin: left center;
+  animation: leash-draw 600ms var(--ease) both;
+}
+@keyframes leash-draw {
+  from {
+    transform: scaleX(0);
+  }
+}
+
+.rise {
+  animation: rise 480ms var(--ease) both;
+}
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+    scroll-behavior: auto !important;
+  }
+  .tick-track > i {
+    opacity: 1;
+  }
+}

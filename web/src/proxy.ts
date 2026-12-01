@@ -1,0 +1,61 @@
+import { NextResponse, type NextRequest } from "next/server";
+
+/**
+ * Per-request nonce Content-Security-Policy (Next's documented strict CSP). A static policy in
+ * next.config headers() would need 'unsafe-inline' for Next's inline bootstrap scripts.
+ *
+ * - script-src: nonce + 'strict-dynamic' only (dev adds 'unsafe-eval' for React's debug stacks).
+ *   Wallet extensions inject their EIP-1193 provider from content scripts, which page CSP does not
+ *   govern, so injected wallets keep working.
+ * - connect-src: same origin (the /api proxy), the Aevum RPC, and WalletConnect's relay/RPC only
+ *   when NEXT_PUBLIC_WC_PROJECT_ID is set.
+ * - style-src-attr 'unsafe-inline': React renders width/position style attributes (meters);
+ *   <style>/<link> stay nonce/self only.
+ */
+export function buildCsp(nonce: string, opts: { dev: boolean; walletConnect: boolean }): string {
+  const wcConnect = opts.walletConnect
+    ? " https://rpc.walletconnect.org https://rpc.walletconnect.com wss://relay.walletconnect.org wss://relay.walletconnect.com https://pulse.walletconnect.org https://api.web3modal.org"
+    : "";
+  const wcFrame = opts.walletConnect ? " https://verify.walletconnect.org https://verify.walletconnect.com" : "";
+  const wcImg = opts.walletConnect ? " https://explorer-api.walletconnect.com https://api.web3modal.org" : "";
+  return [
+    "default-src 'self'",
+    `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'${opts.dev ? " 'unsafe-eval'" : ""}`,
+    `style-src 'self' 'nonce-${nonce}'`,
+    "style-src-attr 'unsafe-inline'",
+    `img-src 'self' data: blob:${wcImg}`,
+    "font-src 'self'",
+    `connect-src 'self' https://rpc-test.qday.info${wcConnect}${opts.dev ? " ws: wss:" : ""}`,
+    `frame-src${wcFrame || " 'none'"}`,
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+}
+
+export function proxy(request: NextRequest) {
+  const nonce = btoa(crypto.randomUUID());
+  const csp = buildCsp(nonce, {
+    dev: process.env.NODE_ENV === "development",
+    walletConnect: !!process.env.NEXT_PUBLIC_WC_PROJECT_ID,
+  });
+  const requestHeaders = new Headers(request.headers);
+  requestHeaders.set("x-nonce", nonce);
+  requestHeaders.set("Content-Security-Policy", csp);
+  const response = NextResponse.next({ request: { headers: requestHeaders } });
+  response.headers.set("Content-Security-Policy", csp);
+  return response;
+}
+
+export const config = {
+  matcher: [
+    {
+      source: "/((?!api/|_next/static|_next/image|favicon.ico|theme-init.js).*)",
+      missing: [
+        { type: "header", key: "next-router-prefetch" },
+        { type: "header", key: "purpose", value: "prefetch" },
+      ],
+    },
+  ],
+};

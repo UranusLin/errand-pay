@@ -1,0 +1,56 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import type { NextConfig } from "next";
+
+/** Backend base URL for the same-origin /api proxy (resolved when the config loads: build and start). */
+const apiUrl = (process.env.ERRAND_API_URL ?? "http://127.0.0.1:8080").replace(/\/+$/, "");
+
+/**
+ * Contract addresses for the landing page, read once from the committed deployment file and
+ * inlined at build time (public data). ERRAND_WEB_DEPLOYMENTS overrides the path (e2e stack).
+ */
+const deploymentsPath =
+  process.env.ERRAND_WEB_DEPLOYMENTS ?? path.join(import.meta.dirname, "..", "contracts", "script", "deployments", "44005.json");
+const deployments = JSON.parse(readFileSync(deploymentsPath, "utf8")) as Record<string, unknown>;
+
+/** Security headers for every response. The CSP itself is per request (nonce) in src/proxy.ts. */
+const securityHeaders = [
+  { key: "X-Content-Type-Options", value: "nosniff" },
+  { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+  { key: "X-Frame-Options", value: "DENY" },
+  { key: "Cross-Origin-Opener-Policy", value: "same-origin-allow-popups" },
+  { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()" },
+  { key: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains" },
+];
+
+const nextConfig: NextConfig = {
+  // Nonce-based CSP needs every page rendered per request, so no static shells / PPR.
+  poweredByHeader: false,
+  // The e2e stack builds into its own directory so it never clobbers a developer's .next.
+  distDir: process.env.ERRAND_WEB_DIST ?? ".next",
+  reactStrictMode: true,
+  env: {
+    NEXT_PUBLIC_ERRAND_DEPLOYMENTS: JSON.stringify({
+      chainId: deployments.chainId,
+      token: deployments.token,
+      factory: deployments.factory,
+      escrow: deployments.escrow,
+      paymentChannel: deployments.paymentChannel,
+    }),
+  },
+  async rewrites() {
+    return {
+      beforeFiles: [{ source: "/api/:path*", destination: `${apiUrl}/:path*` }],
+    };
+  },
+  async headers() {
+    return [{ source: "/:path*", headers: securityHeaders }];
+  },
+  turbopack: {
+    rules: {
+      "*.css": { loaders: ["@tailwindcss/turbopack"], as: "*.css" },
+    },
+  },
+};
+
+export default nextConfig;
