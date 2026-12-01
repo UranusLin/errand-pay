@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -20,14 +21,20 @@ const (
 	testPrefix     = "duffel_test_"
 	defaultTimeout = 10 * time.Second
 	maxRetryWait   = 5 * time.Second
-	maxBody        = 8 << 20
+	maxBody        = 16 << 20
+	findOrdersMax  = 50
 )
+
+var errTooLarge = errors.New("response too large")
 
 // httpClient implements Client. Retry policy: a request is attempted at most
 // twice. 429 is retried for every call (Duffel rejected it before processing).
 // 5xx is retried only for calls that are safe to repeat; POST /air/orders is
 // not, because Duffel documents no server-side idempotency, so a 5xx or
-// timeout there leaves the outcome unknown and is returned to the caller.
+// timeout there leaves the outcome unknown and is returned as an
+// *AmbiguousOrderError. The order POST also carries no Idempotency-Key header
+// and no GetBody: either would let Go's transport silently replay it on a
+// stale keep-alive connection.
 type httpClient struct {
 	token   string
 	base    string
@@ -38,7 +45,9 @@ type httpClient struct {
 
 // New returns a client. The token must be a Duffel test token; live tokens are
 // refused so the service cannot run against live mode. baseURL empty means
-// https://api.duffel.com. hc may be nil.
+// https://api.duffel.com. hc may be nil; a supplied client is copied and its
+// redirect policy replaced (redirects are never followed, so the bearer token
+// cannot be forwarded elsewhere).
 func New(token, baseURL string, hc *http.Client) (Client, error) {
 	if !strings.HasPrefix(token, testPrefix) {
 		return nil, errors.New("duffel: token must be a test-mode token (prefix " + testPrefix + ")")
@@ -46,10 +55,12 @@ func New(token, baseURL string, hc *http.Client) (Client, error) {
 	if baseURL == "" {
 		baseURL = defaultBaseURL
 	}
-	if hc == nil {
-		hc = &http.Client{}
+	cp := http.Client{}
+	if hc != nil {
+		cp = *hc
 	}
-	return &httpClient{token: token, base: strings.TrimRight(baseURL, "/"), hc: hc, timeout: defaultTimeout, sleep: sleepCtx}, nil
+	cp.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &httpClient{token: token, base: strings.TrimRight(baseURL, "/"), hc: &cp, timeout: defaultTimeout, sleep: sleepCtx}, nil
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
@@ -64,10 +75,13 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 }
 
 type callOpts struct {
-	headers  map[string]string
 	retry5xx bool
+	noReplay bool // order POST: never let the transport replay
 }
 
+// do returns the decoded 2xx body in out. Non-2xx become *APIError, transport
+// failures *TransportError, an oversized body a plain error; decode failures
+// are returned as decodeError so callers can treat them as ambiguous.
 func (c *httpClient) do(ctx context.Context, method, path string, in, out any, o callOpts) error {
 	var payload []byte
 	if in != nil {
@@ -85,7 +99,7 @@ func (c *httpClient) do(ctx context.Context, method, path string, in, out any, o
 		}
 		status, hdr, body, err := c.once(ctx, method, path, payload, o)
 		if err != nil {
-			if cerr := ctx.Err(); cerr != nil {
+			if cerr := ctx.Err(); cerr != nil && !o.noReplay {
 				return cerr
 			}
 			return &TransportError{Op: op, Err: err}
@@ -95,7 +109,7 @@ func (c *httpClient) do(ctx context.Context, method, path string, in, out any, o
 				return nil
 			}
 			if err := json.Unmarshal(body, out); err != nil {
-				return fmt.Errorf("duffel: %s: decode response: %w", op, err)
+				return &decodeError{op: op, err: err}
 			}
 			return nil
 		}
@@ -111,7 +125,17 @@ func (c *httpClient) do(ctx context.Context, method, path string, in, out any, o
 	return lastErr
 }
 
-// once performs a single HTTP exchange and returns the status, headers and body.
+type decodeError struct {
+	op  string
+	err error
+}
+
+func (e *decodeError) Error() string {
+	return "duffel: " + e.op + ": decode response: " + e.err.Error()
+}
+func (e *decodeError) Unwrap() error { return e.err }
+
+// once performs a single HTTP exchange.
 func (c *httpClient) once(ctx context.Context, method, path string, payload []byte, o callOpts) (int, http.Header, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
@@ -123,14 +147,14 @@ func (c *httpClient) once(ctx context.Context, method, path string, payload []by
 	if err != nil {
 		return 0, nil, nil, errors.New("build request failed")
 	}
+	if o.noReplay {
+		req.GetBody = nil
+	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Duffel-Version", apiVersion)
 	req.Header.Set("Accept", "application/json")
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
-	}
-	for k, v := range o.headers {
-		req.Header.Set(k, v)
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
@@ -142,36 +166,46 @@ func (c *httpClient) once(ctx context.Context, method, path string, payload []by
 		return 0, nil, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		return 0, nil, nil, err
+	}
+	if len(b) > maxBody {
+		return 0, nil, nil, errTooLarge
 	}
 	return resp.StatusCode, resp.Header, b, nil
 }
 
+// retryDelay reads Retry-After then Ratelimit-Reset (seconds or HTTP-date),
+// defaulting to 1 s and capped at maxRetryWait. Compared in seconds first so
+// huge, Inf or NaN values cannot overflow a Duration.
 func retryDelay(h http.Header) time.Duration {
-	d := time.Second
+	capSec := maxRetryWait.Seconds()
+	sec := 1.0
 	for _, k := range []string{"Retry-After", "Ratelimit-Reset"} {
 		v := strings.TrimSpace(h.Get(k))
 		if v == "" {
 			continue
 		}
-		if n, err := strconv.ParseFloat(v, 64); err == nil && n >= 0 {
-			d = time.Duration(n * float64(time.Second))
+		if n, err := strconv.ParseFloat(v, 64); err == nil {
+			if math.IsNaN(n) || math.IsInf(n, 0) {
+				continue
+			}
+			sec = n
 			break
 		}
 		if t, err := http.ParseTime(v); err == nil {
-			d = time.Until(t)
+			sec = time.Until(t).Seconds()
 			break
 		}
 	}
-	if d < 0 {
-		d = 0
+	if sec < 0 {
+		sec = 0
 	}
-	if d > maxRetryWait {
-		d = maxRetryWait
+	if sec > capSec {
+		sec = capSec
 	}
-	return d
+	return time.Duration(sec * float64(time.Second))
 }
 
 func parseAPIError(status int, body []byte) *APIError {
@@ -208,8 +242,7 @@ type wireOffer struct {
 		RequiresInstantPayment *bool `json:"requires_instant_payment"`
 	} `json:"payment_requirements"`
 	Passengers []struct {
-		ID         string `json:"id"`
-		CabinClass string `json:"cabin_class"`
+		ID string `json:"id"`
 	} `json:"passengers"`
 	Slices []struct {
 		Origin struct {
@@ -224,44 +257,111 @@ type wireOffer struct {
 			Marketing   struct {
 				IATA string `json:"iata_code"`
 			} `json:"marketing_carrier"`
-			FlightNo string `json:"marketing_carrier_flight_number"`
+			FlightNo   string `json:"marketing_carrier_flight_number"`
+			Passengers []struct {
+				CabinClass string `json:"cabin_class"`
+			} `json:"passengers"`
 		} `json:"segments"`
 	} `json:"slices"`
 }
 
-func parseTime(s string) time.Time {
-	for _, l := range []string{time.RFC3339Nano, "2006-01-02T15:04:05", "2006-01-02T15:04"} {
+var cabinRank = map[string]int{"economy": 1, "premium_economy": 2, "business": 3, "first": 4}
+
+// parseInstant parses a timestamp that must carry an offset (Z or +hh:mm).
+func parseInstant(s string) (time.Time, error) {
+	for _, l := range []string{time.RFC3339Nano, time.RFC3339} {
 		if t, err := time.Parse(l, s); err == nil {
-			return t
+			return t, nil
 		}
 	}
-	return time.Time{}
+	return time.Time{}, fmt.Errorf("invalid timestamp %q", s)
 }
 
-func (w wireOffer) toOffer(cabin string) Offer {
+// parseSegmentTime returns the exact string, plus a parsed time only when
+// Duffel sent an offset. A string that is neither form is an error.
+func parseSegmentTime(s string) (local string, t time.Time, err error) {
+	if tt, e := parseInstant(s); e == nil {
+		return s, tt, nil
+	}
+	for _, l := range []string{"2006-01-02T15:04:05", "2006-01-02T15:04"} {
+		if _, e := time.Parse(l, s); e == nil {
+			return s, time.Time{}, nil
+		}
+	}
+	return "", time.Time{}, fmt.Errorf("invalid segment time %q", s)
+}
+
+// toOffer maps the wire offer. Cabin is the lowest class found across all
+// segment passengers (an offer mixing classes is sold as its weakest leg),
+// falling back to fallbackCabin.
+func (w wireOffer) toOffer(fallbackCabin string) (Offer, error) {
+	exp, err := parseInstant(w.ExpiresAt)
+	if err != nil {
+		return Offer{}, fmt.Errorf("duffel: offer %s expires_at: %w", w.ID, err)
+	}
+	instant := w.PaymentRequirements.RequiresInstantPayment == nil || *w.PaymentRequirements.RequiresInstantPayment
 	o := Offer{
-		ID: w.ID, TotalAmount: w.TotalAmount, Currency: w.TotalCurrency, ExpiresAt: parseTime(w.ExpiresAt), Owner: w.Owner.Name, Cabin: cabin,
+		ID: w.ID, TotalAmount: w.TotalAmount, Currency: w.TotalCurrency, ExpiresAt: exp, Owner: w.Owner.Name,
 		// A missing field is treated as "instant payment required": the safe default.
-		RequiresInstantPayment: w.PaymentRequirements.RequiresInstantPayment == nil || *w.PaymentRequirements.RequiresInstantPayment,
+		RequiresInstantPayment: instant, Holdable: !instant,
 	}
 	for _, p := range w.Passengers {
 		o.PassengerIDs = append(o.PassengerIDs, p.ID)
-		if o.Cabin == "" {
-			o.Cabin = p.CabinClass
-		}
 	}
+	lowest := 0
 	for _, s := range w.Slices {
 		sl := Slice{Origin: s.Origin.IATA, Destination: s.Destination.IATA}
+		for _, seg := range s.Segments {
+			for _, p := range seg.Passengers {
+				if r := cabinRank[p.CabinClass]; r > 0 && (lowest == 0 || r < lowest) {
+					lowest = r
+					o.Cabin = p.CabinClass
+				}
+			}
+		}
 		if n := len(s.Segments); n > 0 {
 			first, last := s.Segments[0], s.Segments[n-1]
-			sl.DepartAt, sl.ArriveAt = parseTime(first.DepartingAt), parseTime(last.ArrivingAt)
+			var err error
+			if sl.LocalDepartAt, sl.DepartAt, err = parseSegmentTime(first.DepartingAt); err != nil {
+				return Offer{}, fmt.Errorf("duffel: offer %s: %w", w.ID, err)
+			}
+			if sl.LocalArriveAt, sl.ArriveAt, err = parseSegmentTime(last.ArrivingAt); err != nil {
+				return Offer{}, fmt.Errorf("duffel: offer %s: %w", w.ID, err)
+			}
 			sl.Carrier = first.Marketing.IATA
 			sl.FlightNumber = first.Marketing.IATA + first.FlightNo
 			sl.Stops = n - 1
 		}
 		o.Slices = append(o.Slices, sl)
 	}
-	return o
+	if o.Cabin == "" {
+		o.Cabin = fallbackCabin
+	}
+	return o, nil
+}
+
+type wireOrder struct {
+	ID               string         `json:"id"`
+	Type             string         `json:"type"`
+	BookingReference string         `json:"booking_reference"`
+	TotalAmount      string         `json:"total_amount"`
+	TotalCurrency    string         `json:"total_currency"`
+	Metadata         map[string]any `json:"metadata"`
+	PaymentStatus    struct {
+		PaymentRequiredBy *string `json:"payment_required_by"`
+	} `json:"payment_status"`
+}
+
+func (d wireOrder) toOrder() (Order, error) {
+	o := Order{ID: d.ID, BookingReference: d.BookingReference, TotalAmount: d.TotalAmount, Currency: d.TotalCurrency, Hold: d.Type == "hold"}
+	if o.Hold && d.PaymentStatus.PaymentRequiredBy != nil {
+		t, err := parseInstant(*d.PaymentStatus.PaymentRequiredBy)
+		if err != nil {
+			return Order{}, fmt.Errorf("duffel: order %s payment_required_by: %w", d.ID, err)
+		}
+		o.PaymentRequiredBy = &t
+	}
+	return o, nil
 }
 
 // ---- Client methods ----
@@ -292,7 +392,11 @@ func (c *httpClient) SearchOffers(ctx context.Context, q OfferQuery) ([]Offer, e
 	}
 	offers := make([]Offer, 0, len(out.Data.Offers))
 	for _, w := range out.Data.Offers {
-		offers = append(offers, w.toOffer(q.Cabin))
+		o, err := w.toOffer(q.Cabin)
+		if err != nil {
+			return nil, err
+		}
+		offers = append(offers, o)
 	}
 	return offers, nil
 }
@@ -304,10 +408,27 @@ func (c *httpClient) GetOffer(ctx context.Context, offerID string) (Offer, error
 	if err := c.do(ctx, "GET", "/air/offers/"+url.PathEscape(offerID), nil, &out, callOpts{retry5xx: true}); err != nil {
 		return Offer{}, err
 	}
-	return out.Data.toOffer(""), nil
+	return out.Data.toOffer("")
+}
+
+// validateOrderRequest is shared with the Fake so both reject the same inputs.
+func validateOrderRequest(r OrderRequest) error {
+	if r.OfferID == "" {
+		return errors.New("duffel: OfferID required")
+	}
+	if len(r.Passengers) == 0 {
+		return errors.New("duffel: at least one passenger required")
+	}
+	if !r.Hold && (r.TotalAmount == "" || r.Currency == "") {
+		return errors.New("duffel: TotalAmount and Currency are required for instant orders")
+	}
+	return nil
 }
 
 func (c *httpClient) CreateOrder(ctx context.Context, r OrderRequest) (Order, error) {
+	if err := validateOrderRequest(r); err != nil {
+		return Order{}, err
+	}
 	pax := make([]map[string]string, 0, len(r.Passengers))
 	for _, p := range r.Passengers {
 		pax = append(pax, map[string]string{
@@ -319,45 +440,57 @@ func (c *httpClient) CreateOrder(ctx context.Context, r OrderRequest) (Order, er
 	if r.Hold {
 		in["type"] = "hold"
 	} else {
-		amount, cur := r.TotalAmount, r.Currency
-		if amount == "" || cur == "" {
-			o, err := c.GetOffer(ctx, r.OfferID)
-			if err != nil {
-				return Order{}, err
-			}
-			amount, cur = o.TotalAmount, o.Currency
-		}
 		in["type"] = "instant"
-		in["payments"] = []map[string]string{{"type": "balance", "amount": amount, "currency": cur}}
+		in["payments"] = []map[string]string{{"type": "balance", "amount": r.TotalAmount, "currency": r.Currency}}
 	}
-	opts := callOpts{} // retry5xx false: see httpClient doc
 	if r.IdempotencyKey != "" {
 		in["metadata"] = map[string]string{"idempotency_key": r.IdempotencyKey}
-		opts.headers = map[string]string{"Idempotency-Key": r.IdempotencyKey}
 	}
 	var out struct {
-		Data struct {
-			ID               string `json:"id"`
-			Type             string `json:"type"`
-			BookingReference string `json:"booking_reference"`
-			TotalAmount      string `json:"total_amount"`
-			TotalCurrency    string `json:"total_currency"`
-			PaymentStatus    struct {
-				PaymentRequiredBy *string `json:"payment_required_by"`
-			} `json:"payment_status"`
-		} `json:"data"`
+		Data wireOrder `json:"data"`
 	}
-	if err := c.do(ctx, "POST", "/air/orders", in, &out, opts); err != nil {
+	err := c.do(ctx, "POST", "/air/orders", in, &out, callOpts{noReplay: true})
+	if err != nil {
+		var te *TransportError
+		var de *decodeError
+		var ae *APIError
+		switch {
+		case errors.As(err, &te):
+			return Order{}, &AmbiguousOrderError{Reason: "transport failure", Err: err}
+		case errors.As(err, &de):
+			return Order{}, &AmbiguousOrderError{Reason: "unreadable success response", Err: err}
+		case errors.As(err, &ae) && ae.Status >= 500:
+			return Order{}, &AmbiguousOrderError{Reason: "server error", Err: err}
+		}
 		return Order{}, err
 	}
-	d := out.Data
-	o := Order{ID: d.ID, BookingReference: d.BookingReference, TotalAmount: d.TotalAmount, Currency: d.TotalCurrency, Hold: d.Type == "hold" || (d.Type == "" && r.Hold)}
-	if o.Hold && d.PaymentStatus.PaymentRequiredBy != nil {
-		if t := parseTime(*d.PaymentStatus.PaymentRequiredBy); !t.IsZero() {
-			o.PaymentRequiredBy = &t
-		}
+	if out.Data.ID == "" || out.Data.BookingReference == "" {
+		return Order{}, &AmbiguousOrderError{Reason: "success response without order id or booking reference"}
+	}
+	o, err := out.Data.toOrder()
+	if err != nil {
+		return Order{}, &AmbiguousOrderError{Reason: "unreadable success response", Err: err}
 	}
 	return o, nil
+}
+
+func (c *httpClient) FindOrderByIdempotencyKey(ctx context.Context, key string) (Order, bool, error) {
+	if key == "" {
+		return Order{}, false, errors.New("duffel: empty idempotency key")
+	}
+	var out struct {
+		Data []wireOrder `json:"data"`
+	}
+	if err := c.do(ctx, "GET", "/air/orders?limit="+strconv.Itoa(findOrdersMax), nil, &out, callOpts{retry5xx: true}); err != nil {
+		return Order{}, false, err
+	}
+	for _, w := range out.Data {
+		if v, _ := w.Metadata["idempotency_key"].(string); v == key {
+			o, err := w.toOrder()
+			return o, err == nil, err
+		}
+	}
+	return Order{}, false, nil
 }
 
 func (c *httpClient) CancelOrder(ctx context.Context, orderID string) error {

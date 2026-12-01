@@ -15,8 +15,14 @@ type Client interface {
 	// GetOffer calls GET /air/offers/{id} (fresh price and expiry).
 	GetOffer(ctx context.Context, offerID string) (Offer, error)
 	// CreateOrder calls POST /air/orders. It is never retried after a 5xx or
-	// transport error (see package docs in client.go).
+	// transport error. When the outcome is unknown it returns an
+	// *AmbiguousOrderError (IsAmbiguous): reconcile with FindOrderByIdempotencyKey
+	// instead of resending.
 	CreateOrder(ctx context.Context, r OrderRequest) (Order, error)
+	// FindOrderByIdempotencyKey looks for an order whose metadata.idempotency_key
+	// equals key among the newest 50 orders (GET /air/orders?limit=50). It cannot
+	// see older orders: a false result is "not found among recent orders".
+	FindOrderByIdempotencyKey(ctx context.Context, key string) (Order, bool, error)
 	// CancelOrder runs Duffel's two-step cancellation (quote, then confirm).
 	// An order that is already cancelled counts as success.
 	CancelOrder(ctx context.Context, orderID string) error
@@ -41,16 +47,25 @@ type Offer struct {
 	Slices                 []Slice
 	PassengerIDs           []string // ids to reuse in the order's passengers
 	RequiresInstantPayment bool     // false means a hold order is possible
+	// Holdable is the inverse of RequiresInstantPayment. The real client sets
+	// both. For hand-built offers (Fake) only Holdable is read; it defaults to
+	// false, i.e. instant-only.
+	Holdable bool
 }
 
 // Slice is one directional leg of an offer; multi-segment legs are collapsed
 // (carrier/flight number of the first segment, Stops = segments-1).
 type Slice struct {
 	Origin, Destination string
-	DepartAt, ArriveAt  time.Time // airport-local wall time, labelled UTC
-	Carrier             string    // IATA code of the first segment's marketing carrier
-	FlightNumber        string    // carrier + number, e.g. "ZZ1234"
-	Stops               int
+	// DepartAt/ArriveAt are set only when Duffel sent an explicit UTC offset.
+	// Duffel's segment times carry none (airport-local), so normally these are
+	// zero and LocalDepartAt/LocalArriveAt hold the strings exactly as received
+	// (e.g. "2026-12-20T08:00:00").
+	DepartAt, ArriveAt           time.Time
+	LocalDepartAt, LocalArriveAt string
+	Carrier                      string // IATA code of the first segment's marketing carrier
+	FlightNumber                 string // carrier + number, e.g. "ZZ1234"
+	Stops                        int
 }
 
 // Passenger carries the fields Duffel requires to create an order.

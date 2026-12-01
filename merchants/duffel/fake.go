@@ -3,39 +3,73 @@ package duffel
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
 
 // Fake is a deterministic in-memory Client for other packages' tests. It is
 // safe for concurrent use.
+//
+// Like the real Duffel API (which documents no server-side idempotency) it does
+// NOT de-duplicate by default: a second CreateOrder for the same offer creates
+// a second order, so double booking is observable. Opt in to other behaviours
+// with HonourIdempotency and RejectDuplicateBookings.
 type Fake struct {
-	mu         sync.Mutex
-	offers     map[string]Offer
-	order      []string // offer ids in insertion order
-	expired    map[string]bool
-	orders     []Order
-	byKey      map[string]int // idempotency key -> index in orders
-	cancelled  map[string]bool
-	calls      []OrderRequest
-	failNext   error
-	failInst   bool
-	holdWindow time.Duration
+	mu        sync.Mutex
+	offers    map[string]Offer
+	order     []string // offer ids in insertion order
+	expired   map[string]bool
+	orders    []fakeOrder
+	cancelled map[string]bool
+	calls     []OrderRequest
+
+	failNext        error
+	failAfterCommit error
+	failInst        bool
+	honourIdem      bool
+	rejectDup       bool
+	holdWindow      time.Duration
+}
+
+type fakeOrder struct {
+	Order
+	key     string
+	offerID string
+	paxSig  string
 }
 
 var _ Client = (*Fake)(nil)
 
-// NewFake builds a Fake serving the given offers.
+// NewFake builds a Fake serving the given offers. Hand-built offers are
+// instant-only unless Holdable is set.
 func NewFake(offers []Offer) *Fake {
-	f := &Fake{offers: map[string]Offer{}, expired: map[string]bool{}, byKey: map[string]int{}, cancelled: map[string]bool{}, holdWindow: 72 * time.Hour}
+	f := &Fake{offers: map[string]Offer{}, expired: map[string]bool{}, cancelled: map[string]bool{}, holdWindow: 72 * time.Hour}
 	for _, o := range offers {
-		f.offers[o.ID] = o
+		o.RequiresInstantPayment = !o.Holdable
+		f.offers[o.ID] = cloneOffer(o)
 		f.order = append(f.order, o.ID)
 	}
 	return f
 }
 
-// SetPrice scripts GetOffer/CreateOrder to return a changed price.
+func cloneOffer(o Offer) Offer {
+	o.Slices = append([]Slice(nil), o.Slices...)
+	o.PassengerIDs = append([]string(nil), o.PassengerIDs...)
+	return o
+}
+
+func cloneOrder(o Order) Order {
+	if o.PaymentRequiredBy != nil {
+		t := *o.PaymentRequiredBy
+		o.PaymentRequiredBy = &t
+	}
+	return o
+}
+
+// SetPrice scripts GetOffer/CreateOrder to see a changed price. Callers that
+// pass the old TotalAmount then get a price_changed error.
 func (f *Fake) SetPrice(offerID, amount string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -52,11 +86,20 @@ func (f *Fake) Expire(offerID string) {
 	f.expired[offerID] = true
 }
 
-// FailNextCreate makes the next non-replayed CreateOrder return err once.
+// FailNextCreate makes the next CreateOrder return err once; no order is created.
 func (f *Fake) FailNextCreate(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.failNext = err
+}
+
+// FailNextCreateAfterCommit makes the next successful CreateOrder create and
+// record the order but return an *AmbiguousOrderError wrapping err, modelling a
+// timeout or 5xx after Duffel created the order.
+func (f *Fake) FailNextCreateAfterCommit(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failAfterCommit = err
 }
 
 // FailInstantOnly makes every instant CreateOrder fail with a
@@ -67,7 +110,23 @@ func (f *Fake) FailInstantOnly() {
 	f.failInst = true
 }
 
-// CreateCalls is the number of CreateOrder invocations, including replays and failures.
+// HonourIdempotency (off by default) makes a repeated IdempotencyKey return the
+// first order instead of creating another. Real Duffel is not documented to do so.
+func (f *Fake) HonourIdempotency(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.honourIdem = on
+}
+
+// RejectDuplicateBookings makes an order with the same offer and passengers as
+// an existing one fail with a duplicate_booking APIError.
+func (f *Fake) RejectDuplicateBookings() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rejectDup = true
+}
+
+// CreateCalls is the number of CreateOrder invocations, including failures.
 func (f *Fake) CreateCalls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -78,25 +137,51 @@ func (f *Fake) CreateCalls() int {
 func (f *Fake) Calls() []OrderRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]OrderRequest(nil), f.calls...)
+	out := make([]OrderRequest, len(f.calls))
+	for i, c := range f.calls {
+		c.Passengers = append([]Passenger(nil), c.Passengers...)
+		out[i] = c
+	}
+	return out
 }
 
-// Orders returns the distinct orders created.
+// Orders returns copies of the orders created, oldest first.
 func (f *Fake) Orders() []Order {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]Order(nil), f.orders...)
+	out := make([]Order, len(f.orders))
+	for i, o := range f.orders {
+		out[i] = cloneOrder(o.Order)
+	}
+	return out
 }
 
-// OrderByIdempotencyKey looks up the order created under key.
+// OrderByIdempotencyKey returns the most recent order created under key.
 func (f *Fake) OrderByIdempotencyKey(key string) (Order, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	i, ok := f.byKey[key]
-	if !ok {
+	return f.findLocked(key)
+}
+
+func (f *Fake) findLocked(key string) (Order, bool) {
+	if key == "" {
 		return Order{}, false
 	}
-	return f.orders[i], true
+	for i := len(f.orders) - 1; i >= 0; i-- {
+		if f.orders[i].key == key {
+			return cloneOrder(f.orders[i].Order), true
+		}
+	}
+	return Order{}, false
+}
+
+// FindOrderByIdempotencyKey sees every order, including those created by
+// FailNextCreateAfterCommit.
+func (f *Fake) FindOrderByIdempotencyKey(_ context.Context, key string) (Order, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	o, ok := f.findLocked(key)
+	return o, ok, nil
 }
 
 // Cancelled reports whether CancelOrder succeeded for the order.
@@ -120,15 +205,25 @@ func (f *Fake) SearchOffers(_ context.Context, q OfferQuery) ([]Offer, error) {
 		if s.Origin != q.Origin || s.Destination != q.Destination {
 			continue
 		}
-		if q.Date != "" && s.DepartAt.Format("2006-01-02") != q.Date {
+		if q.Date != "" && sliceDate(s) != q.Date {
 			continue
 		}
 		if q.Cabin != "" && o.Cabin != q.Cabin {
 			continue
 		}
-		out = append(out, o)
+		out = append(out, cloneOffer(o))
 	}
 	return out, nil
+}
+
+func sliceDate(s Slice) string {
+	if !s.DepartAt.IsZero() {
+		return s.DepartAt.Format("2006-01-02")
+	}
+	if len(s.LocalDepartAt) >= 10 {
+		return s.LocalDepartAt[:10]
+	}
+	return ""
 }
 
 func (f *Fake) lookup(id string) (Offer, error) {
@@ -139,7 +234,7 @@ func (f *Fake) lookup(id string) (Offer, error) {
 	if f.expired[id] {
 		return Offer{}, &APIError{Status: 422, Type: "invalid_state_error", Code: "offer_expired", Title: "Offer expired", Message: "offer " + id}
 	}
-	return o, nil
+	return cloneOffer(o), nil
 }
 
 // GetOffer returns the offer with any scripted price, or an expired/not-found error.
@@ -149,14 +244,26 @@ func (f *Fake) GetOffer(_ context.Context, id string) (Offer, error) {
 	return f.lookup(id)
 }
 
-// CreateOrder records the call, honours IdempotencyKey and scripted failures.
+func paxSignature(ps []Passenger) string {
+	parts := make([]string, len(ps))
+	for i, p := range ps {
+		parts[i] = strings.ToLower(p.GivenName + "|" + p.FamilyName + "|" + p.BornOn)
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ";")
+}
+
+// CreateOrder records the call and applies the scripted behaviours.
 func (f *Fake) CreateOrder(_ context.Context, r OrderRequest) (Order, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, r)
-	if r.IdempotencyKey != "" {
-		if i, ok := f.byKey[r.IdempotencyKey]; ok {
-			return f.orders[i], nil
+	if err := validateOrderRequest(r); err != nil {
+		return Order{}, err
+	}
+	if f.honourIdem && r.IdempotencyKey != "" {
+		if o, ok := f.findLocked(r.IdempotencyKey); ok {
+			return o, nil
 		}
 	}
 	if f.failNext != nil {
@@ -171,17 +278,34 @@ func (f *Fake) CreateOrder(_ context.Context, r OrderRequest) (Order, error) {
 	if err != nil {
 		return Order{}, err
 	}
+	if r.Hold && !o.Holdable {
+		// Fake-only code: Duffel documents no specific code for this case.
+		return Order{}, &APIError{Status: 422, Type: "invalid_state_error", Code: "hold_not_available", Title: "Hold not available", Message: "fake: offer requires instant payment"}
+	}
+	if !r.Hold && (r.TotalAmount != o.TotalAmount || r.Currency != o.Currency) {
+		return Order{}, &APIError{Status: 422, Type: "airline_error", Code: "price_changed", Title: "Price changed", Message: "fake: offer price is " + o.TotalAmount + " " + o.Currency}
+	}
+	sig := paxSignature(r.Passengers)
+	if f.rejectDup {
+		for _, e := range f.orders {
+			if e.offerID == r.OfferID && e.paxSig == sig && !f.cancelled[e.ID] {
+				return Order{}, &APIError{Status: 422, Type: "airline_error", Code: "duplicate_booking", Title: "Duplicate booking", Message: "fake: same offer and passengers already booked"}
+			}
+		}
+	}
 	n := len(f.orders) + 1
 	ord := Order{ID: fmt.Sprintf("ord_fake_%02d", n), BookingReference: fmt.Sprintf("FAKE%02d", n), TotalAmount: o.TotalAmount, Currency: o.Currency, Hold: r.Hold}
 	if r.Hold {
 		t := o.ExpiresAt.Add(f.holdWindow)
 		ord.PaymentRequiredBy = &t
 	}
-	f.orders = append(f.orders, ord)
-	if r.IdempotencyKey != "" {
-		f.byKey[r.IdempotencyKey] = n - 1
+	f.orders = append(f.orders, fakeOrder{Order: ord, key: r.IdempotencyKey, offerID: r.OfferID, paxSig: sig})
+	if f.failAfterCommit != nil {
+		err := f.failAfterCommit
+		f.failAfterCommit = nil
+		return Order{}, &AmbiguousOrderError{Reason: "fake: failure after commit", Err: err}
 	}
-	return ord, nil
+	return cloneOrder(ord), nil
 }
 
 // CancelOrder marks a known order cancelled.

@@ -1,0 +1,4 @@
+{"data":[
+{"id":"ord_0009","type":"instant","booking_reference":"OTHER1","total_amount":"10.00","total_currency":"USD","metadata":{"idempotency_key":"other","n":3},"payment_status":{"awaiting_payment":false}},
+{"id":"ord_0002","type":"hold","booking_reference":"HLD456","total_amount":"125.00","total_currency":"USD","metadata":{"idempotency_key":"k1"},"payment_status":{"awaiting_payment":true,"payment_required_by":"2026-12-05T10:00:00Z","price_guarantee_expires_at":null}}],
+"meta":{"limit":50,"before":null,"after":null}}

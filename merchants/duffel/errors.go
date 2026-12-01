@@ -39,6 +39,29 @@ type TransportError struct {
 func (e *TransportError) Error() string { return "duffel: " + e.Op + ": " + e.Err.Error() }
 func (e *TransportError) Unwrap() error { return e.Err }
 
+// AmbiguousOrderError means POST /air/orders may or may not have created an
+// order (transport error, timeout, 5xx, or an unusable 2xx body). The caller
+// must reconcile with FindOrderByIdempotencyKey and must not blindly resend.
+type AmbiguousOrderError struct {
+	Reason string
+	Err    error
+}
+
+func (e *AmbiguousOrderError) Error() string {
+	s := "duffel: order may exist (" + e.Reason + ")"
+	if e.Err != nil {
+		s += ": " + e.Err.Error()
+	}
+	return s
+}
+func (e *AmbiguousOrderError) Unwrap() error { return e.Err }
+
+// IsAmbiguous reports an unknown order-creation outcome.
+func IsAmbiguous(err error) bool {
+	var ae *AmbiguousOrderError
+	return errors.As(err, &ae)
+}
+
 func apiErr(err error) *APIError {
 	var ae *APIError
 	if errors.As(err, &ae) {
@@ -72,11 +95,16 @@ func IsPaymentUnavailable(err error) bool {
 }
 
 // IsPriceChanged reports that the price moved since the offer was quoted.
-func IsPriceChanged(err error) bool { return hasCode(err, "price_changed") }
+func IsPriceChanged(err error) bool {
+	return hasCode(err, "price_changed", "payment_amount_does_not_match_order_amount", "payment_currency_does_not_match_order_currency")
+}
 
 // IsRetryable reports a transient failure (429, 5xx, transport). Whether a
 // retry is safe is the caller's decision, in particular for CreateOrder.
 func IsRetryable(err error) bool {
+	if IsAmbiguous(err) {
+		return false // resending could double-book
+	}
 	if ae := apiErr(err); ae != nil {
 		if ae.Code == "order_not_created" {
 			return false

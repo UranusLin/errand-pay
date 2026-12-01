@@ -12,25 +12,60 @@ func fakeOffers() []Offer {
 	d := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
 	exp := time.Now().Add(time.Hour)
 	return []Offer{
-		{ID: "off_a", TotalAmount: "100.00", Currency: "USD", ExpiresAt: exp, Cabin: "economy", PassengerIDs: []string{"pas_1"}, Slices: []Slice{{Origin: "TPE", Destination: "NRT", DepartAt: d}}},
-		{ID: "off_b", TotalAmount: "300.00", Currency: "USD", ExpiresAt: exp, Cabin: "business", PassengerIDs: []string{"pas_1"}, Slices: []Slice{{Origin: "TPE", Destination: "NRT", DepartAt: d}}},
+		{ID: "off_a", TotalAmount: "100.00", Currency: "USD", ExpiresAt: exp, Cabin: "economy", Holdable: true, PassengerIDs: []string{"pas_1"}, Slices: []Slice{{Origin: "TPE", Destination: "NRT", DepartAt: d}}},
+		{ID: "off_b", TotalAmount: "300.00", Currency: "USD", ExpiresAt: exp, Cabin: "business", PassengerIDs: []string{"pas_1"}, Slices: []Slice{{Origin: "TPE", Destination: "NRT", LocalDepartAt: "2026-12-20T08:00:00"}}},
 		{ID: "off_c", TotalAmount: "90.00", Currency: "USD", ExpiresAt: exp, Cabin: "economy", PassengerIDs: []string{"pas_1"}, Slices: []Slice{{Origin: "TPE", Destination: "KIX", DepartAt: d}}},
 	}
 }
 
+var ada = []Passenger{{ID: "pas_1", GivenName: "Ada", FamilyName: "Lovelace", BornOn: "1990-01-01"}}
+
+func inst(offer, amount, key string) OrderRequest {
+	return OrderRequest{OfferID: offer, TotalAmount: amount, Currency: "USD", IdempotencyKey: key, Passengers: ada}
+}
+
+func hold(offer, key string) OrderRequest {
+	return OrderRequest{OfferID: offer, Hold: true, IdempotencyKey: key, Passengers: ada}
+}
+
 func TestFake_searchFilters(t *testing.T) {
 	f := NewFake(fakeOffers())
-	got, _ := f.SearchOffers(context.Background(), OfferQuery{Origin: "TPE", Destination: "NRT", Date: "2026-12-20", Cabin: "economy", Adults: 1})
+	ctx := context.Background()
+	got, _ := f.SearchOffers(ctx, OfferQuery{Origin: "TPE", Destination: "NRT", Date: "2026-12-20", Cabin: "economy", Adults: 1})
 	if len(got) != 1 || got[0].ID != "off_a" {
 		t.Errorf("%+v", got)
 	}
-	got, _ = f.SearchOffers(context.Background(), OfferQuery{Origin: "TPE", Destination: "NRT", Date: "2026-12-21"})
-	if len(got) != 0 {
+	if got, _ = f.SearchOffers(ctx, OfferQuery{Origin: "TPE", Destination: "NRT", Date: "2026-12-21"}); len(got) != 0 {
 		t.Errorf("date filter %+v", got)
 	}
-	got, _ = f.SearchOffers(context.Background(), OfferQuery{Origin: "TPE", Destination: "NRT", Date: "2026-12-20"})
-	if len(got) != 2 {
-		t.Errorf("empty cabin should match all: %+v", got)
+	if got, _ = f.SearchOffers(ctx, OfferQuery{Origin: "TPE", Destination: "NRT", Date: "2026-12-20"}); len(got) != 2 {
+		t.Errorf("empty cabin should match all (local-time offer too): %+v", got)
+	}
+}
+
+func TestFake_holdableDefaultsToInstantOnlyAndCopies(t *testing.T) {
+	f := NewFake(fakeOffers())
+	ctx := context.Background()
+	o, _ := f.GetOffer(ctx, "off_b")
+	if !o.RequiresInstantPayment || o.Holdable {
+		t.Errorf("default must be instant-only: %+v", o)
+	}
+	a, _ := f.GetOffer(ctx, "off_a")
+	if a.RequiresInstantPayment || !a.Holdable {
+		t.Errorf("holdable: %+v", a)
+	}
+	a.PassengerIDs[0] = "mutated"
+	a.Slices[0].Origin = "XXX"
+	again, _ := f.GetOffer(ctx, "off_a")
+	if again.PassengerIDs[0] != "pas_1" || again.Slices[0].Origin != "TPE" {
+		t.Error("returned offer aliases fake state")
+	}
+	_, err := f.CreateOrder(ctx, hold("off_b", "k"))
+	if err == nil {
+		t.Error("hold on instant-only offer must fail")
+	}
+	if _, err := f.CreateOrder(ctx, hold("off_a", "k")); err != nil {
+		t.Error(err)
 	}
 }
 
@@ -50,30 +85,100 @@ func TestFake_getOfferScripts(t *testing.T) {
 	}
 }
 
-func TestFake_createOrderRefsAndIdempotency(t *testing.T) {
+func TestFake_doubleBookingIsObservableByDefault(t *testing.T) {
 	f := NewFake(fakeOffers())
 	ctx := context.Background()
-	r := OrderRequest{OfferID: "off_a", IdempotencyKey: "k1"}
-	o1, err := f.CreateOrder(ctx, r)
+	o1, err := f.CreateOrder(ctx, inst("off_a", "100.00", "k1"))
 	if err != nil || o1.BookingReference != "FAKE01" || o1.TotalAmount != "100.00" || o1.Hold {
 		t.Fatalf("%+v %v", o1, err)
 	}
-	o1b, _ := f.CreateOrder(ctx, r)
-	if o1b.ID != o1.ID || o1b.BookingReference != "FAKE01" {
-		t.Errorf("replay %+v", o1b)
+	o2, _ := f.CreateOrder(ctx, inst("off_a", "100.00", "k1"))
+	if o2.ID == o1.ID || o2.BookingReference != "FAKE02" || len(f.Orders()) != 2 || f.CreateCalls() != 2 {
+		t.Errorf("second order expected: %+v orders %d", o2, len(f.Orders()))
 	}
-	o2, _ := f.CreateOrder(ctx, OrderRequest{OfferID: "off_b", Hold: true, IdempotencyKey: "k2"})
-	if o2.BookingReference != "FAKE02" || !o2.Hold || o2.PaymentRequiredBy == nil {
-		t.Errorf("%+v", o2)
+	h, _ := f.CreateOrder(ctx, hold("off_a", "k3"))
+	if !h.Hold || h.PaymentRequiredBy == nil {
+		t.Errorf("%+v", h)
 	}
-	if len(f.Orders()) != 2 || f.CreateCalls() != 3 {
-		t.Errorf("orders %d calls %d", len(f.Orders()), f.CreateCalls())
-	}
-	if got, ok := f.OrderByIdempotencyKey("k2"); !ok || got.ID != o2.ID {
-		t.Errorf("lookup %+v %v", got, ok)
+	if got, ok := f.OrderByIdempotencyKey("k1"); !ok || got.ID != o2.ID {
+		t.Errorf("lookup returns the latest: %+v", got)
 	}
 	if _, ok := f.OrderByIdempotencyKey("zz"); ok {
 		t.Error("phantom")
+	}
+	orders := f.Orders()
+	*orders[2].PaymentRequiredBy = time.Time{}
+	if f.Orders()[2].PaymentRequiredBy.IsZero() {
+		t.Error("Orders aliases internal pointer")
+	}
+}
+
+func TestFake_honourIdempotency(t *testing.T) {
+	f := NewFake(fakeOffers())
+	f.HonourIdempotency(true)
+	ctx := context.Background()
+	o1, _ := f.CreateOrder(ctx, inst("off_a", "100.00", "k1"))
+	o2, _ := f.CreateOrder(ctx, inst("off_a", "100.00", "k1"))
+	if o1.ID != o2.ID || len(f.Orders()) != 1 || f.CreateCalls() != 2 {
+		t.Errorf("%+v %+v orders %d", o1, o2, len(f.Orders()))
+	}
+}
+
+func TestFake_rejectDuplicateBookings(t *testing.T) {
+	f := NewFake(fakeOffers())
+	f.RejectDuplicateBookings()
+	ctx := context.Background()
+	if _, err := f.CreateOrder(ctx, inst("off_a", "100.00", "k1")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.CreateOrder(ctx, inst("off_a", "100.00", "k2"))
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Code != "duplicate_booking" {
+		t.Errorf("%v", err)
+	}
+	other := inst("off_a", "100.00", "k3")
+	other.Passengers = []Passenger{{ID: "pas_1", GivenName: "Grace", FamilyName: "Hopper", BornOn: "1985-02-02"}}
+	if _, err := f.CreateOrder(ctx, other); err != nil {
+		t.Errorf("different passengers allowed: %v", err)
+	}
+}
+
+func TestFake_failAfterCommit(t *testing.T) {
+	f := NewFake(fakeOffers())
+	ctx := context.Background()
+	boom := errors.New("timeout")
+	f.FailNextCreateAfterCommit(boom)
+	_, err := f.CreateOrder(ctx, inst("off_a", "100.00", "k1"))
+	if !IsAmbiguous(err) || !errors.Is(err, boom) {
+		t.Fatalf("%v", err)
+	}
+	if len(f.Orders()) != 1 {
+		t.Fatal("order must exist")
+	}
+	got, ok, ferr := f.FindOrderByIdempotencyKey(ctx, "k1")
+	if ferr != nil || !ok || got.BookingReference != "FAKE01" {
+		t.Errorf("reconcile: %+v %v %v", got, ok, ferr)
+	}
+	if _, err := f.CreateOrder(ctx, inst("off_a", "100.00", "k2")); err != nil {
+		t.Errorf("only the next call fails: %v", err)
+	}
+}
+
+func TestFake_priceChangedAndValidation(t *testing.T) {
+	f := NewFake(fakeOffers())
+	ctx := context.Background()
+	f.SetPrice("off_a", "111.00")
+	if _, err := f.CreateOrder(ctx, inst("off_a", "100.00", "k")); !IsPriceChanged(err) {
+		t.Errorf("want price_changed, got %v", err)
+	}
+	if _, err := f.CreateOrder(ctx, inst("off_a", "111.00", "k")); err != nil {
+		t.Errorf("current price accepted: %v", err)
+	}
+	if _, err := f.CreateOrder(ctx, OrderRequest{OfferID: "off_a", Passengers: ada}); err == nil {
+		t.Error("instant without price must fail like the real client")
+	}
+	if len(f.Orders()) != 1 {
+		t.Error("failures must not create orders")
 	}
 }
 
@@ -81,10 +186,10 @@ func TestFake_scriptedFailures(t *testing.T) {
 	f := NewFake(fakeOffers())
 	ctx := context.Background()
 	f.FailInstantOnly()
-	if _, err := f.CreateOrder(ctx, OrderRequest{OfferID: "off_a", IdempotencyKey: "a"}); !IsPaymentUnavailable(err) {
+	if _, err := f.CreateOrder(ctx, inst("off_a", "100.00", "a")); !IsPaymentUnavailable(err) {
 		t.Errorf("instant: %v", err)
 	}
-	if _, err := f.CreateOrder(ctx, OrderRequest{OfferID: "off_a", Hold: true, IdempotencyKey: "a2"}); err != nil {
+	if _, err := f.CreateOrder(ctx, hold("off_a", "a2")); err != nil {
 		t.Errorf("hold: %v", err)
 	}
 	if len(f.Orders()) != 1 {
@@ -92,30 +197,35 @@ func TestFake_scriptedFailures(t *testing.T) {
 	}
 	boom := &APIError{Status: 500}
 	f.FailNextCreate(boom)
-	if _, err := f.CreateOrder(ctx, OrderRequest{OfferID: "off_a", Hold: true, IdempotencyKey: "b"}); !errors.Is(err, boom) {
+	if _, err := f.CreateOrder(ctx, hold("off_a", "b")); !errors.Is(err, boom) {
 		t.Errorf("got %v", err)
 	}
-	if _, err := f.CreateOrder(ctx, OrderRequest{OfferID: "off_a", Hold: true, IdempotencyKey: "b"}); err != nil {
+	if _, err := f.CreateOrder(ctx, hold("off_a", "b")); err != nil {
 		t.Errorf("next call should succeed: %v", err)
 	}
 	f.Expire("off_c")
-	if _, err := f.CreateOrder(ctx, OrderRequest{OfferID: "off_c", Hold: true}); !IsOfferExpired(err) {
+	if _, err := f.CreateOrder(ctx, hold("off_c", "")); !IsOfferExpired(err) {
 		t.Errorf("expired offer: %v", err)
 	}
 	if err := f.CancelOrder(ctx, "ghost"); err == nil {
 		t.Error("cancel unknown")
 	}
+	if err := f.CancelOrder(ctx, "ord_fake_01"); err != nil || !f.Cancelled("ord_fake_01") {
+		t.Error("cancel known")
+	}
 }
 
 func TestFake_concurrent(t *testing.T) {
 	f := NewFake(fakeOffers())
+	f.HonourIdempotency(true)
 	var wg sync.WaitGroup
 	for i := 0; i < 50; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = f.CreateOrder(context.Background(), OrderRequest{OfferID: "off_a", IdempotencyKey: "same"})
+			_, _ = f.CreateOrder(context.Background(), inst("off_a", "100.00", "same"))
 			_, _ = f.SearchOffers(context.Background(), OfferQuery{Origin: "TPE", Destination: "NRT", Date: "2026-12-20"})
+			_, _, _ = f.FindOrderByIdempotencyKey(context.Background(), "same")
 		}()
 	}
 	wg.Wait()
@@ -123,5 +233,3 @@ func TestFake_concurrent(t *testing.T) {
 		t.Errorf("orders %d calls %d", len(f.Orders()), f.CreateCalls())
 	}
 }
-
-var _ Client = (*Fake)(nil)

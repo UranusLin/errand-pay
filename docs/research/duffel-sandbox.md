@@ -128,16 +128,42 @@ the making-requests page does not mention it). A third-party Elixir client sends
 every POST (https://hex.pm/packages/duffel/0.1.0/files), but we found no Duffel statement that the server honours it.
 UNVERIFIED. What we did:
 
-- `OrderRequest.IdempotencyKey` is sent as header `Idempotency-Key` (harmless if ignored) AND stored in the order
-  `metadata.idempotency_key` (metadata is a documented free-form key/value object that Duffel does not interpret,
-  https://duffel.com/docs/api/v2/orders/create-order; do not store sensitive data in it).
-- Consequence: neither guarantees server-side de-duplication. The client therefore NEVER auto-retries
-  `POST /air/orders` after a 5xx, timeout or connection error (outcome unknown: the caller must look the order up
-  by `metadata.idempotency_key` / reconcile before re-sending, or accept a possible duplicate). It only retries on
-  429, where Duffel rejected the request before processing.
+- `OrderRequest.IdempotencyKey` is stored ONLY in the order `metadata.idempotency_key` (metadata is a documented
+  free-form key/value object that Duffel does not interpret,
+  https://duffel.com/docs/api/v2/orders/create-order; do not store sensitive data in it). No `Idempotency-Key`
+  header is sent: Duffel documents none, and Go's transport treats a POST carrying that header as safely replayable,
+  so a stale keep-alive reset could silently double-send the order (covered by a test; `GetBody` is also cleared).
+- Consequence: nothing guarantees server-side de-duplication. The client NEVER auto-retries `POST /air/orders` after a
+  5xx, timeout or connection error; it returns `*AmbiguousOrderError` (`IsAmbiguous`), and the caller must reconcile
+  with `FindOrderByIdempotencyKey` before deciding anything. It only retries on 429, where Duffel rejected the request
+  before processing. An unusable 2xx (no id / no booking_reference / undecodable) is also ambiguous.
+- `FindOrderByIdempotencyKey` uses `GET /air/orders?limit=50` and matches `metadata.idempotency_key` client-side.
+  Pagination (`limit` 1-200 default 50, `after` cursor, `meta.after`) is documented at
+  https://duffel.com/docs/api/overview/pagination; the page does NOT state default ordering. The List orders page
+  (https://duffel.com/docs/api/v2/orders/get-orders) could not be read, so supported filters (booking_reference?
+  awaiting_payment?) and metadata filtering are UNVERIFIED. Limitation: only the newest 50 orders are examined (assuming
+  newest-first, UNVERIFIED); an older order is reported as not found.
 - Mitigating protection in the API itself: errors `duplicate_booking`, `order_creation_already_attempted` and
   `offer_request_already_booked` exist (https://duffel.com/docs/api/overview/errors), so a blind resend of the same
   offer/passengers is likely to fail rather than double-book. UNVERIFIED in practice.
+
+### 4.4 Fixture provenance and response details
+
+- `testdata/offer_request.json` mirrors the offer-request response (https://duffel.com/docs/api/v2/offer-requests/create-offer-request)
+  with offers shaped per https://duffel.com/docs/api/v2/offers/get-offer-by-id; `testdata/offer.json` mirrors the offer object.
+- Cabin class is NOT on the offer's top-level `passengers[]` (those carry id, type, names, age, fare_type); it is at
+  `slices[].segments[].passengers[].cabin_class`. `Offer.Cabin` is the lowest class found across all segment passengers
+  (economy < premium_economy < business < first), because a mixed-cabin offer is only as good as its weakest leg.
+- Timestamps: segment `departing_at`/`arriving_at` have NO offset (`2020-06-13T16:38:02`, airport-local);
+  `expires_at` is ISO 8601 with ms and `Z`; `payment_required_by`/`price_guarantee_expires_at` use `Z` without ms
+  (same offer page). We expose segment times as `Slice.LocalDepartAt/LocalArriveAt` strings exactly as received and only
+  fill `DepartAt/ArriveAt` if an offset is present. Unparseable times are errors.
+- `testdata/order_instant.json`, `order_hold.json`, `orders_list.json` mirror the order object
+  (https://duffel.com/docs/api/v2/orders/create-order: `booking_reference`, `type`, `payment_status`, `metadata`).
+  `cancellation_*.json` mirror https://duffel.com/docs/guides/cancelling-an-order. `error_*.json` mirror
+  https://duffel.com/docs/api/overview/errors.
+- Instant orders now REQUIRE `TotalAmount` and `Currency` (no implicit GetOffer); hold orders send no payment.
+- Redirects are never followed; responses over 16 MiB are an explicit error.
 
 ## 5. Cancellation (two steps)
 
@@ -222,11 +248,15 @@ curl -si "${H[@]}" https://api.duffel.com/air/offers/$OFFER_ID
 curl -si "${H[@]}" -X POST https://api.duffel.com/air/orders -d '{"data":{"type":"instant","selected_offers":["'$OFFER_ID'"],"payments":[{"type":"balance","amount":"'$AMOUNT'","currency":"'$CUR'"}],"metadata":{"idempotency_key":"verify-1"},"passengers":[{"id":"'$PAX_ID'","title":"mr","gender":"m","given_name":"Test","family_name":"Traveller","born_on":"1990-01-01","email":"test@example.com","phone_number":"+886912345678"}]}}'
 # 5. Hold order on an offer with requires_instant_payment=false: confirm payment_status.payment_required_by and booking_reference.
 #    Also try hold on an offer with requires_instant_payment=true: record the error code (expect a 422).
-# 6. Idempotency: repeat call 4 with `-H "Idempotency-Key: verify-1"` on the same offer twice. Record whether the second returns
+# 6. Idempotency: repeat call 4 twice with the same metadata.idempotency_key (and, only as an experiment, with an Idempotency-Key header). Record whether the second returns
 #    the same order, a duplicate_booking-type error, or a second order. Decides whether a 5xx retry on POST /air/orders is ever safe.
 # 7. Cancel: quote then confirm, on (a) the instant order, (b) the hold order. Record whether (b) is cancellable.
 curl -si "${H[@]}" -X POST https://api.duffel.com/air/order_cancellations -d '{"data":{"order_id":"'$ORDER_ID'"}}'
 curl -si "${H[@]}" -X POST https://api.duffel.com/air/order_cancellations/$CANCEL_ID/actions/confirm
 # 8. Latency of the order create call (time it): does it exceed 10 s?  curl -w '%{time_total}\n'
+# 8b. List orders: GET /air/orders?limit=50 -- confirm ordering (newest first?), that metadata.idempotency_key
+#     of the orders created in steps 4-5 is returned, and whether a metadata/booking_reference filter exists
+#     (try ?booking_reference=XXXX). Confirms FindOrderByIdempotencyKey.
+curl -si "${H[@]}" 'https://api.duffel.com/air/orders?limit=50'
 # 9. Confirm instant balance failure code if possible (insufficient_balance vs other) and ratelimit header names/limits.
 ```
