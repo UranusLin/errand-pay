@@ -1,0 +1,121 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { expect, test, type Page } from "@playwright/test";
+import { createWalletClient, http, parseAbi, type Hex } from "viem";
+import { generatePrivateKey } from "viem/accounts";
+import { privateKeyToAccount } from "viem/accounts";
+import { installTestWallet } from "./wallet";
+
+interface StackInfo {
+  rpc: string;
+  token: Hex;
+  deployerPk: Hex;
+}
+
+const stack = JSON.parse(readFileSync(path.join(import.meta.dirname, ".stack.json"), "utf8")) as StackInfo;
+const SHOTS = path.join(import.meta.dirname, "screenshots");
+const PAYEE = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"; // anvil #2
+
+/** Funds the vault the way an owner would, but from Node: the browser wallet never sends. */
+async function mintTo(to: Hex, amount: bigint) {
+  const client = createWalletClient({ account: privateKeyToAccount(stack.deployerPk), transport: http(stack.rpc) });
+  await client.writeContract({
+    address: stack.token,
+    abi: parseAbi(["function mint(address to, uint256 amount)"]),
+    functionName: "mint",
+    args: [to, amount],
+    chain: null,
+  });
+}
+
+async function shoot(page: Page, name: string) {
+  for (const scheme of ["light", "dark"] as const) {
+    for (const [label, width, height] of [
+      ["desktop", 1440, 900],
+      ["mobile", 390, 844],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      await page.emulateMedia({ colorScheme: scheme, reducedMotion: "reduce" });
+      await page.waitForTimeout(150);
+      await page.screenshot({ path: path.join(SHOTS, `${name}-${scheme}-${label}.png`), fullPage: true, animations: "disabled" });
+    }
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
+}
+
+test("connect → sign in → create vault → rules → payee → reload, without the wallet ever sending", async ({ page }) => {
+  const wallet = await installTestWallet(page, generatePrivateKey());
+  const consoleErrors: string[] = [];
+  page.on("console", (m) => {
+    if (m.type() === "error") consoleErrors.push(m.text());
+  });
+
+  // Landing
+  await page.goto("/");
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("Send your AI on errands");
+  await expect(page.getByText("Testnet demo").first()).toBeVisible();
+  await shoot(page, "landing");
+
+  // Connect → /vault shows the sign-in gate
+  await page.getByRole("button", { name: "Connect wallet" }).click();
+  await page.waitForURL("**/vault");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+
+  // No vault yet → create it (relayer deploys; the wallet signs nothing)
+  const create = page.getByRole("button", { name: "Create vault" });
+  await expect(create).toBeVisible();
+  await create.click();
+  await expect(page.getByTestId("vault-balance")).toBeVisible({ timeout: 90_000 });
+  const vaultAddress = (await page.getByTestId("fund-address").textContent())!.trim() as Hex;
+  expect(vaultAddress).toMatch(/^0x[0-9a-fA-F]{40}$/);
+
+  // Known-merchants endpoint is not there with the agent disabled → strip hidden silently
+  await expect(page.getByTestId("known-merchants")).toHaveCount(0);
+
+  // Fund from outside the dashboard
+  await mintTo(vaultAddress, 250_000_000n);
+
+  // Rules: threshold above the limit is caught before signing
+  const rules = page.locator("#rules");
+  await rules.getByTestId("rules-daily-limit").fill("50");
+  await rules.getByTestId("rules-threshold").fill("60");
+  await rules.getByRole("button", { name: "Save rules" }).click();
+  await expect(rules.getByText("Must not be above the daily limit.")).toBeVisible();
+  await rules.getByTestId("rules-threshold").fill("1e3");
+  await expect(rules.getByText(/Use digits/)).toBeVisible();
+  await rules.getByTestId("rules-threshold").fill("5.5");
+  await rules.getByRole("button", { name: "Save rules" }).click();
+  await expect(rules.locator('[data-op-state="indexed"]')).toContainText("Rules saved and indexed.", { timeout: 90_000 });
+
+  // Payee: a bad checksum is refused, then a good one is allowed
+  const payees = page.locator("#payees");
+  await payees.getByTestId("payee-input").fill("0x3C44CdDdB6a900fa2b585dd299e03d12FA4293Bc");
+  await payees.getByRole("button", { name: "Allow payee" }).click();
+  await expect(payees.getByText(/checksum doesn't match/)).toBeVisible();
+  await payees.getByTestId("payee-input").fill(PAYEE.toLowerCase());
+  await payees.getByRole("button", { name: "Allow payee" }).click();
+  await expect(payees.locator('[data-op-state="indexed"]')).toContainText("Payee allowed.", { timeout: 90_000 });
+
+  // Reload: everything comes back from the API (cookie session + indexer)
+  await page.reload();
+  await expect(page.getByTestId("rules-daily-limit")).toHaveValue("50.00");
+  await expect(page.getByTestId("rules-threshold")).toHaveValue("5.50");
+  await expect(page.getByTestId("payee-row")).toContainText(PAYEE);
+  await expect(page.getByTestId("vault-balance")).toContainText("250.00");
+  await expect(page.getByRole("meter")).toHaveAttribute("aria-valuetext", /50\.00 tUSD8 of 50\.00 tUSD8 left today/);
+
+  await shoot(page, "vault");
+
+  // The wallet only signed: SIWE (personal_sign) and owner ops (eth_signTypedData_v4).
+  expect(wallet.sendTransactionCalls).toBe(0);
+  expect(wallet.calls).not.toContain("eth_sendTransaction");
+  expect(wallet.calls).toContain("personal_sign");
+  expect(wallet.calls.filter((m) => m === "eth_signTypedData_v4")).toHaveLength(2);
+
+  // Strict CSP held: no violations, no console errors.
+  const csp = await page.evaluate(() => (window as unknown as { __csp: string[] }).__csp);
+  expect(csp).toEqual([]);
+  // Expected 401/404 responses (session probe, optional merchants endpoint) log "Failed to load resource".
+  expect(consoleErrors.filter((e) => !/Failed to load resource/.test(e))).toEqual([]);
+});
