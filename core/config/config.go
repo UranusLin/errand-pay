@@ -210,8 +210,9 @@ func urlList(name, def string, limit int) ([]string, error) {
 			continue
 		}
 		u, err := url.Parse(part)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return nil, fmt.Errorf("%s must be a comma-separated list of http(s) URLs", name)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+			u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(part, "#") {
+			return nil, fmt.Errorf("%s must be a comma-separated list of http(s) URLs without credentials, query or fragment", name)
 		}
 		out = append(out, part)
 	}

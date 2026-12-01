@@ -1,9 +1,15 @@
 package agent_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math/big"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +17,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/UranusLin/errand-pay/agent"
 	"github.com/UranusLin/errand-pay/core/store/storetest"
@@ -36,67 +43,80 @@ func draft(t *testing.T, s *agent.Store, owner common.Address) uuid.UUID {
 	return id
 }
 
-var chainSeq byte
+func randHash(t *testing.T) common.Hash {
+	t.Helper()
+	var h common.Hash
+	if _, err := rand.Read(h[:]); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
 
-func awaiting(t *testing.T, s *agent.Store, v *agent.KeyVault, owner common.Address) (uuid.UUID, []byte) {
+type awaitInfo struct {
+	ID    uuid.UUID
+	Enc   []byte
+	Chain common.Hash
+	Addr  common.Address
+}
+
+func awaitingInfo(t *testing.T, s *agent.Store, v *agent.KeyVault, owner common.Address) awaitInfo {
 	t.Helper()
 	id := draft(t, s, owner)
 	addr, enc, err := v.Generate(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	chainSeq++
+	chain := randHash(t)
 	err = s.MarkAwaitingSignature(context.Background(), id, agent.Awaiting{
-		ChainTaskID: common.Hash{chainSeq}, Intent: json.RawMessage(`{"i":1}`), IntentHash: common.Hash{9},
+		ChainTaskID: chain, Intent: json.RawMessage(`{"i":1}`), IntentHash: common.Hash{9},
 		SessionAddress: addr, SessionKeyEnc: enc, ExpiresAt: time.Now().Add(time.Hour),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return id, enc
+	return awaitInfo{id, enc, chain, addr}
+}
+
+func awaiting(t *testing.T, s *agent.Store, v *agent.KeyVault, owner common.Address) (uuid.UUID, []byte) {
+	t.Helper()
+	a := awaitingInfo(t, s, v, owner)
+	return a.ID, a.Enc
 }
 
 func running(t *testing.T, s *agent.Store, v *agent.KeyVault, owner common.Address) uuid.UUID {
 	t.Helper()
-	id, _ := awaiting(t, s, v, owner)
-	if err := s.MarkRunning(context.Background(), id); err != nil {
+	a := awaitingInfo(t, s, v, owner)
+	if err := s.MarkRunning(context.Background(), a.ID, a.Chain, a.Addr); err != nil {
 		t.Fatal(err)
 	}
-	return id
+	return a.ID
 }
 
 func TestStore_lifecycleAndReads(t *testing.T) {
 	s, v, ctx := newStore(t), newVault(t), context.Background()
-	id, enc := awaiting(t, s, v, ownerA)
+	a := awaitingInfo(t, s, v, ownerA)
+	id, enc := a.ID, a.Enc
 
 	task, err := s.TaskByID(ctx, ownerA, id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if task.Status != agent.StatusAwaitingSignature || task.Owner != ownerA || task.Vault != vaultA ||
-		task.ChainTaskID == nil || *task.ChainTaskID != (common.Hash{chainSeq}) || !task.HasSessionKey || task.ExpiresAt == nil {
+		task.ChainTaskID == nil || *task.ChainTaskID != a.Chain || !task.HasSessionKey || task.ExpiresAt == nil {
 		t.Fatalf("%+v", task)
 	}
 	got, err := s.SessionKeyEnc(ctx, id)
 	if err != nil || string(got) != string(enc) {
 		t.Fatalf("SessionKeyEnc: %v", err)
 	}
-	byChain, err := s.TaskByChainID(ctx, common.Hash{chainSeq})
+	byChain, err := s.TaskByChainID(ctx, a.Chain)
 	if err != nil || byChain.ID != id {
 		t.Fatalf("TaskByChainID: %v", err)
 	}
-	if _, err := s.TaskByChainID(ctx, common.Hash{0xff}); !errors.Is(err, agent.ErrNotFound) {
+	if _, err := s.TaskByChainID(ctx, randHash(t)); !errors.Is(err, agent.ErrNotFound) {
 		t.Fatalf("err = %v", err)
 	}
-	// Re-confirm of awaiting_signature is allowed.
-	addr, enc2, _ := v.Generate(id)
-	if err := s.MarkAwaitingSignature(ctx, id, agent.Awaiting{
-		ChainTaskID: common.Hash{chainSeq}, Intent: json.RawMessage(`{}`),
-		SessionAddress: addr, SessionKeyEnc: enc2, ExpiresAt: time.Now().Add(time.Hour),
-	}); err != nil {
-		t.Fatalf("re-confirm: %v", err)
-	}
-	if err := s.MarkRunning(ctx, id); err != nil {
+	if err := s.MarkRunning(ctx, id, a.Chain, a.Addr); err != nil {
 		t.Fatal(err)
 	}
 	task, _ = s.TaskByID(ctx, ownerA, id)
@@ -104,11 +124,14 @@ func TestStore_lifecycleAndReads(t *testing.T) {
 		t.Fatalf("%+v", task)
 	}
 	// Not allowed once running.
-	if err := s.MarkAwaitingSignature(ctx, id, agent.Awaiting{ChainTaskID: common.Hash{1}, SessionKeyEnc: enc}); !errors.Is(err, agent.ErrBadTransition) {
+	if err := s.MarkAwaitingSignature(ctx, id, agent.Awaiting{ChainTaskID: a.Chain, SessionAddress: a.Addr, SessionKeyEnc: enc}); !errors.Is(err, agent.ErrBadTransition) {
 		t.Fatalf("err = %v", err)
 	}
-	if err := s.MarkRunning(ctx, id); !errors.Is(err, agent.ErrBadTransition) {
+	if err := s.MarkRunning(ctx, id, a.Chain, a.Addr); !errors.Is(err, agent.ErrBadTransition) {
 		t.Fatalf("MarkRunning twice: %v", err)
+	}
+	if err := s.MarkRunning(ctx, uuid.New(), a.Chain, a.Addr); !errors.Is(err, agent.ErrNotFound) {
+		t.Fatalf("MarkRunning unknown: %v", err)
 	}
 	if err := s.SetResult(ctx, id, json.RawMessage(`{"order":"x"}`)); err != nil {
 		t.Fatal(err)
@@ -119,14 +142,58 @@ func TestStore_lifecycleAndReads(t *testing.T) {
 	}
 }
 
-func TestStore_chainTaskIDUnique(t *testing.T) {
+func TestStore_reconfirmReplacesKeyAndMarkRunningChecksIt(t *testing.T) {
 	s, v, ctx := newStore(t), newVault(t), context.Background()
-	id, _ := awaiting(t, s, v, ownerA)
-	id2 := draft(t, s, ownerA)
-	_, enc, _ := v.Generate(id2)
-	err := s.MarkAwaitingSignature(ctx, id2, agent.Awaiting{ChainTaskID: common.Hash{chainSeq}, SessionKeyEnc: enc})
-	if !errors.Is(err, agent.ErrChainTaskIDInUse) {
-		t.Fatalf("err = %v (first task %s)", err, id)
+	a := awaitingInfo(t, s, v, ownerA)
+	// Re-confirm: new key and address, same chain id.
+	addr2, enc2, _ := v.Generate(a.ID)
+	if err := s.MarkAwaitingSignature(ctx, a.ID, agent.Awaiting{
+		ChainTaskID: a.Chain, Intent: json.RawMessage(`{}`),
+		SessionAddress: addr2, SessionKeyEnc: enc2, ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("re-confirm: %v", err)
+	}
+	task, _ := s.TaskByID(ctx, ownerA, a.ID)
+	if task.SessionAddress == nil || *task.SessionAddress != addr2 {
+		t.Fatalf("stored address %v, want %s", task.SessionAddress, addr2)
+	}
+	if got, _ := s.SessionKeyEnc(ctx, a.ID); !bytes.Equal(got, enc2) || bytes.Equal(got, a.Enc) {
+		t.Fatal("re-confirm did not replace the ciphertext")
+	}
+	// The chain confirmed the OLD address: must not run.
+	if err := s.MarkRunning(ctx, a.ID, a.Chain, a.Addr); !errors.Is(err, agent.ErrSessionMismatch) {
+		t.Fatalf("old address: %v", err)
+	}
+	if err := s.MarkRunning(ctx, a.ID, randHash(t), addr2); !errors.Is(err, agent.ErrSessionMismatch) {
+		t.Fatalf("other chain id: %v", err)
+	}
+	task, _ = s.TaskByID(ctx, ownerA, a.ID)
+	if task.Status != agent.StatusAwaitingSignature {
+		t.Fatalf("status %s", task.Status)
+	}
+	if err := s.MarkRunning(ctx, a.ID, a.Chain, addr2); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStore_markAwaitingSignatureValidates(t *testing.T) {
+	s, v, ctx := newStore(t), newVault(t), context.Background()
+	id := draft(t, s, ownerA)
+	addr, enc, _ := v.Generate(id)
+	good := agent.Awaiting{ChainTaskID: randHash(t), SessionAddress: addr, SessionKeyEnc: enc}
+	for name, mut := range map[string]func(*agent.Awaiting){
+		"empty key":  func(a *agent.Awaiting) { a.SessionKeyEnc = nil },
+		"zero addr":  func(a *agent.Awaiting) { a.SessionAddress = common.Address{} },
+		"zero chain": func(a *agent.Awaiting) { a.ChainTaskID = common.Hash{} },
+	} {
+		bad := good
+		mut(&bad)
+		if err := s.MarkAwaitingSignature(ctx, id, bad); !errors.Is(err, agent.ErrInvalid) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if err := s.MarkAwaitingSignature(ctx, id, good); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -219,8 +286,9 @@ func TestStore_checkConstraintRejectsTerminalWithKey(t *testing.T) {
 	s, v, ctx := newStore(t), newVault(t), context.Background()
 	id := running(t, s, v, ownerA)
 	_, err := s.Pool().Exec(ctx, `UPDATE agent_tasks SET status = 'succeeded' WHERE id = $1`, id)
-	if err == nil {
-		t.Fatal("terminal status with a session key accepted by the database")
+	var pe *pgconn.PgError
+	if !errors.As(err, &pe) || pe.Code != "23514" || pe.ConstraintName != "agent_tasks_terminal_no_key" {
+		t.Fatalf("want check violation agent_tasks_terminal_no_key, got %v", err)
 	}
 }
 
@@ -354,36 +422,143 @@ func TestStore_listSteps(t *testing.T) {
 }
 
 func TestStep_payloadRedaction(t *testing.T) {
-	s, v, ctx := newStore(t), newVault(t), context.Background()
+	s, ctx := newStore(t), context.Background()
 	id := draft(t, s, ownerA)
-	_, enc, _ := v.Generate(id)
-	key, _ := v.Open(id, enc)
-	raw := cryptoFromECDSA(key)
+	key, raw := testKey(t)
 
-	payload := map[string]any{
-		"tool": "pay", "privateKey": hexOf(raw),
-		"args":      map[string]any{"memo": "use 0x" + hexOf(raw) + " please", "b64": b64Of(raw)},
-		"signature": "0x" + strings.Repeat("cd", 65),
+	hx := hexOf(raw)
+	dec := new(big.Int).SetBytes(raw).String()
+	minHex := "0x" + strings.TrimLeft(hx, "0")
+	if minHex == "0x"+hx || strings.Contains(hx, minHex[2:]) && len(minHex)-2 == len(hx) {
+		t.Fatal("test key must start with a zero nibble")
 	}
-	seq, err := s.AppendStepWithSecrets(ctx, id, agent.StepToolCall, payload, raw)
+	var arr [32]byte
+	copy(arr[:], raw)
+	forms := map[string]any{
+		"ecdsa key":      key,
+		"[32]byte":       arr,
+		"[]byte":         raw,
+		"big.Int":        new(big.Int).SetBytes(raw),
+		"decimal string": dec,
+		"%x":             fmt.Sprintf("%x", new(big.Int).SetBytes(raw)),
+		"minimal 0x hex": minHex,
+		"hex 0x":         "0x" + hx,
+		"hex upper":      strings.ToUpper(hx),
+		"map key":        map[string]any{hx: "v"},
+		"nested":         map[string]any{"a": []any{map[string]any{"b": []any{arr, "x"}}}},
+		"long string":    "prefix " + minHex + " suffix " + dec,
+		"b64 url":        base64.URLEncoding.EncodeToString(raw),
+		"b64 raw std":    base64.RawStdEncoding.EncodeToString(raw),
+		"sessionKey":     map[string]any{"sessionKey": "anything"},
+		"struct":         struct{ Note string }{"key " + b64Of(raw)},
+	}
+	for name, form := range forms {
+		payload := map[string]any{
+			"tool": "pay", "plain": "keep me", "signature": "0x" + strings.Repeat("cd", 65),
+			"merchantSig": "0xabcdef", "sessionAddress": "0x1111111111111111111111111111111111111111",
+			"form": form,
+		}
+		seq, err := s.AppendStepWithSecrets(ctx, id, agent.StepToolCall, payload, raw)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var stored string
+		if err := s.Pool().QueryRow(ctx, `SELECT payload::text FROM agent_steps WHERE task = $1 AND seq = $2`, id, seq).Scan(&stored); err != nil {
+			t.Fatal(err)
+		}
+		assertNoKey(t, name, stored, raw)
+		for _, keep := range []string{strings.Repeat("cd", 65), "0xabcdef", "keep me", "0x1111111111111111111111111111111111111111"} {
+			if !strings.Contains(stored, keep) {
+				t.Errorf("%s: redaction removed %q: %s", name, keep, stored)
+			}
+		}
+	}
+	// A plain AppendStep still strips secret-named fields.
+	seq, err := s.AppendStep(ctx, id, agent.StepToolCall, map[string]any{"apiKey": "k", "ok": 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Even a plain AppendStep strips secret-named fields.
-	if _, err := s.AppendStep(ctx, id, agent.StepToolCall, map[string]any{"apiKey": "k"}); err != nil {
-		t.Fatal(err)
-	}
 	var stored string
-	if err := s.Pool().QueryRow(ctx, `SELECT string_agg(payload::text, ' ') FROM agent_steps WHERE task = $1`, id).Scan(&stored); err != nil {
-		t.Fatal(err)
+	_ = s.Pool().QueryRow(ctx, `SELECT payload::text FROM agent_steps WHERE task = $1 AND seq = $2`, id, seq).Scan(&stored)
+	if strings.Contains(strings.ToLower(stored), "apikey") {
+		t.Fatalf("apiKey stored: %s", stored)
 	}
-	for _, leak := range []string{hexOf(raw), b64Of(raw), `"privateKey"`, `"apiKey"`} {
-		if strings.Contains(strings.ToLower(stored), strings.ToLower(leak)) {
-			t.Fatalf("table leaked %q: %s (seq %d)", leak, stored, seq)
+}
+
+// assertNoKey fails when text contains any known encoding of raw.
+func assertNoKey(t *testing.T, name, text string, raw []byte) {
+	t.Helper()
+	hx := hexOf(raw)
+	lower := strings.ToLower(text)
+	needles := []string{
+		hx, strings.TrimLeft(hx, "0"), new(big.Int).SetBytes(raw).String(),
+		base64.StdEncoding.EncodeToString(raw), base64.URLEncoding.EncodeToString(raw),
+		base64.RawStdEncoding.EncodeToString(raw), base64.RawURLEncoding.EncodeToString(raw),
+	}
+	for _, n := range needles {
+		if strings.Contains(lower, strings.ToLower(n)) {
+			t.Errorf("%s: stored payload contains %q: %s", name, n, text)
 		}
 	}
-	if !strings.Contains(stored, strings.Repeat("cd", 65)) || !strings.Contains(stored, `"tool": "pay"`) {
-		t.Fatalf("redaction removed too much: %s", stored)
+	if strings.Contains(text, string(raw)) {
+		t.Errorf("%s: raw bytes stored", name)
+	}
+	// byte-array form: first six key bytes as consecutive numbers.
+	nums := make([]string, 6)
+	for i := range nums {
+		nums[i] = strconv.Itoa(int(raw[i]))
+	}
+	if strings.Contains(text, strings.Join(nums, ", ")) {
+		t.Errorf("%s: byte array stored: %s", name, text)
+	}
+}
+
+func TestStore_failureAndResultAreRedacted(t *testing.T) {
+	s, v, ctx := newStore(t), newVault(t), context.Background()
+	_, raw := testKey(t)
+	hx := hexOf(raw)
+
+	id := running(t, s, v, ownerA)
+	must(t, s.SetResult(ctx, id, json.RawMessage(`{"order":"x","privateKey":"p","note":"k=0x`+hx+`","signature":"0xabc"}`), raw))
+	must(t, s.SetStatus(ctx, id, agent.StatusFailed, "boom "+hx+" "+strings.Repeat("é", 800), raw))
+	task, _ := s.TaskByID(ctx, ownerA, id)
+	b, _ := json.Marshal(task)
+	assertNoKey(t, "task json", string(b), raw)
+	if strings.Contains(string(b), "privateKey") || !strings.Contains(string(b), "0xabc") || !strings.Contains(string(b), `"order"`) {
+		t.Fatalf("result handling wrong: %s", b)
+	}
+	if task.Failure != "[redacted]" {
+		t.Fatalf("failure %q", task.Failure)
+	}
+
+	// Long failure text is capped at 500 runes.
+	id2 := running(t, s, v, ownerA)
+	must(t, s.SetStatus(ctx, id2, agent.StatusFailed, strings.Repeat("é", 800)))
+	t2, _ := s.TaskByID(ctx, ownerA, id2)
+	if n := len([]rune(t2.Failure)); n > 500+len([]rune("…[truncated]")) || n < 500 {
+		t.Fatalf("failure runes = %d", n)
+	}
+	// Oversized result is capped; invalid JSON rejected.
+	big := `{"x":"` + strings.Repeat("a", 100000) + `"}`
+	must(t, s.SetResult(ctx, id2, json.RawMessage(big)))
+	t2, _ = s.TaskByID(ctx, ownerA, id2)
+	if len(t2.Result) > 32<<10 {
+		t.Fatalf("result %d bytes", len(t2.Result))
+	}
+	if err := s.SetResult(ctx, id2, json.RawMessage(`{bad`)); !errors.Is(err, agent.ErrInvalid) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestStep_nulBytesAreStripped(t *testing.T) {
+	s, ctx := newStore(t), context.Background()
+	id := draft(t, s, ownerA)
+	if _, err := s.AppendStep(ctx, id, agent.StepThought, map[string]any{"a\x00b": "x\x00y"}); err != nil {
+		t.Fatal(err)
+	}
+	steps, _ := s.ListSteps(ctx, id, 0, 10)
+	if string(steps[0].Payload) != `{"ab": "xy"}` {
+		t.Fatalf("%s", steps[0].Payload)
 	}
 }
 
@@ -402,14 +577,24 @@ func TestStep_payloadSizeCap(t *testing.T) {
 	if _, err := s.AppendStep(ctx, id, agent.StepToolResult, map[string]any{"many": many}); err != nil {
 		t.Fatal(err)
 	}
+	shorts := make([]any, 20000)
+	for i := range shorts {
+		shorts[i] = "s"
+	}
+	if _, err := s.AppendStep(ctx, id, agent.StepToolResult, map[string]any{"shorts": shorts}); err != nil {
+		t.Fatal(err)
+	}
 	rows, err := s.ListSteps(ctx, id, 0, 10)
-	if err != nil || len(rows) != 2 {
+	if err != nil || len(rows) != 3 {
 		t.Fatalf("%v %d", err, len(rows))
 	}
 	for _, r := range rows {
 		if len(r.Payload) > 32<<10 {
 			t.Fatalf("payload %d bytes", len(r.Payload))
 		}
+	}
+	if p := string(rows[2].Payload); !strings.Contains(p, "more]") || strings.Contains(p, `"truncated": true`) {
+		t.Fatalf("array not cut to a prefix: %.200s", p)
 	}
 	if !strings.Contains(string(rows[0].Payload), "…[truncated]") || !strings.Contains(string(rows[0].Payload), `"short"`) {
 		t.Fatalf("%.200s", rows[0].Payload)

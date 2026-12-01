@@ -5,6 +5,10 @@
 // key still lets an attacker spend the task's remaining budget at allowlisted
 // merchants. Keys are therefore generated server-side, stored only encrypted
 // (AES-256-GCM, bound to the task id) and wiped when the task ends.
+//
+// The primary control is that callers never put a key object or key bytes into
+// a step payload, result or failure text. Redact is defence in depth, not a
+// licence to pass secrets around.
 package agent
 
 import (

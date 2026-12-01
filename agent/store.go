@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,7 +12,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/UranusLin/errand-pay/core/store"
 )
@@ -68,6 +68,8 @@ var (
 	ErrNoSessionKey     = errors.New("agent: no session key stored")
 	ErrChainTaskIDInUse = errors.New("agent: chain task id already used")
 	ErrQuoteExists      = errors.New("agent: quote already saved")
+	ErrSessionMismatch  = errors.New("agent: stored session address or chain task id differs from the chain's")
+	ErrInvalid          = errors.New("agent: invalid argument")
 )
 
 // Task is an agent task row. It deliberately has no field for the encrypted
@@ -130,9 +132,6 @@ type Store struct {
 // NewStore wraps the shared store.
 func NewStore(db *store.Store) *Store { return &Store{db: db} }
 
-// Pool exposes the pool (for tests).
-func (s *Store) Pool() *pgxpool.Pool { return s.db.Pool() }
-
 const taskCols = `id, owner, vault, task_id, prompt, constraints, intent, intent_hash, session_address,
 	session_key_enc IS NOT NULL, status, result, failure, expires_at, run_started_at, run_ended_at, created_at, updated_at`
 
@@ -183,7 +182,18 @@ func (s *Store) CreateDraft(ctx context.Context, owner, vault common.Address, pr
 
 // MarkAwaitingSignature records the built intent and the encrypted session key.
 // It is allowed from draft and as a re-confirm of awaiting_signature.
+//
+// It rejects (ErrInvalid) an empty ciphertext, a zero session address and a zero
+// chain task id.
 func (s *Store) MarkAwaitingSignature(ctx context.Context, id uuid.UUID, a Awaiting) error {
+	switch {
+	case len(a.SessionKeyEnc) == 0:
+		return fmt.Errorf("%w: empty session key ciphertext", ErrInvalid)
+	case a.SessionAddress == (common.Address{}):
+		return fmt.Errorf("%w: zero session address", ErrInvalid)
+	case a.ChainTaskID == (common.Hash{}):
+		return fmt.Errorf("%w: zero chain task id", ErrInvalid)
+	}
 	var intent any
 	if len(a.Intent) > 0 {
 		intent = []byte(a.Intent)
@@ -205,14 +215,39 @@ func (s *Store) MarkAwaitingSignature(ctx context.Context, id uuid.UUID, a Await
 	return s.transitionResult(ctx, tag, id)
 }
 
-// MarkRunning moves awaiting_signature to running and stamps run_started_at.
-func (s *Store) MarkRunning(ctx context.Context, id uuid.UUID) error {
+// MarkRunning moves awaiting_signature to running and stamps run_started_at,
+// but only if the stored chain task id and session address equal the ones the
+// chain confirmed and a session key is still stored. A mismatch (a re-confirm
+// racing the owner's signature) is ErrSessionMismatch: the caller should fail
+// the task visibly.
+func (s *Store) MarkRunning(ctx context.Context, id uuid.UUID, chainTaskID common.Hash, sessionAddr common.Address) error {
 	tag, err := s.db.Pool().Exec(ctx, `UPDATE agent_tasks SET status = 'running', run_started_at = now(), updated_at = now()
-		WHERE id = $1 AND status = 'awaiting_signature'`, id)
+		WHERE id = $1 AND status = 'awaiting_signature' AND task_id = $2 AND session_address = $3 AND session_key_enc IS NOT NULL`,
+		id, chainTaskID.Bytes(), sessionAddr.Bytes())
 	if err != nil {
 		return fmt.Errorf("agent: mark running: %w", err)
 	}
-	return s.transitionResult(ctx, tag, id)
+	if tag.RowsAffected() == 1 {
+		return nil
+	}
+	var (
+		status        string
+		tid, addr, kx []byte
+	)
+	err = s.db.Pool().QueryRow(ctx, `SELECT status, task_id, session_address, session_key_enc FROM agent_tasks WHERE id = $1`, id).
+		Scan(&status, &tid, &addr, &kx)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return ErrNotFound
+	case err != nil:
+		return fmt.Errorf("agent: check task: %w", err)
+	case Status(status) != StatusAwaitingSignature:
+		return ErrBadTransition
+	case !bytes.Equal(tid, chainTaskID.Bytes()) || !bytes.Equal(addr, sessionAddr.Bytes()):
+		return ErrSessionMismatch
+	default:
+		return ErrNoSessionKey
+	}
 }
 
 // transitionResult maps a zero-row update to ErrNotFound or ErrBadTransition.
@@ -243,8 +278,10 @@ var allowedFrom = map[Status][]string{
 
 // SetStatus applies a validated status transition. Entering a terminal status
 // clears the session key in the same statement and stamps run_ended_at; failure
-// is recorded as the task's failure text (typically for failed).
-func (s *Store) SetStatus(ctx context.Context, id uuid.UUID, to Status, failure string) error {
+// is recorded as the task's failure text (typically for failed) after
+// RedactString (500 runes; secrets optional, as for AppendStepWithSecrets).
+func (s *Store) SetStatus(ctx context.Context, id uuid.UUID, to Status, failure string, secrets ...[]byte) error {
+	failure = RedactString(failure, secrets...)
 	from, ok := allowedFrom[to]
 	if !ok {
 		return ErrBadTransition
@@ -261,9 +298,23 @@ func (s *Store) SetStatus(ctx context.Context, id uuid.UUID, to Status, failure 
 	return s.transitionResult(ctx, tag, id)
 }
 
-// SetResult stores the task's result document.
-func (s *Store) SetResult(ctx context.Context, id uuid.UUID, result json.RawMessage) error {
-	tag, err := s.db.Pool().Exec(ctx, `UPDATE agent_tasks SET result = $2, updated_at = now() WHERE id = $1`, id, []byte(result))
+// SetResult stores the task's result document after Redact and the 32 KiB cap
+// (secrets optional, as for AppendStepWithSecrets). An empty result clears it.
+func (s *Store) SetResult(ctx context.Context, id uuid.UUID, result json.RawMessage, secrets ...[]byte) error {
+	var stored any
+	if len(result) > 0 {
+		if !json.Valid(result) {
+			return fmt.Errorf("%w: result is not valid JSON", ErrInvalid)
+		}
+		if body := Redact(result, secrets...); body != nil {
+			b, err := capPayload(body)
+			if err != nil {
+				return fmt.Errorf("agent: marshal result: %w", err)
+			}
+			stored = b
+		}
+	}
+	tag, err := s.db.Pool().Exec(ctx, `UPDATE agent_tasks SET result = $2, updated_at = now() WHERE id = $1`, id, stored)
 	if err != nil {
 		return fmt.Errorf("agent: set result: %w", err)
 	}
@@ -274,7 +325,9 @@ func (s *Store) SetResult(ctx context.Context, id uuid.UUID, result json.RawMess
 }
 
 // WipeSessionKey erases the stored encrypted session key (single UPDATE). It is
-// idempotent and safe in any status.
+// idempotent. On a non-terminal task it leaves the task unable to sign, so
+// callers wipe only together with a terminal status (prefer SetStatus, which
+// does both atomically).
 func (s *Store) WipeSessionKey(ctx context.Context, id uuid.UUID) error {
 	tag, err := s.db.Pool().Exec(ctx, `UPDATE agent_tasks SET session_key_enc = NULL, updated_at = now() WHERE id = $1`, id)
 	if err != nil {
@@ -286,8 +339,17 @@ func (s *Store) WipeSessionKey(ctx context.Context, id uuid.UUID) error {
 	return nil
 }
 
-// SessionKeyEnc returns the encrypted session key for the runner. It is the
-// only way to read the ciphertext and is never part of a Task.
+// KeyReader reads a task's encrypted session key. Runner only: never call it
+// from an HTTP handler or hand the result to anything that serialises.
+type KeyReader interface {
+	SessionKeyEnc(ctx context.Context, id uuid.UUID) ([]byte, error)
+}
+
+var _ KeyReader = (*Store)(nil)
+
+// SessionKeyEnc returns the encrypted session key for the runner (see
+// KeyReader). It is the only way to read the ciphertext and is never part of a
+// Task.
 func (s *Store) SessionKeyEnc(ctx context.Context, id uuid.UUID) ([]byte, error) {
 	var enc []byte
 	err := s.db.Pool().QueryRow(ctx, `SELECT session_key_enc FROM agent_tasks WHERE id = $1`, id).Scan(&enc)
@@ -366,7 +428,7 @@ func (s *Store) AppendStepWithSecrets(ctx context.Context, id uuid.UUID, kind St
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	var locked uuid.UUID
-	if err := tx.QueryRow(ctx, `SELECT id FROM agent_tasks WHERE id = $1 FOR UPDATE`, id).Scan(&locked); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT id FROM agent_tasks WHERE id = $1 FOR NO KEY UPDATE`, id).Scan(&locked); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return 0, ErrNotFound
 		}

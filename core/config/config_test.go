@@ -233,6 +233,10 @@ func TestLoad_agentInvalid(t *testing.T) {
 		{"ERRAND_AGENT_MAX_RUNS_PER_DAY", "100001", "ERRAND_AGENT_MAX_RUNS_PER_DAY"},
 		{"ERRAND_AGENT_MAX_RUNS_PER_DAY", "x", "ERRAND_AGENT_MAX_RUNS_PER_DAY"},
 		{"ERRAND_AIR_URLS", "ftp://a", "ERRAND_AIR_URLS"},
+		{"ERRAND_AIR_URLS", "http://user:pw@a", "ERRAND_AIR_URLS"},
+		{"ERRAND_AIR_URLS", "http://a/?k=v", "ERRAND_AIR_URLS"},
+		{"ERRAND_AIR_URLS", "http://a/#frag", "ERRAND_AIR_URLS"},
+		{"ERRAND_AIR_URLS", "http://a/?", "ERRAND_AIR_URLS"},
 		{"ERRAND_AIR_URLS", "http://a,notaurl", "ERRAND_AIR_URLS"},
 		{"ERRAND_AIR_URLS", "http://1,http://2,http://3,http://4,http://5,http://6,http://7,http://8,http://9", "ERRAND_AIR_URLS"},
 	}
@@ -244,7 +248,7 @@ func TestLoad_agentInvalid(t *testing.T) {
 			t.Errorf("%s=%q: err = %v", tc.name, tc.val, err)
 			continue
 		}
-		if strings.Contains(err.Error(), tc.val) && tc.name == "ERRAND_AGENT_KEY_SECRET" {
+		if strings.Contains(err.Error(), tc.val) && (tc.name == "ERRAND_AGENT_KEY_SECRET" || strings.Contains(tc.val, "pw")) {
 			t.Errorf("error echoes secret: %v", err)
 		}
 	}
