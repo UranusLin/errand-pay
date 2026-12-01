@@ -81,6 +81,7 @@ Local dev database: `task db:up`, then `ERRAND_DATABASE_URL=postgres://errand:er
 | `AIR_CONFIRMATIONS` | `2` | blocks the log poller stays behind the head |
 | `AIR_POLL_INTERVAL` | `2s` | fulfilment worker interval (release worker: 5x) |
 | `AIR_RECONCILE_GIVE_UP` | `20m` | stop reconciling an unknown Duffel outcome (always before `fulfillBy` - 2m); the row ends `stuck` and the buyer is refunded |
+| `AIR_RECONCILE_DELAY` | `15s` | wait after a Duffel create call with an unknown outcome before looking the order up (listing may lag) |
 | `AIR_TX_TIMEOUT` | `90s` | escrow transaction receipt wait |
 | `AIR_DEMO_PASSENGER_{TITLE,GENDER,GIVEN_NAME,FAMILY_NAME,BORN_ON,EMAIL,PHONE}` | fictional (`ms`, `f`, `Ada`, `Aevum`, `1990-01-01`, `ada.aevum@example.com`, `+15555550123`) | the only passenger data ever sent to Duffel |
 
