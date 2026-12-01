@@ -98,3 +98,20 @@ task db:up
 task go:e2e                 # go test -tags e2e -count=1 -timeout 10m ./e2e/...
 E2E_FORK_BLOCK=<n> task go:e2e   # optional: fork at a fixed block
 ```
+
+## Web dashboard
+
+`web/` is the owner dashboard: Next.js 16 (App Router), React 19, TypeScript strict, Tailwind CSS v4, wagmi 3 + viem, TanStack Query. Design direction and tokens: `web/DESIGN.md`. The owner's wallet only signs (`personal_sign` for Sign-In with Ethereum, `eth_signTypedData_v4` for owner operations); the relayer sends every transaction.
+
+```sh
+task web:install          # pnpm install --frozen-lockfile (pnpm 12, Node >= 24)
+task web:dev              # next dev on :3000, API at ERRAND_API_URL (default http://127.0.0.1:8080)
+task web:typecheck / web:lint / web:test / web:build
+task e2e:stack            # anvil + contracts (mock tUSD8) + db errand_e2e_web + errand serve + web on :3100
+task web:e2e              # Playwright smoke; starts e2e:stack itself when :3100 is free
+```
+
+- **Same-origin API.** The browser calls relative `/api/v1/...`; `web/next.config.ts` rewrites `/api/:path*` to `${ERRAND_API_URL}/:path*`. The rewrite forwards the browser's `Origin` and the backend's `Set-Cookie` unchanged and streams `/api/v1/stream` (SSE) without buffering under `next start`. `ERRAND_API_URL` is resolved when the config loads and **baked into the build** (`routes-manifest.json`): set it at `next build` time. Run the backend with `ERRAND_PUBLIC_ORIGIN` equal to the dashboard origin (`http://localhost:3000` for `web:dev`), since SIWE `domain`/`uri` and the CSRF `Origin` check use it.
+- **Public env.** `NEXT_PUBLIC_WC_PROJECT_ID` (optional) enables WalletConnect; without it only injected wallets are offered. Contract addresses on the landing page come from `contracts/script/deployments/44005.json` at build time (`ERRAND_WEB_DEPLOYMENTS` overrides the path). No secret reaches the client bundle; `localStorage` holds only the theme preference (wagmi's reconnect state is a non-auth cookie, the session cookie is HttpOnly).
+- **Content-Security-Policy** (per request, `web/src/proxy.ts`, nonce-based, so every page renders dynamically): `default-src 'self'; script-src 'self' 'nonce-…' 'strict-dynamic'` (+ `'unsafe-eval'` in dev only); `style-src 'self' 'nonce-…'; style-src-attr 'unsafe-inline'` (React style attributes for meters); `img-src 'self' data: blob:`; `font-src 'self'` (fonts self-hosted by `next/font`); `connect-src 'self' https://rpc-test.qday.info` (+ WalletConnect relay/RPC hosts when the project id is set, + `ws:` in dev); `frame-src 'none'` (WalletConnect verify hosts when enabled); `object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'`. Injected wallets work because extensions inject their provider from content scripts, outside page CSP. Static headers from `next.config.ts`: `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy: same-origin-allow-popups`, `Permissions-Policy`, `Strict-Transport-Security`.
+- **E2E stack** (`scripts/demo-stack.sh`): anvil `--chain-id 44005` on a free port; `forge create` of `MockTUSD8`, `PaymentChannel`, `Escrow` and `AgentVaultFactory` (same constructor args as `Deploy.s.sol`, no Solidity changes) with a temp deployments file; drops and recreates database `errand_e2e_web` in the compose Postgres; builds `errand` and runs `serve` with `ERRAND_PUBLIC_ORIGIN=http://localhost:3100`, `ERRAND_CONFIRMATIONS=0`, `ERRAND_POLL_INTERVAL=500ms`, `ERRAND_AGENT_ENABLED=false` and anvil's first dev key as relayer; then `next build` + `next start` on :3100 (`WEB_MODE=dev` for `next dev`). If the Go tree does not build it builds from a worktree of `c7d8099`. Everything stops on exit. The Playwright spec injects an EIP-1193 test wallet that refuses `eth_sendTransaction` and asserts it was never asked; screenshots land in `web/e2e/screenshots/`.

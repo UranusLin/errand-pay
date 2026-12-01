@@ -90,6 +90,53 @@ tasks:
       # Shell expansion at run time: the key never appears in the echoed command.
       - AIR_MERCHANT_PK="$SHADY_MERCHANT_PK" go run ./cmd/aevumair serve
 
+  web:install:
+    desc: Install web dashboard dependencies (frozen lockfile)
+    dir: web
+    cmds:
+      - pnpm install --frozen-lockfile
+
+  web:dev:
+    desc: Run the dashboard dev server (API proxied to ERRAND_API_URL, default http://127.0.0.1:8080)
+    dir: web
+    cmds:
+      - pnpm dev
+
+  web:build:
+    desc: Production build of the dashboard (ERRAND_API_URL is baked into the /api rewrite at build time)
+    dir: web
+    cmds:
+      - pnpm build
+
+  web:test:
+    desc: Unit tests for web/src/lib (vitest)
+    dir: web
+    cmds:
+      - pnpm test
+
+  web:lint:
+    desc: Lint the dashboard (oxlint)
+    dir: web
+    cmds:
+      - pnpm lint
+
+  web:typecheck:
+    desc: Type-check the dashboard
+    dir: web
+    cmds:
+      - pnpm typecheck
+
+  web:e2e:
+    desc: Browser smoke (Playwright) against the local e2e stack; starts scripts/demo-stack.sh if :3100 is free
+    dir: web
+    cmds:
+      - pnpm e2e
+
+  e2e:stack:
+    desc: Start anvil + contracts (mock tUSD8) + Postgres db errand_e2e_web + errand serve + web on :3100 (needs `task db:up` or starts it)
+    cmds:
+      - ./scripts/demo-stack.sh
+
   db:up:
     desc: Start local Postgres (host port 55432)
     cmds:
