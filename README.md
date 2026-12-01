@@ -59,6 +59,33 @@ PostgreSQL 15 or newer is required (the schema uses `NULLS NOT DISTINCT`); `task
 
 Local dev database: `task db:up`, then `ERRAND_DATABASE_URL=postgres://errand:errand@localhost:55432/errand?sslmode=disable`. `core/store/migrations/0001_init.sql` was edited in place before the first deployment; a dev database created from an older version must be recreated (`task db:down && task db:up`).
 
+### Merchant service
+
+`cmd/aevumair` (`merchants/aevumair`) is a fictional flight merchant. `task air:serve` runs **Aevum Air** on `:8090`; `task air:shady` runs **ShadyFly** from the same binary (`:8091`, 15% markdown, key from `SHADY_MERCHANT_PK`). It searches the Duffel sandbox (test mode only), signs carts for a buyer's vault, watches the Escrow for paid carts, books the flight, calls `markFulfilled(orderKey, keccak256(bookingReference))`, and releases the funds after the dispute window. A booking failure cancels the escrow order (the buyer is refunded). Both merchants share the Errand database (all `air_*` rows are keyed by merchant address; one process per merchant key). Flight times in carts are the local time at the airport, labelled `Z`. Only USD offers are sold; price = Duffel total x (1 - markdown), in tUSD8 at `DEMO_USD_RATE`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AIR_MERCHANT_PK` | required | merchant key (hex); signs carts and escrow transactions, needs gas; never logged |
+| `DUFFEL_TEST_TOKEN` | required unless fake | Duffel token; must start with `duffel_test_` (live tokens refused); never logged |
+| `AIR_FAKE_DUFFEL` | `0` | `1` = built-in fake catalogue (TPE->NRT, JFK->EWR, next 366 days), logged as FAKE at startup |
+| `AIR_NAME` | `Aevum Air` | brand shown by `GET /air/info` |
+| `AIR_HTTP_ADDR` | `:8090` | listen address |
+| `AIR_DATABASE_URL` | `ERRAND_DATABASE_URL` | Postgres URL (shared migrations) |
+| `AIR_RPC_URL` | `ERRAND_RPC_URL` or `https://rpc-test.qday.info` | chain RPC |
+| `AIR_DEPLOYMENTS` | `ERRAND_DEPLOYMENTS` or `contracts/script/deployments/44005.json` | contract addresses, start block |
+| `ERRAND_CHAIN_ID` | `44005` | expected chain id |
+| `DEMO_USD_RATE` | `0.01` | tUSD8 per USD |
+| `AIR_PRICE_MARKDOWN` | `0` | fraction taken off the Duffel price, 0 <= m < 1 |
+| `AIR_QUOTE_TTL` | `10m` | cart expiry (chain time) |
+| `AIR_FULFIL_WINDOW` | `30m` | cart `fulfillBy` (chain time) |
+| `AIR_CONFIRMATIONS` | `2` | blocks the log poller stays behind the head |
+| `AIR_POLL_INTERVAL` | `2s` | fulfilment worker interval (release worker: 5x) |
+| `AIR_RECONCILE_GIVE_UP` | `20m` | stop reconciling an unknown Duffel outcome (always before `fulfillBy` - 2m); the row ends `stuck` and the buyer is refunded |
+| `AIR_TX_TIMEOUT` | `90s` | escrow transaction receipt wait |
+| `AIR_DEMO_PASSENGER_{TITLE,GENDER,GIVEN_NAME,FAMILY_NAME,BORN_ON,EMAIL,PHONE}` | fictional (`ms`, `f`, `Ada`, `Aevum`, `1990-01-01`, `ada.aevum@example.com`, `+15555550123`) | the only passenger data ever sent to Duffel |
+
+API: `GET /air/info`, `POST /air/search`, `POST /air/quote`, `GET /air/orders/{orderKey}`, `GET /healthz`; errors are `application/problem+json` with `type` `urn:aevumair:problem:*`. A Go client is `aevumair.NewClient`.
+
 ### End-to-end test
 
 `task go:e2e` runs `e2e/` (build tag `e2e`, not part of `task go:test` or CI). It forks QDay Aevum testnet with `anvil --fork-url https://rpc-test.qday.info --chain-id 44005`, deploys PaymentChannel, Escrow and AgentVaultFactory against the real tUSD8 token, then drives the real relayer, indexer and HTTP API in process (SIWE login, vault creation, owner and session operations, approvals, SSE). It only reads from the public RPC; all transactions go to the local fork. Requirements: `anvil` on PATH (Foundry), `task db:up` (Postgres on port 55432) and network access to the RPC. The test skips with a message naming whichever is missing. Run it with:

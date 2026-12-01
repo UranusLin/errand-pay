@@ -68,6 +68,23 @@ tasks:
     cmds:
       - ./scripts/gen-bindings.sh
 
+  air:serve:
+    desc: Run the Aevum Air merchant (AIR_* variables from the environment or .env; see README "Merchant service")
+    dotenv: [".env"]
+    cmds:
+      - go run ./cmd/aevumair serve
+
+  air:shady:
+    desc: Run ShadyFly (same binary, :8091, 15% markdown, key from SHADY_MERCHANT_PK)
+    dotenv: [".env"]
+    env:
+      AIR_NAME: ShadyFly
+      AIR_HTTP_ADDR: ":8091"
+      AIR_PRICE_MARKDOWN: "0.15"
+    cmds:
+      # Shell expansion at run time: the key never appears in the echoed command.
+      - AIR_MERCHANT_PK="$SHADY_MERCHANT_PK" go run ./cmd/aevumair serve
+
   db:up:
     desc: Start local Postgres (host port 55432)
     cmds:
