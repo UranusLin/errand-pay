@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
+
 	"github.com/UranusLin/errand-pay/core/store"
 	"github.com/UranusLin/errand-pay/core/store/storetest"
 )
@@ -100,7 +102,12 @@ func TestServe_configErrorsFailFast(t *testing.T) {
 
 func TestServe_secondInstanceOnSameDatabaseIsRefused(t *testing.T) {
 	dsn := storetest.SchemaDSN(t)
-	held, err := store.AcquireInstanceLock(context.Background(), dsn, store.InstanceLockKey)
+	// A random key, not the production one: advisory locks are database-wide
+	// and the test database may be shared with a local `errand serve`.
+	prev := instanceLockKey
+	instanceLockKey = int64(uuid.New().ID())
+	t.Cleanup(func() { instanceLockKey = prev })
+	held, err := store.AcquireInstanceLock(context.Background(), dsn, instanceLockKey)
 	if err != nil {
 		t.Fatalf("hold lock: %v", err)
 	}
@@ -116,5 +123,11 @@ func TestServe_secondInstanceOnSameDatabaseIsRefused(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), "errand:errand@") {
 		t.Fatalf("stderr leaks the database URL: %q", buf.String())
+	}
+}
+
+func TestServe_productionLockKeyIsTheStoreConstant(t *testing.T) {
+	if instanceLockKey != store.InstanceLockKey {
+		t.Fatalf("instanceLockKey = %d, want store.InstanceLockKey %d", instanceLockKey, store.InstanceLockKey)
 	}
 }
