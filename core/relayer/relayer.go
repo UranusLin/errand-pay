@@ -1,0 +1,510 @@
+// Package relayer is the only component that sends transactions. Users and
+// agents hold no gas, so every vault action is simulated, queued in Postgres
+// and broadcast by a single sender goroutine that owns the nonce sequence.
+package relayer
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/big"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/UranusLin/errand-pay/core/chain"
+	"github.com/UranusLin/errand-pay/core/store"
+)
+
+// Result statuses (mirror the relay_txs status column).
+const (
+	StatusQueued  = store.StatusQueued
+	StatusSent    = store.StatusSent
+	StatusMined   = store.StatusMined
+	StatusFailed  = store.StatusFailed
+	StatusDropped = store.StatusDropped
+)
+
+const (
+	minTip       = 1_000_000_000 // 1 gwei floor for the priority fee
+	resendBumpPc = 125           // fees x1.25 on every resend
+)
+
+// Request is one contract call to relay.
+type Request struct {
+	Kind           string
+	Vault, To      common.Address
+	Data           []byte
+	IdempotencyKey string // optional; a repeat returns the existing row
+}
+
+// Result is the externally visible state of a relayed call.
+type Result struct {
+	ID          uuid.UUID
+	Status      string
+	TxHash      common.Hash
+	ErrorName   string
+	ErrorDetail string
+	BlockNumber uint64
+}
+
+// Options tunes the relayer. Zero values select the defaults.
+type Options struct {
+	// ReceiptTimeout is how long a broadcast may stay without a receipt before
+	// it is replaced (default 90s).
+	ReceiptTimeout time.Duration
+	// PollInterval is the sender loop and Wait polling period (default 1s).
+	PollInterval time.Duration
+	// MaxResends is how many fee-bumped replacements are tried before the row
+	// is marked dropped (default 3).
+	MaxResends int
+	// GasMultiplier scales eth_estimateGas (default 1.2).
+	GasMultiplier float64
+	// Now is the clock used for receipt timeouts (default time.Now).
+	Now func() time.Time
+	// Logger receives operational logs (default slog.Default()).
+	Logger *slog.Logger
+}
+
+func (o Options) withDefaults() Options {
+	if o.ReceiptTimeout <= 0 {
+		o.ReceiptTimeout = 90 * time.Second
+	}
+	if o.PollInterval <= 0 {
+		o.PollInterval = time.Second
+	}
+	if o.MaxResends <= 0 {
+		o.MaxResends = 3
+	}
+	if o.GasMultiplier <= 0 {
+		o.GasMultiplier = 1.2
+	}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	if o.Logger == nil {
+		o.Logger = slog.Default()
+	}
+	return o
+}
+
+// Relayer simulates, queues, signs, sends and watches transactions.
+type Relayer struct {
+	c    *chain.Client
+	st   *store.Store
+	key  *ecdsa.PrivateKey
+	addr common.Address
+	opts Options
+	log  *slog.Logger
+
+	wake chan struct{} // nudges the sender after Submit
+
+	mu      sync.Mutex
+	changed chan struct{} // closed and replaced whenever a row changes state
+}
+
+// New creates a Relayer. key is the gas-paying account; it is never logged.
+func New(c *chain.Client, s *store.Store, key *ecdsa.PrivateKey, opts Options) *Relayer {
+	opts = opts.withDefaults()
+	return &Relayer{
+		c: c, st: s, key: key,
+		addr:    crypto.PubkeyToAddress(key.PublicKey),
+		opts:    opts,
+		log:     opts.Logger.With("component", "relayer", "relayer", crypto.PubkeyToAddress(key.PublicKey).Hex()),
+		wake:    make(chan struct{}, 1),
+		changed: make(chan struct{}),
+	}
+}
+
+// Address is the relayer's account.
+func (r *Relayer) Address() common.Address { return r.addr }
+
+func (r *Relayer) notify() {
+	r.mu.Lock()
+	close(r.changed)
+	r.changed = make(chan struct{})
+	r.mu.Unlock()
+}
+
+func (r *Relayer) changes() <-chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.changed
+}
+
+func toResult(t store.RelayTx) Result {
+	res := Result{ID: t.ID, Status: t.Status, ErrorName: t.ErrorName, ErrorDetail: t.ErrorDetail}
+	if t.TxHash != nil {
+		res.TxHash = *t.TxHash
+	}
+	if t.BlockNumber != nil {
+		res.BlockNumber = *t.BlockNumber
+	}
+	return res
+}
+
+// Submit simulates the call from the relayer account. A revert is recorded as
+// a failed row (no nonce is consumed). Otherwise the call is queued for the
+// sender. A repeated non-empty IdempotencyKey returns the existing row without
+// simulating again. Errors are returned only for infrastructure problems; the
+// call itself failing is reported through Result.
+func (r *Relayer) Submit(ctx context.Context, req Request) (Result, error) {
+	if req.IdempotencyKey != "" {
+		existing, err := r.st.RelayTxByKey(ctx, req.IdempotencyKey)
+		if err == nil {
+			return toResult(existing), nil
+		}
+		if !isNoRows(err) {
+			return Result{}, fmt.Errorf("lookup idempotency key: %w", err)
+		}
+	}
+
+	row := store.RelayTx{
+		Kind: req.Kind, Vault: req.Vault, To: req.To, Data: req.Data,
+		IdempotencyKey: req.IdempotencyKey, Status: StatusQueued,
+	}
+	_, err := r.c.Eth.CallContract(ctx, ethereum.CallMsg{From: r.addr, To: &req.To, Data: req.Data}, nil)
+	if err != nil {
+		data, isRevert := revertData(err)
+		if !isRevert {
+			return Result{}, fmt.Errorf("simulate: %w", err)
+		}
+		rev := chain.DecodeRevert(data)
+		row.Status, row.ErrorName, row.ErrorDetail = StatusFailed, rev.Name, rev.Error()
+	}
+	saved, err := r.st.InsertRelayTx(ctx, row)
+	if err != nil {
+		return Result{}, fmt.Errorf("enqueue: %w", err)
+	}
+	if saved.Status == StatusQueued {
+		select {
+		case r.wake <- struct{}{}:
+		default:
+		}
+	}
+	return toResult(saved), nil
+}
+
+// Wait blocks until the row is mined, failed or dropped, or ctx ends.
+func (r *Relayer) Wait(ctx context.Context, id uuid.UUID) (Result, error) {
+	timer := time.NewTimer(r.opts.PollInterval)
+	defer timer.Stop()
+	for {
+		changed := r.changes() // grab before reading so no update is missed
+		row, err := r.st.GetRelayTx(ctx, id)
+		if err != nil {
+			return Result{}, err
+		}
+		switch row.Status {
+		case StatusMined, StatusFailed, StatusDropped:
+			return toResult(row), nil
+		}
+		timer.Reset(r.opts.PollInterval)
+		select {
+		case <-ctx.Done():
+			return Result{}, ctx.Err()
+		case <-changed:
+		case <-timer.C:
+		}
+	}
+}
+
+// Run is the single sender loop. On start it raises next_nonce to the node's
+// pending nonce, then repeatedly watches `sent` rows (including ones left by a
+// previous process) and sends `queued` ones. It returns nil when ctx ends.
+func (r *Relayer) Run(ctx context.Context) error {
+	pending, err := r.c.Eth.PendingNonceAt(ctx, r.addr)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("pending nonce: %w", err)
+	}
+	next, err := r.st.RaiseNextNonce(ctx, pending)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("init next_nonce: %w", err)
+	}
+	r.log.Info("relayer started", "next_nonce", next, "node_pending_nonce", pending)
+
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-r.wake:
+		case <-timer.C:
+		}
+		for ctx.Err() == nil {
+			progress, err := r.step(ctx)
+			if err != nil && ctx.Err() == nil {
+				r.log.Error("relayer step failed", "err", err)
+			}
+			if err != nil || !progress {
+				break
+			}
+		}
+		timer.Reset(r.opts.PollInterval)
+	}
+}
+
+// step does one pass: watch sent rows, then send at most the queued backlog.
+// It reports whether any row changed state.
+func (r *Relayer) step(ctx context.Context) (bool, error) {
+	progress := false
+	sent, err := r.st.ListSent(ctx)
+	if err != nil {
+		return false, fmt.Errorf("list sent: %w", err)
+	}
+	for _, row := range sent {
+		changed, err := r.watch(ctx, row)
+		if err != nil {
+			r.log.Warn("watch failed", "id", row.ID, "err", err)
+		}
+		progress = progress || changed
+	}
+	for ctx.Err() == nil {
+		row, err := r.st.NextQueued(ctx)
+		if err != nil {
+			return progress, fmt.Errorf("next queued: %w", err)
+		}
+		if row == nil {
+			break
+		}
+		if err := r.send(ctx, *row); err != nil {
+			return progress, err
+		}
+		progress = true
+	}
+	return progress, nil
+}
+
+// send estimates, assigns a nonce, signs and broadcasts one queued row.
+func (r *Relayer) send(ctx context.Context, row store.RelayTx) error {
+	to := row.To
+	msg := ethereum.CallMsg{From: r.addr, To: &to, Data: row.Data}
+	est, err := r.c.Eth.EstimateGas(ctx, msg)
+	if err != nil {
+		data, isRevert := revertData(err)
+		if !isRevert {
+			return fmt.Errorf("estimate gas: %w", err) // transient; row stays queued
+		}
+		rev := chain.DecodeRevert(data)
+		r.log.Warn("estimate reverted, failing row", "id", row.ID, "err", rev)
+		if err := r.st.FailQueued(ctx, row.ID, rev.Name, rev.Error()); err != nil {
+			return err
+		}
+		r.notify()
+		return nil
+	}
+	gas := uint64(float64(est) * r.opts.GasMultiplier)
+	tip, feeCap, err := r.fees(ctx)
+	if err != nil {
+		return err
+	}
+	chainID, err := r.c.Eth.ChainID(ctx)
+	if err != nil {
+		return fmt.Errorf("chain id: %w", err)
+	}
+	signer := types.LatestSignerForChainID(chainID)
+
+	var rawTx *types.Transaction
+	saved, _, err := r.st.SignAndMarkSent(ctx, row.ID, r.opts.Now(), func(nonce uint64) (store.SignedTx, error) {
+		tx, err := types.SignNewTx(r.key, signer, &types.DynamicFeeTx{
+			ChainID: chainID, Nonce: nonce, GasTipCap: tip, GasFeeCap: feeCap,
+			Gas: gas, To: &to, Data: row.Data,
+		})
+		if err != nil {
+			return store.SignedTx{}, err
+		}
+		raw, err := tx.MarshalBinary()
+		if err != nil {
+			return store.SignedTx{}, err
+		}
+		rawTx = tx
+		return store.SignedTx{Hash: tx.Hash(), Raw: raw}, nil
+	})
+	if errors.Is(err, store.ErrNotQueued) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("assign nonce: %w", err)
+	}
+	r.log.Info("tx signed", "id", saved.ID, "nonce", *saved.Nonce, "hash", rawTx.Hash())
+	r.broadcast(ctx, saved.ID, rawTx)
+	r.notify()
+	return nil
+}
+
+// broadcast sends tx; failures other than benign duplicates are recorded in
+// error_detail and retried by watch (the row is already durable as `sent`).
+func (r *Relayer) broadcast(ctx context.Context, id uuid.UUID, tx *types.Transaction) {
+	err := r.c.Eth.SendTransaction(ctx, tx)
+	if err == nil || benignSendError(err) {
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	r.log.Warn("broadcast failed; will retry", "id", id, "hash", tx.Hash(), "err", err)
+	_ = r.st.SetDetail(ctx, id, "broadcast: "+err.Error())
+}
+
+// benignSendError reports errors meaning the node already has (or has had) the
+// transaction. Whether it really mined is decided by looking up receipts.
+func benignSendError(err error) bool {
+	m := strings.ToLower(err.Error())
+	return strings.Contains(m, "already known") || strings.Contains(m, "nonce too low") ||
+		strings.Contains(m, "known transaction")
+}
+
+// fees returns tip and fee cap: cap = 2*baseFee + tip, tip floored at 1 gwei.
+func (r *Relayer) fees(ctx context.Context) (tip, feeCap *big.Int, err error) {
+	head, err := r.c.Eth.HeaderByNumber(ctx, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("latest header: %w", err)
+	}
+	if head.BaseFee == nil {
+		return nil, nil, errors.New("chain does not report a base fee (EIP-1559 required)")
+	}
+	tip, err = r.c.Eth.SuggestGasTipCap(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("max priority fee: %w", err)
+	}
+	if tip.Cmp(big.NewInt(minTip)) < 0 {
+		tip = big.NewInt(minTip)
+	}
+	feeCap = new(big.Int).Add(new(big.Int).Mul(head.BaseFee, big.NewInt(2)), tip)
+	return tip, feeCap, nil
+}
+
+func bump(v *big.Int) *big.Int {
+	out := new(big.Int).Mul(v, big.NewInt(resendBumpPc))
+	out.Div(out, big.NewInt(100))
+	return out.Add(out, big.NewInt(1))
+}
+
+// watch advances one `sent` row. It reports whether the row changed state.
+func (r *Relayer) watch(ctx context.Context, row store.RelayTx) (bool, error) {
+	if row.Nonce == nil || len(row.Hashes) == 0 {
+		return false, errors.New("sent row without nonce/hash")
+	}
+	// Read the confirmed nonce BEFORE receipts: if it already passed ours, the
+	// receipt lookup below cannot miss our own transaction.
+	confirmed, err := r.c.Eth.NonceAt(ctx, r.addr, nil)
+	if err != nil {
+		return false, fmt.Errorf("nonce at: %w", err)
+	}
+	for i := len(row.Hashes) - 1; i >= 0; i-- { // newest replacement first
+		rc, err := r.c.Eth.TransactionReceipt(ctx, row.Hashes[i])
+		if errors.Is(err, ethereum.NotFound) {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("receipt: %w", err)
+		}
+		return true, r.finalize(ctx, row, rc)
+	}
+	if confirmed > *row.Nonce {
+		r.log.Error("nonce consumed by a transaction that is not ours", "id", row.ID, "nonce", *row.Nonce)
+		err := r.st.MarkTerminal(ctx, row.ID, StatusFailed, "NonceConsumed",
+			"nonce was used by a transaction other than this relay tx")
+		r.notify()
+		return true, err
+	}
+
+	var cur types.Transaction
+	if err := cur.UnmarshalBinary(row.RawTx); err != nil {
+		return false, fmt.Errorf("decode stored tx: %w", err)
+	}
+	timedOut := row.SentAt != nil && r.opts.Now().Sub(*row.SentAt) >= r.opts.ReceiptTimeout
+	if !timedOut {
+		if _, _, err := r.c.Eth.TransactionByHash(ctx, cur.Hash()); errors.Is(err, ethereum.NotFound) {
+			r.log.Warn("node does not know sent tx, rebroadcasting", "id", row.ID, "hash", cur.Hash())
+			r.broadcast(ctx, row.ID, &cur)
+		}
+		return false, nil
+	}
+
+	if row.Resends >= r.opts.MaxResends {
+		r.log.Error("ALERT relay tx dropped after resends; its nonce is now a gap that blocks later nonces",
+			"id", row.ID, "nonce", *row.Nonce, "resends", row.Resends, "last_hash", cur.Hash())
+		err := r.st.MarkTerminal(ctx, row.ID, StatusDropped, "",
+			fmt.Sprintf("no receipt after %d resends", row.Resends))
+		r.notify()
+		return true, err
+	}
+	repl, err := types.SignNewTx(r.key, types.LatestSignerForChainID(cur.ChainId()), &types.DynamicFeeTx{
+		ChainID: cur.ChainId(), Nonce: cur.Nonce(), GasTipCap: bump(cur.GasTipCap()), GasFeeCap: bump(cur.GasFeeCap()),
+		Gas: cur.Gas(), To: cur.To(), Data: cur.Data(),
+	})
+	if err != nil {
+		return false, err
+	}
+	raw, err := repl.MarshalBinary()
+	if err != nil {
+		return false, err
+	}
+	if err := r.st.ReplaceSent(ctx, row.ID, store.SignedTx{Hash: repl.Hash(), Raw: raw}, row.Resends+1, r.opts.Now()); err != nil {
+		return false, err
+	}
+	r.log.Warn("no receipt in time, resending with higher fees",
+		"id", row.ID, "nonce", *row.Nonce, "attempt", row.Resends+1, "hash", repl.Hash())
+	r.broadcast(ctx, row.ID, repl)
+	return true, nil
+}
+
+func (r *Relayer) finalize(ctx context.Context, row store.RelayTx, rc *types.Receipt) error {
+	block := rc.BlockNumber.Uint64()
+	defer r.notify()
+	if rc.Status == types.ReceiptStatusSuccessful {
+		return r.st.MarkMined(ctx, row.ID, rc.TxHash, rc.GasUsed, block)
+	}
+	name, detail := "", "reverted (reason unavailable)"
+	to := row.To
+	_, err := r.c.Eth.CallContract(ctx, ethereum.CallMsg{From: r.addr, To: &to, Data: row.Data}, rc.BlockNumber)
+	if err != nil {
+		if data, isRevert := revertData(err); isRevert {
+			rev := chain.DecodeRevert(data)
+			name, detail = rev.Name, rev.Error()
+		}
+	}
+	return r.st.MarkFailedMined(ctx, row.ID, rc.TxHash, rc.GasUsed, block, name, detail)
+}
+
+// revertData extracts revert bytes from an eth_call/eth_estimateGas error.
+// The bool is false when err is not an execution revert (e.g. network error).
+func revertData(err error) ([]byte, bool) {
+	var de rpc.DataError
+	if errors.As(err, &de) {
+		if s, ok := de.ErrorData().(string); ok {
+			if b, derr := hexutil.Decode(s); derr == nil {
+				return b, true
+			}
+		}
+	}
+	var re rpc.Error
+	if errors.As(err, &re) && re.ErrorCode() == 3 {
+		return nil, true
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "execution reverted") {
+		return nil, true
+	}
+	return nil, false
+}
+
+func isNoRows(err error) bool { return errors.Is(err, pgx.ErrNoRows) }

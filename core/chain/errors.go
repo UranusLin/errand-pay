@@ -3,6 +3,7 @@ package chain
 import (
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 
@@ -36,8 +37,22 @@ var (
 	errorString = abi.NewError("Error", abi.Arguments{{Type: mustType("string")}})
 	panicCode   = abi.NewError("Panic", abi.Arguments{{Type: mustType("uint256")}})
 
+	revertMu    sync.RWMutex
 	revertTable = buildRevertTable()
 )
+
+// RegisterErrors adds the custom errors of extra ABIs to the table used by
+// DecodeRevert. It exists so tests can decode errors of test-only contracts;
+// production code does not need it. Safe for concurrent use.
+func RegisterErrors(extra ...*abi.ABI) {
+	revertMu.Lock()
+	defer revertMu.Unlock()
+	for _, a := range extra {
+		for _, e := range a.Errors {
+			revertTable[[4]byte(e.ID[:4])] = e
+		}
+	}
+}
 
 func mustType(t string) abi.Type {
 	typ, err := abi.NewType(t, "", nil)
@@ -81,7 +96,9 @@ func DecodeRevert(data []byte) *RevertError {
 	if len(data) < 4 {
 		return out
 	}
+	revertMu.RLock()
 	e, ok := revertTable[[4]byte(data[:4])]
+	revertMu.RUnlock()
 	if !ok {
 		return out
 	}

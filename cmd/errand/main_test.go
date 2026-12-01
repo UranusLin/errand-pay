@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+
+	"github.com/UranusLin/errand-pay/core/store/storetest"
 )
 
 func TestRun(t *testing.T) {
@@ -16,7 +18,6 @@ func TestRun(t *testing.T) {
 		{"no args", nil, 2, "usage:"},
 		{"unknown", []string{"bogus"}, 2, "unknown command"},
 		{"serve stub", []string{"serve"}, 1, "not implemented yet"},
-		{"migrate stub", []string{"migrate"}, 1, "not implemented yet"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -28,5 +29,26 @@ func TestRun(t *testing.T) {
 				t.Errorf("stderr %q missing %q", buf.String(), tc.out)
 			}
 		})
+	}
+}
+
+func TestMigrate_requiresDatabaseURL(t *testing.T) {
+	t.Setenv("ERRAND_DATABASE_URL", "")
+	var buf bytes.Buffer
+	if got := run([]string{"migrate"}, &buf); got != 1 {
+		t.Errorf("exit code = %d, want 1", got)
+	}
+	if !strings.Contains(buf.String(), "ERRAND_DATABASE_URL") {
+		t.Errorf("stderr %q does not name the missing variable", buf.String())
+	}
+}
+
+func TestMigrate_appliesAndIsRepeatable(t *testing.T) {
+	t.Setenv("ERRAND_DATABASE_URL", storetest.SchemaDSN(t))
+	for range 2 {
+		var buf bytes.Buffer
+		if got := run([]string{"migrate"}, &buf); got != 0 {
+			t.Fatalf("exit code = %d, stderr %q", got, buf.String())
+		}
 	}
 }

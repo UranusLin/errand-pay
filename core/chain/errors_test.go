@@ -2,8 +2,10 @@ package chain_test
 
 import (
 	"math/big"
+	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
@@ -88,5 +90,21 @@ func TestRevertError_Error(t *testing.T) {
 	}
 	if s := chain.DecodeRevert([]byte{1, 2}).Error(); s == "" {
 		t.Fatal("empty message for unknown revert")
+	}
+}
+
+func TestRegisterErrors(t *testing.T) {
+	parsed, err := abi.JSON(strings.NewReader(`[{"type":"error","name":"Boom","inputs":[]}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	boom := parsed.Errors["Boom"]
+	data := boom.ID[:4]
+	if got := chain.DecodeRevert(data).Name; got != "" {
+		t.Fatalf("before registration Name = %q, want empty", got)
+	}
+	chain.RegisterErrors(&parsed)
+	if got := chain.DecodeRevert(data).Name; got != "Boom" {
+		t.Fatalf("after registration Name = %q, want Boom", got)
 	}
 }
