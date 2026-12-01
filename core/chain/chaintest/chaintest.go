@@ -52,6 +52,23 @@ func AnvilKey() *ecdsa.PrivateKey {
 // is skipped when anvil is not on PATH.
 func StartAnvil(t testing.TB) (rpcURL string, funded *ecdsa.PrivateKey) {
 	t.Helper()
+	return startAnvil(t, 15*time.Second), AnvilKey()
+}
+
+// StartAnvilFork starts anvil forking forkURL at forkBlock (0 = latest) with
+// chain id 44005 and returns its RPC URL. State is fetched lazily from forkURL;
+// nothing is ever written to it. Skips when anvil is not on PATH.
+func StartAnvilFork(t testing.TB, forkURL string, forkBlock uint64) (rpcURL string) {
+	t.Helper()
+	args := []string{"--fork-url", forkURL, "--no-rate-limit"}
+	if forkBlock > 0 {
+		args = append(args, "--fork-block-number", fmt.Sprint(forkBlock))
+	}
+	return startAnvil(t, 90*time.Second, args...)
+}
+
+func startAnvil(t testing.TB, ready time.Duration, extra ...string) (rpcURL string) {
+	t.Helper()
 	bin, err := exec.LookPath("anvil")
 	if err != nil {
 		t.Skip("anvil not found on PATH (install Foundry: https://getfoundry.sh); skipping chain integration test")
@@ -64,7 +81,8 @@ func StartAnvil(t testing.TB) (rpcURL string, funded *ecdsa.PrivateKey) {
 	_ = l.Close()
 
 	var out bytes.Buffer
-	cmd := exec.Command(bin, "--chain-id", fmt.Sprint(ChainID), "--port", fmt.Sprint(port), "--host", "127.0.0.1", "--silent")
+	args := append([]string{"--chain-id", fmt.Sprint(ChainID), "--port", fmt.Sprint(port), "--host", "127.0.0.1", "--silent"}, extra...)
+	cmd := exec.Command(bin, args...)
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start anvil: %v", err)
@@ -75,7 +93,7 @@ func StartAnvil(t testing.TB) (rpcURL string, funded *ecdsa.PrivateKey) {
 	})
 
 	rpcURL = fmt.Sprintf("http://127.0.0.1:%d", port)
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(ready)
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		c, err := ethclient.DialContext(ctx, rpcURL)
@@ -85,7 +103,7 @@ func StartAnvil(t testing.TB) (rpcURL string, funded *ecdsa.PrivateKey) {
 		}
 		cancel()
 		if err == nil {
-			return rpcURL, AnvilKey()
+			return rpcURL
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("anvil did not become ready: %v\n%s", err, out.String())

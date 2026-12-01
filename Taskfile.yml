@@ -50,6 +50,11 @@ tasks:
     cmds:
       - go test ./...
 
+  go:e2e:
+    desc: End-to-end test on an anvil fork of Aevum (needs anvil, `task db:up` and network access to rpc-test.qday.info)
+    cmds:
+      - go test -tags e2e -count=1 -timeout 10m ./e2e/...
+
   go:lint:
     desc: golangci-lint and gofumpt (must print nothing)
     cmds:
