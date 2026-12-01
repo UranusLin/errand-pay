@@ -15,7 +15,7 @@ func clearEnv(t *testing.T) {
 	for _, k := range []string{
 		"ERRAND_RPC_URL", "ERRAND_CHAIN_ID", "ERRAND_DEPLOYMENTS", "ERRAND_DATABASE_URL",
 		"ERRAND_RELAYER_PK", "ERRAND_HTTP_ADDR", "ERRAND_PUBLIC_ORIGIN",
-		"ERRAND_SESSION_SECRET", "ERRAND_POLL_INTERVAL", "ERRAND_CONFIRMATIONS",
+		"ERRAND_SESSION_SECRET", "ERRAND_POLL_INTERVAL", "ERRAND_CONFIRMATIONS", "ERRAND_TRUST_PROXY", "ERRAND_MAX_VAULTS_PER_DAY", "ERRAND_MAX_RELAYS_PER_DAY",
 	} {
 		t.Setenv(k, "")
 	}
@@ -40,6 +40,8 @@ func TestLoad_defaults(t *testing.T) {
 		SessionSecret:   validSecret,
 		PollInterval:    2 * time.Second,
 		Confirmations:   2,
+		MaxVaultsPerDay: 200,
+		MaxRelaysPerDay: 5000,
 	}
 	if got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
@@ -112,5 +114,23 @@ func TestLoad_trustProxy(t *testing.T) {
 	t.Setenv("ERRAND_TRUST_PROXY", "maybe")
 	if _, err := config.Load(); err == nil {
 		t.Fatal("invalid ERRAND_TRUST_PROXY must fail")
+	}
+}
+
+func TestLoad_dailyCaps(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("ERRAND_DATABASE_URL", "postgres://x")
+	t.Setenv("ERRAND_SESSION_SECRET", validSecret)
+	t.Setenv("ERRAND_MAX_VAULTS_PER_DAY", "7")
+	t.Setenv("ERRAND_MAX_RELAYS_PER_DAY", "99")
+	got, err := config.Load()
+	if err != nil || got.MaxVaultsPerDay != 7 || got.MaxRelaysPerDay != 99 {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+	for _, bad := range []string{"0", "-1", "x"} {
+		t.Setenv("ERRAND_MAX_VAULTS_PER_DAY", bad)
+		if _, err := config.Load(); err == nil || !strings.Contains(err.Error(), "ERRAND_MAX_VAULTS_PER_DAY") {
+			t.Fatalf("%q accepted: %v", bad, err)
+		}
 	}
 }

@@ -25,6 +25,8 @@ type Config struct {
 	SessionSecret   string        // ERRAND_SESSION_SECRET (required, >= 32 bytes)
 	PollInterval    time.Duration // ERRAND_POLL_INTERVAL
 	Confirmations   uint64        // ERRAND_CONFIRMATIONS
+	MaxVaultsPerDay uint64        // ERRAND_MAX_VAULTS_PER_DAY (sponsored vault deployments per 24 h, default 200)
+	MaxRelaysPerDay uint64        // ERRAND_MAX_RELAYS_PER_DAY (all relayed transactions per 24 h, default 5000)
 	TrustProxy      bool          // ERRAND_TRUST_PROXY (use X-Forwarded-For for client IPs; default false)
 }
 
@@ -47,6 +49,12 @@ func Load() (Config, error) {
 		errs = append(errs, err)
 	}
 	if c.Confirmations, err = uintVar("ERRAND_CONFIRMATIONS", 2); err != nil {
+		errs = append(errs, err)
+	}
+	if c.MaxVaultsPerDay, err = positiveVar("ERRAND_MAX_VAULTS_PER_DAY", 200); err != nil {
+		errs = append(errs, err)
+	}
+	if c.MaxRelaysPerDay, err = positiveVar("ERRAND_MAX_RELAYS_PER_DAY", 5000); err != nil {
 		errs = append(errs, err)
 	}
 	if c.PollInterval, err = durationVar("ERRAND_POLL_INTERVAL", 2*time.Second); err != nil {
@@ -114,4 +122,12 @@ func boolVar(name string) (bool, error) {
 		return false, fmt.Errorf("%s must be true or false", name)
 	}
 	return b, nil
+}
+
+func positiveVar(name string, def uint64) (uint64, error) {
+	n, err := uintVar(name, def)
+	if err != nil || n == 0 {
+		return 0, fmt.Errorf("%s must be a positive integer", name)
+	}
+	return n, nil
 }
