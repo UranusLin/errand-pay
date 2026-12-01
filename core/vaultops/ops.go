@@ -38,7 +38,12 @@ var (
 	ErrTaskNotFound       = errors.New("vaultops: task not found in vault")
 	ErrTaskMismatch       = errors.New("vaultops: action does not belong to the request's task")
 	ErrNoAction           = errors.New("vaultops: session op has no action")
+	ErrTooManyMerchants   = fmt.Errorf("vaultops: createTask has more than %d merchants", MaxMerchants)
 )
+
+// MaxMerchants is the most merchants a createTask may list. It bounds the gas
+// the relayer sponsors for one task (the merchant list is stored on chain).
+const MaxMerchants = 64
 
 const (
 	prepareTTL  = 10 * time.Minute
@@ -372,8 +377,18 @@ func checkOwnerData(data []byte) (abi.Method, error) {
 	if !ok {
 		return abi.Method{}, ErrSelectorNotAllowed
 	}
-	if _, err := m.Inputs.Unpack(data[4:]); err != nil {
+	args, err := m.Inputs.Unpack(data[4:])
+	if err != nil {
 		return abi.Method{}, fmt.Errorf("vaultops: malformed %s arguments: %w", m.Name, err)
+	}
+	if m.Name == "createTask" {
+		in, ok := abi.ConvertType(args[0], new(bindings.VaultTypesIntent)).(*bindings.VaultTypesIntent)
+		if !ok {
+			return abi.Method{}, fmt.Errorf("vaultops: malformed %s arguments", m.Name)
+		}
+		if len(in.Merchants) > MaxMerchants {
+			return abi.Method{}, ErrTooManyMerchants
+		}
 	}
 	return m, nil
 }
@@ -444,6 +459,9 @@ func Withdraw(to common.Address, amount *big.Int) ([]byte, error) {
 func CreateTask(in eip712.Intent) ([]byte, error) {
 	if _, err := eip712.IntentStructHash(in); err != nil { // validates the amounts
 		return nil, err
+	}
+	if len(in.Merchants) > MaxMerchants {
+		return nil, ErrTooManyMerchants
 	}
 	merchants := in.Merchants
 	if merchants == nil {

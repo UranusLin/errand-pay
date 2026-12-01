@@ -146,6 +146,7 @@ func TestProblemJSON_vaultopsErrorsMapToStableTypes(t *testing.T) {
 		{vaultops.ErrDeadlineExpired, 400, "ErrDeadlineExpired"},
 		{vaultops.ErrDeadlineTooFar, 400, "ErrDeadlineTooFar"},
 		{vaultops.ErrVaultNotDeployed, 409, "ErrVaultNotDeployed"},
+		{vaultops.ErrTooManyMerchants, 400, "ErrTooManyMerchants"},
 		{eip712.ErrSigLength, 400, "ErrSigLength"},
 		{fmt.Errorf("wrapped: %w", vaultops.ErrBadSigner), 403, "ErrBadSigner"},
 	}
@@ -163,7 +164,7 @@ func TestProblemJSON_vaultopsErrorsMapToStableTypes(t *testing.T) {
 			types[p.Type] = true
 		})
 	}
-	if len(types) < 7 {
+	if len(types) < 8 {
 		t.Fatalf("each error kind needs its own stable type, got %v", types)
 	}
 }

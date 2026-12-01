@@ -655,3 +655,38 @@ func TestRun_insufficientFundsRecoversWhenFunded(t *testing.T) {
 		t.Fatalf("row nonce=%v resends=%d, want nonce 0 and no resends", row.Nonce, row.Resends)
 	}
 }
+
+func TestRun_gasAboveCeilingFailsWithoutNonce(t *testing.T) {
+	e := setup(t)
+	r := e.newRelayer(relayer.Options{MaxGas: 21_000}) // poke() needs more than this
+	sub, err := r.Submit(context.Background(), e.request("big"))
+	if err != nil || sub.Status != "queued" {
+		t.Fatalf("Submit = %+v, %v; want queued", sub, err)
+	}
+	run(t, r)
+	res := wait(t, r, sub.ID)
+	if res.Status != "failed" || res.ErrorName != "GasLimitTooHigh" {
+		t.Fatalf("result = %+v, want failed/GasLimitTooHigh", res)
+	}
+	row, _ := e.st.GetRelayTx(context.Background(), sub.ID)
+	if row.Nonce != nil || row.TxHash != nil {
+		t.Fatalf("over-ceiling row must not consume a nonce or send: %+v", row)
+	}
+	if n, _ := e.st.NextNonce(context.Background()); n != 0 {
+		t.Fatalf("next_nonce = %d, want 0", n)
+	}
+	if n, err := e.eth.NonceAt(context.Background(), r.Address(), nil); err != nil || n != 0 {
+		t.Fatalf("on-chain nonce = %d, %v; want 0", n, err)
+	}
+
+	// Under the ceiling the same call goes through.
+	r2 := e.newRelayer(relayer.Options{MaxGas: 3_000_000})
+	ok, err := r2.Submit(context.Background(), e.request("small"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(t, r2)
+	if got := wait(t, r2, ok.ID); got.Status != "mined" {
+		t.Fatalf("under ceiling: %+v, want mined", got)
+	}
+}

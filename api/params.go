@@ -362,8 +362,8 @@ func buildCreateTask(raw json.RawMessage) ([]byte, error) {
 	if p.Merchants == nil {
 		return nil, perr("merchants is required (use [] for none)")
 	}
-	if len(p.Merchants) > 64 {
-		return nil, perr("merchants has more than 64 entries")
+	if len(p.Merchants) > vaultops.MaxMerchants {
+		return nil, perr("merchants has more than %d entries", vaultops.MaxMerchants)
 	}
 	for i, m := range p.Merchants {
 		a, err := parseAddress(fmt.Sprintf("merchants[%d]", i), m)

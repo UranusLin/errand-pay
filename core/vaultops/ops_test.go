@@ -537,3 +537,42 @@ func TestOwnerOpBuilders_roundTripAndAllowList(t *testing.T) {
 	_, err = vaultops.Approve(nil)
 	require.Error(t, err)
 }
+
+// rawCreateTask packs createTask with n merchants directly through the ABI,
+// bypassing the CreateTask builder (as an owner posting raw data would).
+func rawCreateTask(t *testing.T, n int) []byte {
+	t.Helper()
+	a, err := bindings.AgentVaultMetaData.GetAbi()
+	require.NoError(t, err)
+	ms := make([]common.Address, n)
+	for i := range ms {
+		ms[i] = common.BigToAddress(big.NewInt(int64(i + 1)))
+	}
+	data, err := a.Pack("createTask", bindings.VaultTypesIntent{
+		TaskId: common.HexToHash("0x01"), SessionKey: common.HexToAddress("0x02"), Budget: big.NewInt(1),
+		HotAllowance: big.NewInt(0), Expiry: 1, Merchants: ms, MaxPerPurchase: big.NewInt(1),
+	})
+	require.NoError(t, err)
+	return data
+}
+
+func TestOwnerData_createTaskMerchantCap(t *testing.T) {
+	e := newEnv(t)
+	ok := rawCreateTask(t, vaultops.MaxMerchants)
+	_, err := e.svc.RelayOwnerOp(context.Background(), e.ownerReq(t, e.ownerKey, ok, dl(time.Minute)))
+	require.NoError(t, err)
+	require.Len(t, e.rel.reqs, 1)
+
+	tooMany := rawCreateTask(t, vaultops.MaxMerchants+1)
+	_, err = e.svc.RelayOwnerOp(context.Background(), e.ownerReq(t, e.ownerKey, tooMany, dl(time.Minute)))
+	require.ErrorIs(t, err, vaultops.ErrTooManyMerchants)
+	require.Len(t, e.rel.reqs, 1) // nothing relayed for an over-cap createTask
+	_, _, _, err = e.svc.PrepareOwnerOp(context.Background(), e.owner, tooMany)
+	require.ErrorIs(t, err, vaultops.ErrTooManyMerchants)
+
+	ms := make([]common.Address, vaultops.MaxMerchants+1)
+	_, err = vaultops.CreateTask(eip712.Intent{
+		Budget: big.NewInt(1), HotAllowance: big.NewInt(0), MaxPerPurchase: big.NewInt(1), Merchants: ms,
+	})
+	require.ErrorIs(t, err, vaultops.ErrTooManyMerchants)
+}

@@ -100,6 +100,7 @@ var known = []struct {
 	{vaultops.ErrTaskNotFound, 404, "task-not-found", "ErrTaskNotFound"},
 	{vaultops.ErrTaskMismatch, 400, "task-mismatch", "ErrTaskMismatch"},
 	{vaultops.ErrNoAction, 400, "no-action", "ErrNoAction"},
+	{vaultops.ErrTooManyMerchants, 400, "too-many-merchants", "ErrTooManyMerchants"},
 	{relayer.ErrIdempotencyConflict, 409, "idempotency-conflict", "ErrIdempotencyConflict"},
 	{eip712.ErrSigLength, 400, "bad-signature", "ErrSigLength"},
 	{eip712.ErrSigV, 400, "bad-signature", "ErrSigV"},
