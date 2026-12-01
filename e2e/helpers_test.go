@@ -287,7 +287,14 @@ func waitSessionTx(t testing.TB, base, id string) txResp {
 	t.Helper()
 	c := newAPIClient(t, base)
 	var last txResp
+	first := true
 	eventually(t, 90*time.Second, "session tx "+id+" mined", func() bool {
+		// The endpoint shares the per-IP budget (120/min, refill 2/s) with the
+		// rest of the suite on 127.0.0.1: poll no faster than it refills.
+		if !first {
+			time.Sleep(400 * time.Millisecond)
+		}
+		first = false
 		r := c.get("/v1/session/txs/" + id)
 		if r.Status == http.StatusTooManyRequests {
 			secs, _ := strconv.Atoi(r.Header.Get("Retry-After"))
