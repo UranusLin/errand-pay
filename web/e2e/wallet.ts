@@ -16,11 +16,27 @@ export interface TestWallet {
   chainId: number;
   /** Behave like wallets that refuse typed data whose domain.chainId differs from the active chain. */
   refuseChainMismatch: boolean;
+  /** Delay before answering eth_signTypedData_v4 (lets a test see the signing summary). */
+  signDelayMs: number;
+  /** Switches the wallet to another key and emits accountsChanged in the page. */
+  switchAccount: (privateKey: Hex) => Promise<void>;
 }
 
 export async function installTestWallet(page: Page, privateKey: Hex, chainId = 44005): Promise<TestWallet> {
-  const account = privateKeyToAccount(privateKey);
-  const wallet: TestWallet = { address: account.address, calls: [], sendTransactionCalls: 0, chainId, refuseChainMismatch: false };
+  let account = privateKeyToAccount(privateKey);
+  const wallet: TestWallet = {
+    address: account.address,
+    calls: [],
+    sendTransactionCalls: 0,
+    chainId,
+    refuseChainMismatch: false,
+    signDelayMs: 0,
+    switchAccount: async (pk) => {
+      account = privateKeyToAccount(pk);
+      wallet.address = account.address;
+      await page.evaluate((a) => (window as unknown as { __errandWalletEmit: (e: string, d: unknown) => void }).__errandWalletEmit("accountsChanged", [a]), account.address);
+    },
+  };
 
   await page.exposeFunction("__errandWallet", async (method: string, paramsJson: string) => {
     wallet.calls.push(method);
@@ -47,6 +63,7 @@ export async function installTestWallet(page: Page, privateKey: Hex, chainId = 4
       case "eth_signTypedData_v4": {
         const [addr, json] = params as [string, string];
         if (addr.toLowerCase() !== account.address.toLowerCase()) return { error: { code: 4100, message: "unknown account" } };
+        if (wallet.signDelayMs) await new Promise((r) => setTimeout(r, wallet.signDelayMs));
         const raw = typeof json === "string" ? JSON.parse(json) : json;
         if (wallet.refuseChainMismatch && Number(raw?.domain?.chainId) !== wallet.chainId) {
           return { error: { code: -32603, message: `Provided chainId "${raw?.domain?.chainId}" must match the active chainId "${wallet.chainId}"` } };
@@ -84,6 +101,9 @@ export async function installTestWallet(page: Page, privateKey: Hex, chainId = 4
       },
     };
     Object.defineProperty(window, "ethereum", { value: provider, configurable: true });
+    (window as unknown as { __errandWalletEmit: (e: string, d: unknown) => void }).__errandWalletEmit = (event, data) => {
+      for (const fn of listeners.get(event) ?? []) fn(data);
+    };
     // Collect CSP violations so the spec can assert there are none.
     (window as unknown as { __csp: string[] }).__csp = [];
     document.addEventListener("securitypolicyviolation", (e) => {

@@ -107,8 +107,13 @@ log "database $DB_NAME recreated in $PG"
 # ---------------------------------------------------------------- errand serve
 SRC="$ROOT"
 if ! (cd "$ROOT" && go build -o "$TMP/errand" ./cmd/errand) 2>"$TMP/build.log"; then
-  log "go tree does not build right now; building from a clean worktree of $FALLBACK_COMMIT"
   sed 's/^/[stack]   /' "$TMP/build.log" >&2 || true
+  if [[ "${E2E_ALLOW_FALLBACK:-}" != "1" ]]; then
+    log "!!!!!!!! the Go tree does not build: refusing to test against an old server."
+    log "!!!!!!!! set E2E_ALLOW_FALLBACK=1 to build from the pinned commit $FALLBACK_COMMIT instead."
+    exit 1
+  fi
+  log "!!!!!!!! WARNING: FALLBACK SERVER from pinned commit $FALLBACK_COMMIT, NOT the working tree !!!!!!!!"
   WORKTREE="$TMP/worktree"
   git -C "$ROOT" worktree add --detach "$WORKTREE" "$FALLBACK_COMMIT" >/dev/null 2>&1
   SRC="$WORKTREE"
@@ -139,6 +144,16 @@ cd "$ROOT/web"
 export ERRAND_API_URL="$API"
 export ERRAND_WEB_DIST=".next-e2e"
 export NEXT_TELEMETRY_DISABLED=1
+# Explicit env only: these override anything in web/.env* (process env wins over Next's .env
+# loading), so a developer's local files cannot point the e2e build elsewhere.
+export NEXT_PUBLIC_WC_PROJECT_ID=""
+export ERRAND_WEB_DEPLOYMENTS="$ROOT/contracts/script/deployments/44005.json"
+shopt -s nullglob
+for f in "$ROOT"/web/.env*; do
+  [[ "$(basename "$f")" == ".env.example" ]] && continue
+  log "note: $(basename "$f") exists in web/; the e2e stack overrides every variable it uses"
+done
+shopt -u nullglob
 if [[ "$WEB_MODE" == "dev" ]]; then
   ./node_modules/.bin/next dev -p "$WEB_PORT" >"$TMP/web.log" 2>&1 &
 else

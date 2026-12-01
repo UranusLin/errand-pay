@@ -101,7 +101,13 @@ test("connect → sign in → create vault → rules → payee → reload, witho
   await rules.getByTestId("rules-threshold").fill("1e3");
   await expect(rules.getByText(/Use digits/)).toBeVisible();
   await rules.getByTestId("rules-threshold").fill("5.5");
+  wallet.signDelayMs = 1500;
   await rules.getByRole("button", { name: "Save rules" }).click();
+  // The summary next to the control comes from the verified calldata.
+  await expect(rules.getByTestId("op-summary")).toHaveText(
+    /^You are signing: set rules: daily limit 50\.00 tUSD8, auto-approve up to 5\.50 tUSD8, not paused\. Expires in \d+ min\. This sends nothing from your wallet\.$/,
+  );
+  wallet.signDelayMs = 0;
   await expect(rules.locator('[data-op-state="indexed"]')).toContainText("Rules saved and indexed.", { timeout: 90_000 });
 
   // Payee: a bad checksum is refused, then a good one is allowed
@@ -174,8 +180,32 @@ test("wallet on another network: informational badge, sign-in and owner ops stil
   await pause.getByRole("button", { name: "Resume vault" }).click();
   await expect(pause.locator('[data-op-state="indexed"]')).toContainText("Vault resumed.", { timeout: 90_000 });
 
+  // Switching to another account in the wallet: banner at once, and no signature is requested.
+  await wallet.switchAccount(generatePrivateKey());
+  await expect(page.getByTestId("owner-mismatch")).toContainText("Switch account in your wallet or sign out.");
+  const typedBefore = wallet.calls.filter((m) => m === "eth_signTypedData_v4").length;
+  await pause.getByRole("switch", { name: "Vault paused" }).click();
+  await pause.getByRole("button", { name: "Pause vault" }).click();
+  await expect(pause.locator('[data-op-state="error"]')).toContainText("you signed in as");
+  expect(wallet.calls.filter((m) => m === "eth_signTypedData_v4").length).toBe(typedBefore);
+
   // Informational only: the dashboard never asked to switch or add a chain, and never sent.
   expect(wallet.calls).not.toContain("wallet_switchEthereumChain");
   expect(wallet.calls).not.toContain("wallet_addEthereumChain");
   expect(wallet.sendTransactionCalls).toBe(0);
+});
+
+test("the /api proxy forwards Origin: a foreign Origin on a POST is refused", async ({ request }) => {
+  const res = await request.post("/api/v1/auth/verify", {
+    headers: { origin: "https://evil.example", "content-type": "application/json" },
+    data: { message: "x", signature: "0x00" },
+  });
+  expect(res.status()).toBe(403);
+  expect((await res.json()).type).toBe("urn:errand:problem:bad-origin");
+  // Same request with the dashboard's own origin reaches the SIWE check instead (401).
+  const ok = await request.post("/api/v1/auth/verify", {
+    headers: { origin: "http://localhost:3100", "content-type": "application/json" },
+    data: { message: "x", signature: "0x00" },
+  });
+  expect(ok.status()).toBe(401);
 });
