@@ -99,3 +99,18 @@ func TestLoad_overridesAndInvalid(t *testing.T) {
 		t.Fatalf("expected both invalid vars reported, got %v", err)
 	}
 }
+
+func TestLoad_trustProxy(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("ERRAND_DATABASE_URL", "postgres://x")
+	t.Setenv("ERRAND_SESSION_SECRET", validSecret)
+	t.Setenv("ERRAND_TRUST_PROXY", "true")
+	got, err := config.Load()
+	if err != nil || !got.TrustProxy {
+		t.Fatalf("TrustProxy = %v, err %v", got.TrustProxy, err)
+	}
+	t.Setenv("ERRAND_TRUST_PROXY", "maybe")
+	if _, err := config.Load(); err == nil {
+		t.Fatal("invalid ERRAND_TRUST_PROXY must fail")
+	}
+}

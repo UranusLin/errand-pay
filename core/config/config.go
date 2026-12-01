@@ -25,6 +25,7 @@ type Config struct {
 	SessionSecret   string        // ERRAND_SESSION_SECRET (required, >= 32 bytes)
 	PollInterval    time.Duration // ERRAND_POLL_INTERVAL
 	Confirmations   uint64        // ERRAND_CONFIRMATIONS
+	TrustProxy      bool          // ERRAND_TRUST_PROXY (use X-Forwarded-For for client IPs; default false)
 }
 
 // Load reads the configuration from the environment. Every missing or invalid
@@ -49,6 +50,10 @@ func Load() (Config, error) {
 		errs = append(errs, err)
 	}
 	if c.PollInterval, err = durationVar("ERRAND_POLL_INTERVAL", 2*time.Second); err != nil {
+		errs = append(errs, err)
+	}
+
+	if c.TrustProxy, err = boolVar("ERRAND_TRUST_PROXY"); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -97,4 +102,16 @@ func durationVar(name string, def time.Duration) (time.Duration, error) {
 		return 0, fmt.Errorf("%s must be a positive duration such as 2s", name)
 	}
 	return d, nil
+}
+
+func boolVar(name string) (bool, error) {
+	v := os.Getenv(name)
+	if v == "" {
+		return false, nil
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("%s must be true or false", name)
+	}
+	return b, nil
 }
