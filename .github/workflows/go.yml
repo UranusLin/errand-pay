@@ -33,9 +33,9 @@ jobs:
           go-version-file: go.mod
       - uses: golangci/golangci-lint-action@v8
         with:
-          version: v2.5
+          version: v2.15.0
       - name: gofumpt
         run: |
-          go install mvdan.cc/gofumpt@v0.8.0
+          go install mvdan.cc/gofumpt@v0.12.0
           test -z "$(gofumpt -l .)"
       - run: go test ./...
