@@ -326,7 +326,10 @@ func (s *Service) book(ctx context.Context, r orderRow, fresh bool) error {
 			// The offer request was consumed (maybe by our own earlier
 			// attempt) or the offer is gone: look up first, then re-search once.
 			if r.Rebook == "done" {
-				return s.toCancelling(ctx, r, stBooking, "booking failed after re-search: "+describeDuffel(err)+"; refunding", false)
+				// Already re-searched once: no second re-search, but our own
+				// create may still have landed. One lookup decides.
+				return s.store.update(ctx, r.OrderKey, stBooking, `verify_cancel = $4, next_attempt_at = $5, failure = $6`,
+					"booking failed after re-search: "+describeDuffel(err), s.now(), describeDuffel(err)+" after re-search; checking for our order")
 			}
 			return s.store.update(ctx, r.OrderKey, stBooking, `rebook = 'pending', next_attempt_at = $4, failure = $5`,
 				s.now(), describeDuffel(err)+"; checking for our order, then re-searching")

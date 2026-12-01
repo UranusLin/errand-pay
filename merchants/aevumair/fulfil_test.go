@@ -739,3 +739,16 @@ func TestUnit_foundCancelledOrderIsNotAdopted(t *testing.T) {
 		t.Fatalf("live %+v view %+v", live, e.view(key))
 	}
 }
+
+// already-booked on the re-searched offer: our create may have landed, so a
+// lookup decides (here: adopted, no cancel).
+func TestUnit_alreadyBookedAfterRebookIsLookedUp(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.fd.FailNextCreate(&duffel.APIError{Status: 422, Type: "invalid_state_error", Code: "offer_expired"})
+	e.fd.FailNextCreateAfterCommitWith(alreadyBookedErr())
+	e.converge(key, stFulfilled)
+	if v := e.view(key); len(e.ourOrders(key)) != 1 || e.w.sendCount("cancel") != 0 || !strings.HasPrefix(v.DuffelOfferID, "off_tpe_1.s") {
+		t.Fatalf("view %+v orders %d", v, len(e.ourOrders(key)))
+	}
+}
