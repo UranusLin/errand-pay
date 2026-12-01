@@ -225,8 +225,8 @@ func (s *Service) orderView(ctx context.Context, key common.Hash) (OrderView, er
 			v.Status = "disputed"
 		}
 	case stCancelled:
-		if r.CancelTx == nil && r.Refunded {
-			v.Status = "refunded" // refunded on chain without our cancel (deadline refund or arbiter)
+		if r.Refunded {
+			v.Status = "refunded" // refunded on chain before we booked (deadline refund) or by the arbiter
 		}
 	}
 	return v, nil

@@ -45,6 +45,7 @@ func TestConfig_defaults(t *testing.T) {
 		{"confirmations", c.Confirmations, uint64(2)},
 		{"giveUp", c.ReconcileGiveUp, 20 * time.Minute},
 		{"txTimeout", c.TxTimeout, 90 * time.Second},
+		{"reconcileDelay", c.ReconcileDelay, 150 * time.Second},
 		{"rpc", c.RPCURL, "https://rpc-test.qday.info"},
 		{"deployments", c.DeploymentsPath, "contracts/script/deployments/44005.json"},
 		{"fake", c.FakeDuffel, false},

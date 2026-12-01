@@ -61,6 +61,7 @@ type Service struct {
 const (
 	fpBookingCommitted = "booking-committed" // funded -> booking committed, nothing sent to Duffel
 	fpCreateAuthorised = "create-authorised" // create guard consumed, CreateOrder not called yet
+	fpHoldChosen       = "hold-chosen"       // instant rejected (payment unavailable), hold mode stored
 	fpOrderCreated     = "order-created"     // CreateOrder succeeded, not stored
 	fpBookedCommitted  = "booked-committed"  // booked stored, markFulfilled not sent
 	fpFulfilSent       = "fulfil-sent"       // markFulfilled mined, not stored

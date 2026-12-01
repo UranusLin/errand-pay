@@ -101,7 +101,7 @@ func LoadConfigFrom(getenv func(string) string) (Config, error) {
 		Confirmations:   uintv("AIR_CONFIRMATIONS", 2),
 		PollInterval:    dur("AIR_POLL_INTERVAL", 2*time.Second),
 		ReconcileGiveUp: dur("AIR_RECONCILE_GIVE_UP", 20*time.Minute),
-		ReconcileDelay:  dur("AIR_RECONCILE_DELAY", 15*time.Second),
+		ReconcileDelay:  dur("AIR_RECONCILE_DELAY", 150*time.Second),
 		TxTimeout:       dur("AIR_TX_TIMEOUT", 90*time.Second),
 		Passenger: Passenger{
 			Title:      str("AIR_DEMO_PASSENGER_TITLE", "ms"),
@@ -159,6 +159,9 @@ func LoadConfigFrom(getenv func(string) string) (Config, error) {
 		// The give-up must come before the fulfilment deadline anyway (it is
 		// also capped at fulfillBy - 2m at run time); flag nonsense early.
 		errs = append(errs, errors.New("AIR_RECONCILE_GIVE_UP must be shorter than AIR_FULFIL_WINDOW"))
+	}
+	if c.ReconcileDelay >= c.ReconcileGiveUp {
+		errs = append(errs, errors.New("AIR_RECONCILE_DELAY must be shorter than AIR_RECONCILE_GIVE_UP"))
 	}
 	if c.FulfilWindow <= c.QuoteTTL {
 		errs = append(errs, errors.New("AIR_FULFIL_WINDOW must be longer than AIR_QUOTE_TTL"))

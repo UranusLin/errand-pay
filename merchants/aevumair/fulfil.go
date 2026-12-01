@@ -246,8 +246,11 @@ func (s *Service) book(ctx context.Context, r orderRow, fresh bool) error {
 				reason = "Duffel order lookup failed: " + ferr.Error()
 			}
 			if s.giveUpDue(r, head) {
+				// Unresolved unless no order can exist (never called, or the
+				// last call was definitely rejected).
 				return s.toCancelling(ctx, r, stBooking,
-					reason+"; gave up reconciling. A Duffel order may exist (manual check needed); buyer refunded", r.CreateCalls > 0)
+					reason+"; gave up reconciling; refunding buyer (if a Duffel order exists it needs a manual check)",
+					r.CreateCalls != 0 && !r.LookupClear)
 			}
 			if err := s.store.update(ctx, r.OrderKey, stBooking, `attempts = attempts + 1, next_attempt_at = $4, failure = $5`,
 				s.now().Add(backoff(r.Attempts)), reason); err != nil {
@@ -310,6 +313,9 @@ func (s *Service) book(ctx context.Context, r orderRow, fresh bool) error {
 				return err
 			}
 			r.Mode, r.LookupClear = "hold", true
+			if err := s.fp(fpHoldChosen); err != nil {
+				return err
+			}
 			continue
 		default:
 			return s.toCancelling(ctx, r, stBooking, "booking failed: "+describeDuffel(err)+"; refunding", false)
@@ -517,7 +523,7 @@ func (s *Service) finishCancel(ctx context.Context, r orderRow, final string, tx
 	if tx != nil {
 		txb = tx.Bytes()
 	}
-	if err := s.store.update(ctx, r.OrderKey, stCancelling, `status = $4, cancel_tx = $5, escrow_refunded = true`, final, txb); err != nil {
+	if err := s.store.update(ctx, r.OrderKey, stCancelling, `status = $4, cancel_tx = $5`, final, txb); err != nil {
 		return err
 	}
 	if final == stStuck {

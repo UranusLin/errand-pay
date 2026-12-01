@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"net"
 	"net/http"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/UranusLin/errand-pay/core/chain/chaintest"
 	"github.com/UranusLin/errand-pay/core/store/storetest"
@@ -72,7 +75,14 @@ func TestServe_fakeDuffelSmoke(t *testing.T) {
 	}
 	addr := l.Addr().String()
 	_ = l.Close()
-	t.Setenv("AIR_MERCHANT_PK", anvilKey2)
+	// A fresh key: the per-merchant advisory lock is database-wide, so a fixed
+	// key could collide with another run on the shared dev database.
+	mk, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkHex := hex.EncodeToString(crypto.FromECDSA(mk))
+	t.Setenv("AIR_MERCHANT_PK", mkHex)
 	t.Setenv("AIR_FAKE_DUFFEL", "1")
 	t.Setenv("DUFFEL_TEST_TOKEN", "")
 	t.Setenv("AIR_DATABASE_URL", dsn)
@@ -132,7 +142,7 @@ func TestServe_fakeDuffelSmoke(t *testing.T) {
 		t.Fatal("serve did not stop")
 	}
 	logs := out.String()
-	if !strings.Contains(logs, "FAKE DUFFEL") || strings.Contains(logs, anvilKey2[:16]) {
+	if !strings.Contains(logs, "FAKE DUFFEL") || strings.Contains(logs, mkHex[:16]) {
 		t.Fatalf("logs: %s", logs)
 	}
 }

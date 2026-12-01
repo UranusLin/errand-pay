@@ -513,3 +513,72 @@ func TestUnit_crashAfterFulfilThenDisputeIsNotStuck(t *testing.T) {
 		t.Fatal("booking cancelled for a paid order")
 	}
 }
+
+func TestUnit_crashAfterCancelMinedIsNotResent(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.fd.FailNextCreate(&duffel.APIError{Status: 422, Code: "offer_expired"})
+	e.crashAt(fpCancelSent)
+	if err := e.pass(); !errors.Is(err, errCrash) {
+		t.Fatalf("pass: %v", err)
+	}
+	e.restart()
+	e.mustPass()
+	v := e.view(key)
+	if v.State != stCancelled || v.Status != "cancelled" || e.w.sendCount("cancel") != 1 || e.w.status(key) != EscrowRefunded {
+		t.Fatalf("view %+v cancels %d", v, e.w.sendCount("cancel"))
+	}
+	if len(e.fd.Orders()) != 0 {
+		t.Fatal("booked")
+	}
+}
+
+func TestUnit_crashAfterReleaseMinedIsNotResent(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.mustPass()
+	e.clk.Advance(24*time.Hour + time.Second)
+	e.crashAt(fpReleaseSent)
+	if err := e.s.ReleaseOnce(e.ctx); !errors.Is(err, errCrash) {
+		t.Fatalf("release: %v", err)
+	}
+	e.restart()
+	if err := e.s.ReleaseOnce(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if v := e.view(key); v.State != stReleased || e.w.sendCount("release") != 1 {
+		t.Fatalf("view %+v releases %d", v, e.w.sendCount("release"))
+	}
+}
+
+func TestUnit_crashAfterHoldChosenBooksOnce(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.fd.FailInstantOnly()
+	e.crashAt(fpHoldChosen)
+	if err := e.pass(); !errors.Is(err, errCrash) {
+		t.Fatalf("pass: %v", err)
+	}
+	e.restart()
+	e.converge(key, stFulfilled)
+	if v := e.view(key); !v.Hold || len(e.fd.Orders()) != 1 || e.fd.CreateCalls() != 2 || e.w.sendCount("markFulfilled") != 1 {
+		t.Fatalf("view %+v orders %d calls %d", v, len(e.fd.Orders()), e.fd.CreateCalls())
+	}
+}
+
+// After a definite rejection (429) no order can exist, so giving up on an
+// inconclusive lookup refunds the buyer and ends cancelled, not stuck.
+func TestUnit_giveUpAfterRateLimitIsCancelledNotStuck(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.fd.FailNextCreate(&duffel.APIError{Status: 429, Code: "rate_limit_exceeded"})
+	_ = e.pass()
+	e.fd.SetFindInconclusive(true)
+	for i := 0; i < 25; i++ {
+		e.clk.Advance(time.Minute)
+		_ = e.pass()
+	}
+	if v := e.view(key); v.State != stCancelled || e.fd.CreateCalls() != 1 || e.w.status(key) != EscrowRefunded {
+		t.Fatalf("view %+v calls %d", v, e.fd.CreateCalls())
+	}
+}

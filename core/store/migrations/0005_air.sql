@@ -71,6 +71,8 @@ CREATE TABLE air_orders (
     fulfilled_at      bigint,
     release_tx        bytea       CHECK (release_tx IS NULL OR length(release_tx) = 32),
     cancel_tx         bytea       CHECK (cancel_tx IS NULL OR length(cancel_tx) = 32),
+    -- The escrow was refunded by someone else (deadline refund, arbiter),
+    -- not by our Escrow.cancel.
     escrow_refunded   boolean     NOT NULL DEFAULT false,
     created_at        timestamptz NOT NULL DEFAULT now(),
     updated_at        timestamptz NOT NULL DEFAULT now(),

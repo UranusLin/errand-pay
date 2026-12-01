@@ -55,6 +55,8 @@ Configuration is read from `ERRAND_*` environment variables (`core/config`):
 | `ERRAND_AGENT_MAX_RUNS_PER_DAY` | `200` | agent runs per 24 h across all owners (1-100000) |
 | `ERRAND_AIR_URLS` | `http://localhost:8090` | comma-separated merchant (air) base URLs, http(s), at most 8 |
 
+Agent live check (opt-in): `task agent:live` runs `agent/live_test.go`, which sends a handful of real prompts through intent drafting to the Anthropic API. It costs a few cents, needs `ANTHROPIC_API_KEY` in the environment (and `task db:up`), and is skipped unless `ERRAND_LIVE_LLM=1`; the normal test run never calls the API.
+
 PostgreSQL 15 or newer is required (the schema uses `NULLS NOT DISTINCT`); `task db:up` runs 17.
 
 Local dev database: `task db:up`, then `ERRAND_DATABASE_URL=postgres://errand:errand@localhost:55432/errand?sslmode=disable`. `core/store/migrations/0001_init.sql` was edited in place before the first deployment; a dev database created from an older version must be recreated (`task db:down && task db:up`).
@@ -81,7 +83,7 @@ Local dev database: `task db:up`, then `ERRAND_DATABASE_URL=postgres://errand:er
 | `AIR_CONFIRMATIONS` | `2` | blocks the log poller stays behind the head |
 | `AIR_POLL_INTERVAL` | `2s` | fulfilment worker interval (release worker: 5x) |
 | `AIR_RECONCILE_GIVE_UP` | `20m` | stop reconciling an unknown Duffel outcome (always before `fulfillBy` - 2m); the row ends `stuck` and the buyer is refunded |
-| `AIR_RECONCILE_DELAY` | `15s` | wait after a Duffel create call with an unknown outcome before looking the order up (listing may lag) |
+| `AIR_RECONCILE_DELAY` | `150s` | wait after a Duffel create call with an unknown outcome before looking the order up (listing may lag) |
 | `AIR_TX_TIMEOUT` | `90s` | escrow transaction receipt wait |
 | `AIR_DEMO_PASSENGER_{TITLE,GENDER,GIVEN_NAME,FAMILY_NAME,BORN_ON,EMAIL,PHONE}` | fictional (`ms`, `f`, `Ada`, `Aevum`, `1990-01-01`, `ada.aevum@example.com`, `+15555550123`) | the only passenger data ever sent to Duffel |
 
