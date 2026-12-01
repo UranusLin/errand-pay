@@ -1,0 +1,115 @@
+import { describe, expect, it } from "vitest";
+import golden from "./__fixtures__/prepare-setPaused.json";
+import { FIXTURE_NOW_S as NOW, FIXTURE_VAULT as VAULT, calldata, preparedFor } from "./__fixtures__/prepared";
+import { verifyPrepared } from "./verifyPrepared";
+
+const PAYEE = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC";
+const TASK = `0x${"ab".repeat(32)}`;
+const HASH = `0x${"cd".repeat(32)}`;
+const rulesData = calldata("setRules", [{ dailyLimit: 50_000_000n, autoApproveThreshold: 5_500_000n, paused: false }]);
+const rulesReq = { op: "setRules", params: { dailyLimit: "50000000", autoApproveThreshold: "5500000", paused: false } };
+
+const reason = (r: ReturnType<typeof verifyPrepared>) => (r.ok ? "ok" : r.reason);
+
+describe("verifyPrepared", () => {
+  it("accepts the golden backend response verbatim", () => {
+    const r = verifyPrepared({ op: "setPaused", params: { paused: true } }, golden.response, VAULT, NOW);
+    expect(r).toMatchObject({ ok: true, decoded: { op: "setPaused", paused: true }, deadline: 2000000000n });
+  });
+
+  it("accepts every op the dashboard and the next task send", () => {
+    const cases: [string, readonly unknown[], Record<string, unknown>][] = [
+      ["setRules", [{ dailyLimit: 50_000_000n, autoApproveThreshold: 5_500_000n, paused: false }], rulesReq.params],
+      ["setPayee", [PAYEE, true], { payee: PAYEE.toLowerCase(), allowed: true }],
+      ["setPaused", [false], { paused: false }],
+      ["withdraw", [PAYEE, 7n], { to: PAYEE, amount: "7" }],
+      [
+        "createTask",
+        [{ taskId: TASK, sessionKey: PAYEE, budget: 268_000_000n, hotAllowance: 10n, expiry: 1_999_999_999n, merchants: [PAYEE], maxPerPurchase: 5n, constraintsHash: HASH }],
+        { taskId: TASK, sessionKey: PAYEE, budget: "268000000", hotAllowance: "10", expiry: "1999999999", merchants: [PAYEE.toLowerCase()], maxPerPurchase: "5", constraintsHash: HASH },
+      ],
+      ["revokeTask", [TASK], { taskId: TASK }],
+      ["closeTask", [TASK], { taskId: TASK.toUpperCase().replace("0X", "0x") }],
+      ["requestCloseChannel", [HASH], { channelId: HASH }],
+      ["approve", [12n], { id: "12" }],
+      ["reject", [12n], { id: "12" }],
+      ["confirmOrder", [HASH], { orderKey: HASH }],
+      ["disputeOrder", [HASH], { orderKey: HASH }],
+    ];
+    for (const [op, args, params] of cases) {
+      expect(reason(verifyPrepared({ op, params }, preparedFor(calldata(op, args)), VAULT, NOW)), op).toBe("ok");
+    }
+  });
+
+  it("wrong function", () => {
+    expect(reason(verifyPrepared({ op: "setPaused", params: { paused: false } }, preparedFor(rulesData), VAULT, NOW))).toBe(
+      "calldata calls setRules, not setPaused",
+    );
+  });
+
+  it("wrong amount", () => {
+    const req = { op: "setRules", params: { ...rulesReq.params, dailyLimit: "50000001" } };
+    expect(reason(verifyPrepared(req, preparedFor(rulesData), VAULT, NOW))).toBe("dailyLimit differs from the request");
+  });
+
+  it("wrong address", () => {
+    const data = calldata("setPayee", [PAYEE, true]);
+    const req = { op: "setPayee", params: { payee: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8", allowed: true } };
+    expect(reason(verifyPrepared(req, preparedFor(data), VAULT, NOW))).toBe("payee differs from the request");
+  });
+
+  it("wrong merchant list", () => {
+    const t = { taskId: TASK, sessionKey: PAYEE, budget: 1n, hotAllowance: 0n, expiry: 1n, merchants: [PAYEE], maxPerPurchase: 1n, constraintsHash: HASH };
+    const params = { taskId: TASK, sessionKey: PAYEE, budget: "1", hotAllowance: "0", expiry: "1", merchants: [], maxPerPurchase: "1", constraintsHash: HASH };
+    expect(reason(verifyPrepared({ op: "createTask", params }, preparedFor(calldata("createTask", [t])), VAULT, NOW))).toBe(
+      "merchants differ from the request",
+    );
+  });
+
+  it("wrong chain", () => {
+    expect(reason(verifyPrepared(rulesReq, preparedFor(rulesData, { chainId: 1 }), VAULT, NOW))).toBe("domain chainId is 1, not 44005");
+  });
+
+  it("wrong verifyingContract", () => {
+    const p = preparedFor(rulesData, { vault: "0x00000000000000000000000000000000000000B0" });
+    expect(reason(verifyPrepared(rulesReq, p, VAULT, NOW))).toBe("verifyingContract is not your vault");
+  });
+
+  it("dataHash mismatch", () => {
+    const p = preparedFor(rulesData);
+    p.typedData.message.dataHash = `0x${"00".repeat(32)}`;
+    expect(reason(verifyPrepared(rulesReq, p, VAULT, NOW))).toBe("dataHash does not match the calldata");
+  });
+
+  it("nonce / deadline of the message must equal the envelope", () => {
+    const p = preparedFor(rulesData);
+    p.nonce = "2";
+    expect(reason(verifyPrepared(rulesReq, p, VAULT, NOW))).toBe("message nonce differs");
+  });
+
+  it("stale deadline and a deadline too far ahead", () => {
+    expect(reason(verifyPrepared(rulesReq, preparedFor(rulesData, { deadline: String(NOW) }), VAULT, NOW))).toBe("deadline has passed");
+    expect(reason(verifyPrepared(rulesReq, preparedFor(rulesData, { deadline: String(NOW + 3601) }), VAULT, NOW))).toBe(
+      "deadline is more than an hour ahead",
+    );
+  });
+
+  it("altered types, primaryType or domain", () => {
+    const p1 = preparedFor(rulesData);
+    p1.typedData.types.OwnerOp[2] = { name: "deadline", type: "uint256" };
+    expect(reason(verifyPrepared(rulesReq, p1, VAULT, NOW))).toBe("OwnerOp type differs");
+    const p2 = preparedFor(rulesData);
+    (p2.typedData as { primaryType: string }).primaryType = "Other";
+    expect(reason(verifyPrepared(rulesReq, p2, VAULT, NOW))).toBe("primaryType is not OwnerOp");
+    const p3 = preparedFor(rulesData);
+    p3.typedData.domain.name = "Evil";
+    expect(reason(verifyPrepared(rulesReq, p3, VAULT, NOW))).toBe("domain is not AgentVault v1");
+  });
+
+  it("calldata that is not an allow-listed owner function", () => {
+    const transfer = "0xa9059cbb000000000000000000000000" + PAYEE.slice(2) + "0".repeat(63) + "1";
+    expect(reason(verifyPrepared(rulesReq, preparedFor(transfer as `0x${string}`), VAULT, NOW))).toBe(
+      "calldata is not an allow-listed vault owner function",
+    );
+  });
+});

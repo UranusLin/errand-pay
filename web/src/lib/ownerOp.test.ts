@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import golden from "./__fixtures__/prepare-setPaused.json";
-import { SignError, isUserRejection, runCreateVault, runOwnerOp, type OwnerOpDeps, type OwnerOpState } from "./ownerOp";
+import { FIXTURE_NOW_S, FIXTURE_VAULT, calldata, preparedFor } from "./__fixtures__/prepared";
+import { afterEach } from "vitest";
+import { MISMATCH_MESSAGE, SignError, abortableSleep, createOwnerOpRunner, isUserRejection, runCreateVault, runOwnerOp, type OwnerOpDeps, type OwnerOpState } from "./ownerOp";
 
 type Handler = (url: string, init: RequestInit) => Response | Promise<Response>;
 
@@ -37,6 +39,7 @@ function deps(fetch: typeof globalThis.fetch, over: Partial<OwnerOpDeps> = {}) {
       sleeps.push(ms);
     },
     uuid: () => `key-${++n}`,
+    now: () => FIXTURE_NOW_S * 1000,
     onState: (s) => states.push(s),
     ...over,
   };
@@ -60,10 +63,14 @@ describe("runOwnerOp", () => {
       "GET /api/v1/vault": [vaultWith(false), vaultWith(true)],
     });
     const { d, states } = deps(fetch);
-    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
 
     expect(out).toEqual({ state: "indexed", txId: "tx1", txHash: "0xh" });
     expect(states.map((s) => s.state)).toEqual(["preparing", "signing", "relaying", "relaying", "relaying", "mined", "indexed"]);
+    expect(states[1]).toMatchObject({
+      state: "signing",
+      summary: "You are signing: pause the vault (all payments stop). Expires in 10 min. This sends nothing from your wallet.",
+    });
 
     // prepare body
     expect(JSON.parse(String(calls[0]!.init.body))).toEqual({ op: "setPaused", params: { paused: true } });
@@ -87,7 +94,7 @@ describe("runOwnerOp", () => {
     const { fetch, calls } = backend({ "POST /api/v1/vault/ops/prepare": [prepareOk] });
     const err = Object.assign(new Error("User rejected the request."), { code: 4001 });
     const { d } = deps(fetch, { signTypedData: vi.fn(async () => Promise.reject(err)) });
-    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
     expect(out).toEqual({ state: "rejected" });
     expect(calls).toHaveLength(1);
   });
@@ -95,7 +102,7 @@ describe("runOwnerOp", () => {
   it("a SignError reaches the user verbatim (wrong network, no wallet)", async () => {
     const { fetch } = backend({ "POST /api/v1/vault/ops/prepare": [prepareOk] });
     const { d } = deps(fetch, { signTypedData: vi.fn(async () => Promise.reject(new SignError("Switch the wallet to QDAY Aevum."))) });
-    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
     expect(out).toEqual({ state: "error", message: "Switch the wallet to QDAY Aevum." });
   });
 
@@ -115,7 +122,7 @@ describe("runOwnerOp", () => {
       ],
     });
     const { d } = deps(fetch);
-    const out = await runOwnerOp({ op: "setRules", params: {}, confirm }, d);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
     expect(out).toMatchObject({ state: "failed", errorName: "ThresholdAboveLimit", requestId: "r1" });
   });
 
@@ -128,7 +135,7 @@ describe("runOwnerOp", () => {
       ],
     });
     const { d } = deps(fetch);
-    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
     expect(out).toEqual({ state: "failed", txId: "tx1", txHash: "0xh", errorName: "Error", reason: "ERC20: nope", dropped: false });
   });
 
@@ -139,7 +146,7 @@ describe("runOwnerOp", () => {
       "GET /api/v1/txs/tx1": [() => json(200, { id: "tx1", status: "dropped", txHash: null })],
     });
     const { d } = deps(fetch);
-    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
     expect(out).toMatchObject({ state: "failed", dropped: true });
   });
 
@@ -158,7 +165,7 @@ describe("runOwnerOp", () => {
       "GET /api/v1/vault": [vaultWith(true)],
     });
     const { d, sleeps } = deps(fetch);
-    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
     expect(out.state).toBe("indexed");
     expect(sleeps).toEqual([1000, 1500, 7000, 2250, 3000]);
   });
@@ -176,7 +183,7 @@ describe("runOwnerOp", () => {
       ],
     });
     const { d } = deps(fetch);
-    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
     expect(out).toMatchObject({ state: "error", problem: { type: "urn:errand:problem:daily-relay-cap", retryAfter: 3600 } });
     if (out.state === "error") expect(out.message).toMatch(/daily transaction budget/);
   });
@@ -194,7 +201,7 @@ describe("runOwnerOp", () => {
       "GET /api/v1/vault": [vaultWith(true)],
     });
     const { d } = deps(fetch);
-    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
     expect(out.state).toBe("indexed");
     const relays = calls.filter((c) => c.url === "/api/v1/vault/ops");
     expect(relays).toHaveLength(2);
@@ -211,7 +218,7 @@ describe("runOwnerOp", () => {
       "GET /api/v1/vault": [vaultWith(false)],
     });
     const { d, sleeps } = deps(fetch);
-    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
     expect(out).toEqual({ state: "mined-not-indexed", txId: "tx1", txHash: "0xh" });
     expect(sleeps.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(16_000);
   });
@@ -223,7 +230,7 @@ describe("runOwnerOp", () => {
       "GET /api/v1/txs/tx1": [() => json(200, { id: "tx1", status: "sent", txHash: "0xh" })],
     });
     const { d, sleeps } = deps(fetch);
-    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
     expect(out).toMatchObject({ state: "error", txId: "tx1", txHash: "0xh" });
     const total = sleeps.reduce((a, b) => a + b, 0);
     expect(total).toBeGreaterThanOrEqual(90_000);
@@ -237,7 +244,7 @@ describe("runOwnerOp", () => {
       ],
     });
     const { d } = deps(fetch);
-    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
     expect(out).toMatchObject({ state: "error", problem: { status: 409, requestId: "q" } });
   });
 
@@ -248,8 +255,8 @@ describe("runOwnerOp", () => {
       "GET /api/v1/txs/tx1": [() => json(200, { id: "tx1", status: "failed", txHash: null, errorName: "NonceUsed" })],
     });
     const { d } = deps(fetch);
-    await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
-    await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
+    await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
     const keys = calls.filter((c) => c.url === "/api/v1/vault/ops").map((c) => new Headers(c.init.headers).get("idempotency-key"));
     expect(keys).toEqual(["key-1", "key-2"]);
     expect(calls.filter((c) => c.url === "/api/v1/vault/ops/prepare")).toHaveLength(2);
@@ -303,5 +310,150 @@ describe("isUserRejection", () => {
     [null, false],
   ])("%j", (e, want) => {
     expect(isUserRejection(e)).toBe(want);
+  });
+});
+
+describe("verification before signing", () => {
+  it("a prepared payload that differs from the request is never signed", async () => {
+    // The server answers a setPaused(false) request with setPaused(true) calldata.
+    const { fetch, calls } = backend({ "POST /api/v1/vault/ops/prepare": [prepareOk] });
+    const { d, states } = deps(fetch);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: false }, confirm, vault: FIXTURE_VAULT }, d);
+    expect(out).toMatchObject({ state: "error", message: MISMATCH_MESSAGE, detail: "paused differs from the request" });
+    expect(d.signTypedData).not.toHaveBeenCalled();
+    expect(states.map((s) => s.state)).toEqual(["preparing", "error"]);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("typed data for another vault is never signed", async () => {
+    const { fetch } = backend({ "POST /api/v1/vault/ops/prepare": [prepareOk] });
+    const { d } = deps(fetch);
+    const out = await runOwnerOp(
+      { op: "setPaused", params: { paused: true }, confirm, vault: "0x00000000000000000000000000000000000000B0" },
+      d,
+    );
+    expect(out).toMatchObject({ state: "error", message: MISMATCH_MESSAGE, detail: "verifyingContract is not your vault" });
+    expect(d.signTypedData).not.toHaveBeenCalled();
+  });
+
+  it("the summary comes from the decoded calldata", async () => {
+    const data = calldata("setRules", [{ dailyLimit: 50_000_000n, autoApproveThreshold: 5_500_000n, paused: false }]);
+    const { fetch } = backend({
+      "POST /api/v1/vault/ops/prepare": [() => json(200, preparedFor(data))],
+      "POST /api/v1/vault/ops": [() => json(422, { type: "urn:errand:problem:contract-revert", title: "X", status: 422, detail: "", errorName: "X" })],
+    });
+    const { d, states } = deps(fetch);
+    await runOwnerOp(
+      { op: "setRules", params: { dailyLimit: "50000000", autoApproveThreshold: "5500000", paused: false }, confirm, vault: FIXTURE_VAULT },
+      d,
+    );
+    expect(states.find((s) => s.state === "signing")).toMatchObject({
+      summary:
+        "You are signing: set rules: daily limit 50.00 tUSD8, auto-approve up to 5.50 tUSD8, not paused. Expires in 10 min. This sends nothing from your wallet.",
+    });
+  });
+});
+
+describe("cancellation", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("abort mid-poll stops all fetches and emits nothing more", async () => {
+    vi.useFakeTimers();
+    const { fetch, calls } = backend({
+      "POST /api/v1/vault/ops/prepare": [prepareOk],
+      "POST /api/v1/vault/ops": [relayOk],
+      "GET /api/v1/txs/tx1": [() => json(200, { id: "tx1", status: "sent", txHash: "0xh" })],
+    });
+    const ctrl = new AbortController();
+    const states: OwnerOpState[] = [];
+    const d: OwnerOpDeps = {
+      fetch,
+      signTypedData: vi.fn(async () => "0xsig" as `0x${string}`),
+      sleep: abortableSleep,
+      uuid: () => "k",
+      now: () => FIXTURE_NOW_S * 1000,
+      onState: (s) => states.push(s),
+      signal: ctrl.signal,
+    };
+    const run = runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const fetchesAtAbort = calls.length;
+    const statesAtAbort = states.length;
+    expect(fetchesAtAbort).toBeGreaterThan(3);
+    ctrl.abort();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(await run).toEqual({ state: "idle" });
+    expect(calls.length).toBe(fetchesAtAbort);
+    expect(states.length).toBe(statesAtAbort);
+  });
+
+  it("navigating away while the wallet is open does not relay", async () => {
+    const ctrl = new AbortController();
+    const { fetch, calls } = backend({ "POST /api/v1/vault/ops/prepare": [prepareOk] });
+    const { d } = deps(fetch, {
+      signal: ctrl.signal,
+      signTypedData: vi.fn(async () => {
+        ctrl.abort();
+        return "0xsig" as `0x${string}`;
+      }),
+    });
+    expect(await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d)).toEqual({ state: "idle" });
+    expect(calls.map((c) => c.url)).toEqual(["/api/v1/vault/ops/prepare"]);
+  });
+
+  it("a 429 Retry-After never sleeps past the 90 s budget", async () => {
+    const { fetch } = backend({
+      "POST /api/v1/vault/ops/prepare": [prepareOk],
+      "POST /api/v1/vault/ops": [relayOk],
+      "GET /api/v1/txs/tx1": [
+        () => json(429, { type: "urn:errand:problem:rate-limited-ip", title: "T", status: 429, detail: "" }, { "retry-after": "3600" }),
+      ],
+    });
+    const { d, sleeps } = deps(fetch);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
+    expect(out.state).toBe("error");
+    expect(Math.max(...sleeps)).toBeLessThanOrEqual(90_000);
+    expect(sleeps.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(90_000);
+  });
+});
+
+describe("createOwnerOpRunner", () => {
+  it("a double start fires one prepare", async () => {
+    const { fetch, calls } = backend({
+      "POST /api/v1/vault/ops/prepare": [prepareOk],
+      "POST /api/v1/vault/ops": [relayOk],
+      "GET /api/v1/txs/tx1": [() => json(200, { id: "tx1", status: "mined", txHash: "0xh" })],
+      "GET /api/v1/vault": [vaultWith(true)],
+    });
+    const { d } = deps(fetch);
+    const runner = createOwnerOpRunner(d, () => {});
+    const req = { op: "setPaused" as const, params: { paused: true }, confirm, vault: FIXTURE_VAULT };
+    const [a, b] = await Promise.all([runner.start((x) => runOwnerOp(req, x)), runner.start((x) => runOwnerOp(req, x))]);
+    expect(a?.state).toBe("indexed");
+    expect(b).toBeNull();
+    expect(calls.filter((c) => c.url === "/api/v1/vault/ops/prepare")).toHaveLength(1);
+    expect(runner.busy).toBe(false);
+  });
+
+  it("abort() silences the running flow", async () => {
+    vi.useFakeTimers();
+    const { fetch } = backend({
+      "POST /api/v1/vault/ops/prepare": [prepareOk],
+      "POST /api/v1/vault/ops": [relayOk],
+      "GET /api/v1/txs/tx1": [() => json(200, { id: "tx1", status: "sent", txHash: null })],
+    });
+    const seen: string[] = [];
+    const { d } = deps(fetch, { sleep: abortableSleep });
+    const runner = createOwnerOpRunner(d, (s) => seen.push(s.state));
+    const p = runner.start((x) => runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, x));
+    await vi.advanceTimersByTimeAsync(3_000);
+    const n = seen.length;
+    runner.abort();
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(await p).toEqual({ state: "idle" });
+    expect(seen.length).toBe(n);
+    vi.useRealTimers();
   });
 });

@@ -52,7 +52,8 @@ export function OpStatus({ state, success, className, onRetry }: Props) {
       break;
     case "signing":
       pill = "Sign in wallet";
-      text = "Check your wallet. Signing is free and sends nothing; the relayer pays the gas.";
+      // Built from the verified calldata, not from the form.
+      text = <span data-testid="op-summary">{state.summary}</span>;
       break;
     case "relaying":
       pill = "Relaying";
@@ -89,6 +90,13 @@ export function OpStatus({ state, success, className, onRetry }: Props) {
       tone = "fail";
       pill = state.problem?.status === 429 ? "Rate limited" : "Error";
       text = state.problem ? problemMessage(state.problem) : state.message;
+      if (state.detail) {
+        text = (
+          <>
+            {text} <span className="text-xs text-ink-2">({state.detail})</span>
+          </>
+        );
+      }
       break;
   }
   const hash = "txHash" in state ? state.txHash : null;
@@ -105,7 +113,7 @@ export function OpStatus({ state, success, className, onRetry }: Props) {
         {pill}
         {busy ? <Tick /> : null}
       </StatusPill>
-      <span className={cx(tone === "fail" ? "text-fail" : "text-ink-2")}>{text}</span>
+      <span className={cx(tone === "fail" ? "text-fail" : state.state === "signing" ? "text-ink" : "text-ink-2")}>{text}</span>
       {hash ? (
         <ExternalLink href={explorerTx(hash)} className="num text-xs text-ink-2">
           {`${hash.slice(0, 10)}…`}

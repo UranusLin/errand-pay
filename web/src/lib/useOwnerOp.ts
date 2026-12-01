@@ -1,61 +1,76 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { isBusy, runCreateVault, runOwnerOp, type OwnerOpDeps, type OwnerOpRequest, type OwnerOpState } from "./ownerOp";
+import { useCallback, useEffect, useState } from "react";
+import {
+  abortableSleep,
+  createOwnerOpRunner,
+  isBusy,
+  runCreateVault,
+  runOwnerOp,
+  type OwnerOpRequest,
+  type OwnerOpState,
+} from "./ownerOp";
+import { useVault } from "./queries";
+import { useSessionOwner } from "./session";
 import { signTypedDataWithWallet } from "./walletSign";
-
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
-function browserDeps(onState: (s: OwnerOpState) => void): OwnerOpDeps {
-  return {
-    fetch: (...a) => globalThis.fetch(...a),
-    signTypedData: signTypedDataWithWallet,
-    sleep,
-    uuid: () => crypto.randomUUID(),
-    onState,
-  };
-}
 
 /**
  * Binds one control to one owner-op flow: exposes the live state, runs at most one flow at a
- * time, and refreshes the given queries once the change is on chain.
+ * time (guarded by the runner, not by render state), aborts on unmount, checks the connected
+ * account against the session owner before any signature, and refreshes the given queries once
+ * the change is on chain.
  */
 export function useOwnerOp(refresh: readonly (readonly unknown[])[]) {
   const qc = useQueryClient();
   const [state, setState] = useState<OwnerOpState>({ state: "idle" });
-  const alive = useRef(true);
-  useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-    };
-  }, []);
-  const set = useCallback((s: OwnerOpState) => alive.current && setState(s), []);
+  const vault = useVault().data?.vault;
+  const owner = useSessionOwner();
+  const [runner] = useState(() =>
+    createOwnerOpRunner(
+      {
+        fetch: (...a) => globalThis.fetch(...a),
+        // Replaced per run with the current session owner (see run()).
+        signTypedData: (td) => signTypedDataWithWallet(td, null),
+        sleep: abortableSleep,
+        uuid: () => crypto.randomUUID(),
+        now: () => Date.now(),
+      },
+      setState,
+    ),
+  );
+  useEffect(() => () => runner.abort(), [runner]);
 
   const finish = useCallback(
-    async (s: OwnerOpState) => {
-      if (s.state === "indexed" || s.state === "mined-not-indexed") {
+    async (s: OwnerOpState | null) => {
+      if (s && (s.state === "indexed" || s.state === "mined-not-indexed")) {
         await Promise.all(refresh.map((k) => qc.invalidateQueries({ queryKey: k })));
       }
-      return s;
+      return s ?? { state: "idle" as const };
     },
     [qc, refresh],
   );
 
   const run = useCallback(
-    async (req: OwnerOpRequest) => {
-      if (isBusy(state)) return state;
-      return finish(await runOwnerOp(req, browserDeps(set)));
+    async (req: Omit<OwnerOpRequest, "vault">): Promise<OwnerOpState> => {
+      if (!vault) {
+        const s: OwnerOpState = { state: "error", message: "Your vault isn't loaded yet. Reload and try again." };
+        setState(s);
+        return s;
+      }
+      return finish(
+        await runner.start((deps) =>
+          runOwnerOp({ ...req, vault }, { ...deps, signTypedData: (td) => signTypedDataWithWallet(td, owner) }),
+        ),
+      );
     },
-    [finish, set, state],
+    [finish, owner, runner, vault],
   );
 
-  const createVault = useCallback(async () => {
-    if (isBusy(state)) return state;
-    return finish(await runCreateVault(browserDeps(set)));
-  }, [finish, set, state]);
+  const createVault = useCallback(async () => finish(await runner.start((deps) => runCreateVault(deps))), [finish, runner]);
 
-  const reset = useCallback(() => setState({ state: "idle" }), []);
+  const reset = useCallback(() => {
+    if (!runner.busy) setState({ state: "idle" });
+  }, [runner]);
   return { state, busy: isBusy(state), run, createVault, reset };
 }

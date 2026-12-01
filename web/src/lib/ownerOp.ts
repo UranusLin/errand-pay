@@ -1,16 +1,20 @@
 /**
  * The owner-operation flow as a pure state machine with injected dependencies.
  *
- *   idle → preparing → signing → relaying → mined → indexed
- *                │          │         │        └──→ mined-not-indexed (read lag > 15 s)
- *                │          │         ├──→ failed (revert / dropped; errorName, reason)
- *                │          └──→ rejected (wallet declined)
- *                └──────────┴─────────┴──→ error (HTTP problem, network, 90 s timeout)
+ *   idle → preparing ─verify─→ signing → relaying → mined → indexed
+ *                │      │          │         │        └──→ mined-not-indexed (read lag > 15 s)
+ *                │      │          │         ├──→ failed (revert / dropped; errorName, reason)
+ *                │      │          └──→ rejected (wallet declined)
+ *                │      └──→ error (prepared payload differs from the request; nothing signed)
+ *                └─────────────────────────┴──→ error (HTTP problem, network, 90 s timeout)
  *
+ * An aborted run (deps.signal) stops at the next await and emits nothing more.
  * The wallet only signs typed data; the relayer sends the transaction.
  */
 import { ApiError, NetworkError, apiFetch, errorMessage, type ApiProblem } from "./api";
-import { toViemTypedData, type ViemTypedData } from "./typedData";
+import { describeOp, type DescribeContext } from "./describeOp";
+import type { ViemTypedData } from "./typedData";
+import { verifyPrepared, type DecodedOp, type PreparedOp } from "./verifyPrepared";
 
 export type Hex = `0x${string}`;
 
@@ -36,7 +40,7 @@ interface TxRef {
 export type OwnerOpState =
   | { state: "idle" }
   | { state: "preparing" }
-  | { state: "signing" }
+  | { state: "signing"; summary: string; decoded: DecodedOp }
   | ({ state: "relaying" } & Partial<TxRef>)
   | ({ state: "mined" } & TxRef)
   | ({ state: "mined-not-indexed" } & TxRef)
@@ -49,19 +53,26 @@ export type OwnerOpState =
       requestId?: string;
     } & Partial<TxRef>)
   | { state: "rejected" }
-  | ({ state: "error"; message: string; problem?: ApiProblem } & Partial<TxRef>);
+  | ({ state: "error"; message: string; problem?: ApiProblem; detail?: string } & Partial<TxRef>);
 
 export type OwnerOpStateName = OwnerOpState["state"];
 
 export const BUSY_STATES: readonly OwnerOpStateName[] = ["preparing", "signing", "relaying", "mined"];
 export const isBusy = (s: OwnerOpState) => BUSY_STATES.includes(s.state);
 
+export const MISMATCH_MESSAGE = "The server prepared something different from what you asked for. Nothing was signed.";
+
 export interface OwnerOpDeps {
   fetch: typeof fetch;
   signTypedData: (td: ViemTypedData) => Promise<Hex>;
-  sleep: (ms: number) => Promise<void>;
+  /** Must reject (AbortError) when `signal` aborts. Use `abortableSleep`. */
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   uuid: () => string;
+  /** Unix milliseconds (for the deadline check and the summary). */
+  now: () => number;
   onState?: (s: OwnerOpState) => void;
+  /** Aborting stops all fetches and sleeps; nothing is emitted afterwards. */
+  signal?: AbortSignal;
 }
 
 /** A read endpoint and the predicate that says the indexer reflects the change. */
@@ -74,13 +85,6 @@ export const TX_POLL = { first: 1000, factor: 1.5, max: 3000, cap: 90_000 } as c
 export const READ_POLL = { interval: 1000, cap: 15_000 } as const;
 const RELAY_RETRIES = 3;
 
-interface PrepareResponse {
-  typedData: unknown;
-  nonce: string;
-  deadline: string;
-  data: string;
-}
-
 interface RelayTx {
   id: string;
   status: "queued" | "sent" | "mined" | "failed" | "dropped";
@@ -89,9 +93,33 @@ interface RelayTx {
   reason?: string;
 }
 
-/** A signing failure whose message is meant for the user (wrong network, no wallet). */
+/** A signing failure whose message is meant for the user (wrong network, wrong account, no wallet). */
 export class SignError extends Error {
   override name = "SignError";
+}
+
+class Aborted extends Error {
+  override name = "AbortError";
+}
+
+export function isAbort(e: unknown): boolean {
+  return e instanceof Aborted || (e instanceof Error && e.name === "AbortError");
+}
+
+/** setTimeout-based sleep that rejects with AbortError as soon as `signal` aborts. */
+export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Aborted("aborted"));
+    const t = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(new Aborted("aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export function isUserRejection(e: unknown): boolean {
@@ -103,11 +131,17 @@ export function isUserRejection(e: unknown): boolean {
   return false;
 }
 
-function emitter(deps: OwnerOpDeps) {
-  return <S extends OwnerOpState>(s: S): S => {
-    deps.onState?.(s);
+type Emit = <S extends OwnerOpState>(s: S) => S;
+
+function emitter(deps: OwnerOpDeps): Emit {
+  return (s) => {
+    if (!deps.signal?.aborted) deps.onState?.(s);
     return s;
   };
+}
+
+function checkAbort(deps: OwnerOpDeps) {
+  if (deps.signal?.aborted) throw new Aborted("aborted");
 }
 
 function errorState(e: unknown, ref: Partial<TxRef> = {}): OwnerOpState {
@@ -115,18 +149,23 @@ function errorState(e: unknown, ref: Partial<TxRef> = {}): OwnerOpState {
   return { state: "error", message: errorMessage(e), ...ref };
 }
 
+function api<T>(deps: OwnerOpDeps, path: string, init: Parameters<typeof apiFetch>[1] = {}) {
+  return apiFetch<T>(path, { ...init, fetch: deps.fetch, signal: deps.signal });
+}
+
 type TxOutcome = { kind: "mined"; ref: TxRef } | { kind: "final"; state: OwnerOpState };
 
-/** Polls GET /txs/{id}: 1 s, ×1.5 up to 3 s, honours 429 Retry-After, gives up after 90 s. */
-async function pollTx(txId: string, deps: OwnerOpDeps, emit: ReturnType<typeof emitter>): Promise<TxOutcome> {
+/** Polls GET /txs/{id}: 1 s, ×1.5 up to 3 s, honours 429 Retry-After (clamped to the budget), 90 s cap. */
+async function pollTx(txId: string, deps: OwnerOpDeps, emit: Emit): Promise<TxOutcome> {
   let interval: number = TX_POLL.first;
   let elapsed = 0;
   let txHash: string | null = null;
   for (;;) {
+    checkAbort(deps);
     let wait = interval;
     let advance = true;
     try {
-      const tx = await apiFetch<RelayTx>(`/api/v1/txs/${encodeURIComponent(txId)}`, { fetch: deps.fetch });
+      const tx = await api<RelayTx>(deps, `/api/v1/txs/${encodeURIComponent(txId)}`);
       if (tx.txHash && tx.txHash !== txHash) {
         txHash = tx.txHash;
         emit({ state: "relaying", txId, txHash });
@@ -136,18 +175,14 @@ async function pollTx(txId: string, deps: OwnerOpDeps, emit: ReturnType<typeof e
           return { kind: "mined", ref: { txId, txHash: tx.txHash } };
         case "failed":
         case "dropped": {
-          const s: OwnerOpState = {
-            state: "failed",
-            txId,
-            txHash: tx.txHash,
-            dropped: tx.status === "dropped",
-          };
+          const s: OwnerOpState = { state: "failed", txId, txHash: tx.txHash, dropped: tx.status === "dropped" };
           if (tx.errorName) s.errorName = tx.errorName;
           if (tx.reason) s.reason = tx.reason;
           return { kind: "final", state: s };
         }
       }
     } catch (e) {
+      if (isAbort(e)) throw e;
       if (e instanceof ApiError && e.problem.status === 429) {
         wait = (e.problem.retryAfter ?? Math.ceil(interval / 1000)) * 1000;
         advance = false;
@@ -155,7 +190,8 @@ async function pollTx(txId: string, deps: OwnerOpDeps, emit: ReturnType<typeof e
         return { kind: "final", state: errorState(e, { txId, txHash }) };
       }
     }
-    if (elapsed >= TX_POLL.cap) {
+    const left = TX_POLL.cap - elapsed;
+    if (left <= 0) {
       return {
         kind: "final",
         state: {
@@ -166,7 +202,8 @@ async function pollTx(txId: string, deps: OwnerOpDeps, emit: ReturnType<typeof e
         },
       };
     }
-    await deps.sleep(wait);
+    wait = Math.min(wait, left);
+    await deps.sleep(wait, deps.signal);
     elapsed += wait;
     if (advance) interval = Math.min(interval * TX_POLL.factor, TX_POLL.max);
   }
@@ -176,10 +213,12 @@ async function pollTx(txId: string, deps: OwnerOpDeps, emit: ReturnType<typeof e
 async function pollRead(confirm: Confirm, ref: Partial<TxRef>, deps: OwnerOpDeps): Promise<OwnerOpState> {
   let elapsed = 0;
   for (;;) {
+    checkAbort(deps);
     try {
-      const body = await apiFetch<unknown>(confirm.path, { fetch: deps.fetch });
+      const body = await api<unknown>(deps, confirm.path);
       if (confirm.predicate(body)) return { state: "indexed", ...ref };
     } catch (e) {
+      if (isAbort(e)) throw e;
       // 404 vault-not-found, 429 and network errors mean "not yet"; a 401 ends the flow.
       if (e instanceof ApiError && e.problem.status === 401) return errorState(e, ref);
     }
@@ -187,12 +226,12 @@ async function pollRead(confirm: Confirm, ref: Partial<TxRef>, deps: OwnerOpDeps
       if (ref.txId) return { state: "mined-not-indexed", txId: ref.txId, txHash: ref.txHash ?? null };
       return { state: "error", message: "The indexer has not caught up yet. Reload in a moment." };
     }
-    await deps.sleep(READ_POLL.interval);
+    await deps.sleep(READ_POLL.interval, deps.signal);
     elapsed += READ_POLL.interval;
   }
 }
 
-async function afterRelay(txId: string, confirm: Confirm, deps: OwnerOpDeps, emit: ReturnType<typeof emitter>) {
+async function afterRelay(txId: string, confirm: Confirm, deps: OwnerOpDeps, emit: Emit) {
   const out = await pollTx(txId, deps, emit);
   if (out.kind === "final") return emit(out.state);
   emit({ state: "mined", ...out.ref });
@@ -203,64 +242,83 @@ export interface OwnerOpRequest {
   op: OwnerOpName;
   params: Record<string, unknown>;
   confirm: Confirm;
+  /** The owner's vault (from GET /vault): the typed data must be for this verifyingContract. */
+  vault: string;
+  /** Display-only extras for the signing summary (e.g. a task's USD budget). */
+  describe?: Omit<DescribeContext, "deadline" | "now">;
 }
 
+const IDLE: OwnerOpState = { state: "idle" };
+
 /**
- * prepare → sign the returned typed data verbatim → relay with a fresh Idempotency-Key →
- * poll the tx → poll the read endpoint. Every call starts over from prepare (new nonce, new key).
+ * prepare → verify the prepared payload against the request → show the summary and sign the
+ * returned typed data → relay with a fresh Idempotency-Key → poll the tx → poll the read
+ * endpoint. Every call starts over from prepare (new nonce, new key). Aborting returns idle.
  */
 export async function runOwnerOp(req: OwnerOpRequest, deps: OwnerOpDeps): Promise<OwnerOpState> {
   const emit = emitter(deps);
-  emit({ state: "preparing" });
-  let prep: PrepareResponse;
-  let typed: ViemTypedData;
   try {
-    prep = await apiFetch<PrepareResponse>("/api/v1/vault/ops/prepare", {
-      method: "POST",
-      json: { op: req.op, params: req.params },
-      fetch: deps.fetch,
-    });
-    typed = toViemTypedData(prep.typedData);
-  } catch (e) {
-    return emit(errorState(e));
-  }
-
-  emit({ state: "signing" });
-  let signature: Hex;
-  try {
-    signature = await deps.signTypedData(typed);
-  } catch (e) {
-    if (isUserRejection(e)) return emit({ state: "rejected" });
-    return emit({ state: "error", message: e instanceof SignError ? e.message : "The wallet could not sign this operation." });
-  }
-
-  emit({ state: "relaying" });
-  const key = deps.uuid();
-  const body = { data: prep.data, nonce: prep.nonce, deadline: prep.deadline, signature };
-  let tx: RelayTx | undefined;
-  for (let attempt = 0; ; attempt++) {
+    emit({ state: "preparing" });
+    let prep: PreparedOp;
     try {
-      tx = await apiFetch<RelayTx>("/api/v1/vault/ops", { method: "POST", json: body, idempotencyKey: key, fetch: deps.fetch });
-      break;
+      prep = await api<PreparedOp>(deps, "/api/v1/vault/ops/prepare", {
+        method: "POST",
+        json: { op: req.op, params: req.params },
+      });
     } catch (e) {
-      if (e instanceof NetworkError && attempt < RELAY_RETRIES) {
-        // Same body, same key: the server returns the original relay tx if the first POST landed.
-        await deps.sleep(1000 * (attempt + 1));
-        continue;
-      }
-      if (e instanceof ApiError && e.problem.status === 422) {
-        const s: OwnerOpState = { state: "failed", dropped: false };
-        if (e.problem.errorName) s.errorName = e.problem.errorName;
-        if (e.problem.reason) s.reason = e.problem.reason;
-        if (e.problem.requestId) s.requestId = e.problem.requestId;
-        if (e.problem.txId) s.txId = e.problem.txId;
-        return emit(s);
-      }
+      if (isAbort(e)) throw e;
       return emit(errorState(e));
     }
+    checkAbort(deps);
+
+    const nowS = Math.floor(deps.now() / 1000);
+    const v = verifyPrepared(req, prep, req.vault, nowS);
+    if (!v.ok) return emit({ state: "error", message: MISMATCH_MESSAGE, detail: v.reason });
+    const summary = describeOp(v.decoded, { ...req.describe, deadline: v.deadline, now: nowS });
+
+    emit({ state: "signing", summary, decoded: v.decoded });
+    let signature: Hex;
+    try {
+      signature = await deps.signTypedData(v.typed);
+    } catch (e) {
+      if (isUserRejection(e)) return emit({ state: "rejected" });
+      return emit({ state: "error", message: e instanceof SignError ? e.message : "The wallet could not sign this operation." });
+    }
+    // Navigated away while the wallet was open: do not relay.
+    checkAbort(deps);
+
+    emit({ state: "relaying" });
+    const key = deps.uuid();
+    const body = { data: prep.data, nonce: prep.nonce, deadline: prep.deadline, signature };
+    let tx: RelayTx | undefined;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        tx = await api<RelayTx>(deps, "/api/v1/vault/ops", { method: "POST", json: body, idempotencyKey: key });
+        break;
+      } catch (e) {
+        if (isAbort(e)) throw e;
+        if (e instanceof NetworkError && attempt < RELAY_RETRIES) {
+          // Same body, same key: the server returns the original relay tx if the first POST landed.
+          await deps.sleep(1000 * (attempt + 1), deps.signal);
+          continue;
+        }
+        if (e instanceof ApiError && e.problem.status === 422) {
+          const s: OwnerOpState = { state: "failed", dropped: false };
+          if (e.problem.errorName) s.errorName = e.problem.errorName;
+          if (e.problem.reason) s.reason = e.problem.reason;
+          if (e.problem.requestId) s.requestId = e.problem.requestId;
+          if (e.problem.txId) s.txId = e.problem.txId;
+          return emit(s);
+        }
+        return emit(errorState(e));
+      }
+    }
+    emit({ state: "relaying", txId: tx.id, txHash: tx.txHash });
+    return await afterRelay(tx.id, req.confirm, deps, emit);
+  } catch (e) {
+    if (isAbort(e)) return IDLE;
+    throw e;
   }
-  emit({ state: "relaying", txId: tx.id, txHash: tx.txHash });
-  return afterRelay(tx.id, req.confirm, deps, emit);
 }
 
 interface CreateVaultResponse {
@@ -274,17 +332,55 @@ export async function runCreateVault(
   confirm: Confirm = { path: "/api/v1/vault", predicate: (b) => !!b && typeof b === "object" && "vault" in b },
 ): Promise<OwnerOpState> {
   const emit = emitter(deps);
-  emit({ state: "relaying" });
-  let res: CreateVaultResponse;
   try {
-    res = await apiFetch<CreateVaultResponse>("/api/v1/vault", { method: "POST", json: {}, fetch: deps.fetch });
+    emit({ state: "relaying" });
+    let res: CreateVaultResponse;
+    try {
+      res = await api<CreateVaultResponse>(deps, "/api/v1/vault", { method: "POST", json: {} });
+    } catch (e) {
+      if (isAbort(e)) throw e;
+      return emit(errorState(e));
+    }
+    if (!res.tx) return emit(await pollRead(confirm, {}, deps));
+    if (res.tx.status === "failed" || res.tx.status === "dropped") {
+      return emit({ state: "failed", txId: res.tx.id, txHash: res.tx.txHash, dropped: res.tx.status === "dropped" });
+    }
+    emit({ state: "relaying", txId: res.tx.id, txHash: res.tx.txHash });
+    return await afterRelay(res.tx.id, confirm, deps, emit);
   } catch (e) {
-    return emit(errorState(e));
+    if (isAbort(e)) return IDLE;
+    throw e;
   }
-  if (!res.tx) return emit(await pollRead(confirm, {}, deps));
-  if (res.tx.status === "failed" || res.tx.status === "dropped") {
-    return emit({ state: "failed", txId: res.tx.id, txHash: res.tx.txHash, dropped: res.tx.status === "dropped" });
-  }
-  emit({ state: "relaying", txId: res.tx.id, txHash: res.tx.txHash });
-  return afterRelay(res.tx.id, confirm, deps, emit);
+}
+
+/**
+ * Runs at most one flow at a time for one control. A start while busy is ignored (guarded by
+ * this object, not by render state); starting a new flow aborts the previous controller;
+ * `abort()` (unmount) stops polling and silences further states.
+ */
+export function createOwnerOpRunner(base: Omit<OwnerOpDeps, "signal" | "onState">, onState: (s: OwnerOpState) => void) {
+  let controller: AbortController | null = null;
+  let busy = false;
+  return {
+    get busy() {
+      return busy;
+    },
+    async start(flow: (deps: OwnerOpDeps) => Promise<OwnerOpState>): Promise<OwnerOpState | null> {
+      if (busy) return null;
+      busy = true;
+      controller?.abort();
+      const mine = new AbortController();
+      controller = mine;
+      try {
+        return await flow({ ...base, signal: mine.signal, onState: (s) => !mine.signal.aborted && onState(s) });
+      } finally {
+        if (controller === mine) busy = false;
+      }
+    },
+    abort() {
+      controller?.abort();
+      controller = null;
+      busy = false;
+    },
+  };
 }
