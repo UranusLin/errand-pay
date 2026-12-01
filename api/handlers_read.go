@@ -184,7 +184,7 @@ func parseEventID(s string) (store.EventPos, bool) {
 		return store.EventPos{}, false
 	}
 	block, err1 := strconv.ParseUint(b, 10, 63)
-	idx, err2 := strconv.ParseUint(l, 10, 32)
+	idx, err2 := strconv.ParseUint(l, 10, 31) // events.log_index is a signed int32
 	if err1 != nil || err2 != nil {
 		return store.EventPos{}, false
 	}

@@ -33,15 +33,42 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Resume point: Last-Event-ID wins over ?after= (a browser EventSource
+	// cannot set the header on its first connect).
 	var last store.EventPos
 	haveLast := false
-	if id := r.Header.Get("Last-Event-ID"); id != "" {
-		p, ok := parseEventID(id)
+	resume := r.Header.Get("Last-Event-ID")
+	if resume == "" {
+		resume = r.URL.Query().Get("after")
+	}
+	if resume != "" {
+		p, ok := parseEventID(resume)
 		if !ok {
-			badRequest(w, r, "Last-Event-ID must look like <block>:<logIndex>")
+			badRequest(w, r, "Last-Event-ID / after must look like <block>:<logIndex> (index below 2^31)")
 			return
 		}
 		last, haveLast = p, true
+	}
+	ctx := r.Context()
+	// End the stream when the session cookie expires.
+	if exp, ok := ctx.Value(keyExpiry).(time.Time); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, exp.Sub(s.now()))
+		defer cancel()
+	}
+	if !haveLast {
+		// No resume point: start live. The cursor is read BEFORE subscribing
+		// and the replay below starts after it, so nothing committed after the
+		// cursor read is lost; history up to it is /v1/events (pass its `next`
+		// as ?after= to bridge without gaps).
+		cur, ok, err := s.store.IndexCursor(ctx)
+		if err != nil {
+			s.internal(w, r, err)
+			return
+		}
+		if ok {
+			last = store.EventPos{Block: uint64(cur), LogIndex: math.MaxInt32}
+		}
 	}
 	rc := http.NewResponseController(w)
 	h := w.Header()
@@ -59,23 +86,8 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if err := write(": connected\n\n"); err != nil {
 		return
 	}
-	ctx := r.Context()
 	for {
 		ch, unsub := s.events.Subscribe()
-		if !haveLast {
-			// No resume point: start live. Anything committed before this
-			// cursor read is history the client fetches from /v1/events.
-			cur, ok, err := s.store.IndexCursor(ctx)
-			if err != nil {
-				unsub()
-				s.log.ErrorContext(ctx, "stream cursor", "request_id", requestID(ctx), "err", err)
-				return
-			}
-			if ok {
-				last = store.EventPos{Block: uint64(cur), LogIndex: math.MaxUint32}
-			}
-			haveLast = true
-		}
 		var err error
 		last, err = s.replay(ctx, v.Address, last, write)
 		if err != nil {

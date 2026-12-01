@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -48,6 +49,8 @@ type Store interface {
 	ListOrders(ctx context.Context, vault common.Address) ([]store.Order, error)
 	ListPayees(ctx context.Context, vault common.Address) ([]store.Payee, error)
 	GetRelayTx(ctx context.Context, id uuid.UUID) (store.RelayTx, error)
+	// CountRelayTxs counts non-failed relay rows created since `since` (kind "" = all).
+	CountRelayTxs(ctx context.Context, since time.Time, kind string) (int, error)
 }
 
 // Chain is the small set of node reads the API needs.
@@ -95,6 +98,10 @@ type Server struct {
 	heartbeat   time.Duration
 	ipLim       *limiter
 	taskLim     *limiter
+	ownerLim    *limiter // owner POSTs that reach the relayer
+	prepLim     *limiter // prepare
+	maxVaults   uint64
+	maxRelays   uint64
 }
 
 // New validates d and builds the HTTP handler.
@@ -125,12 +132,21 @@ func New(d Deps) (http.Handler, error) {
 	}
 	s.ipLim = newLimiter(ipRequestsPerMinute, s.now)
 	s.taskLim = newLimiter(sessionOpsPerMinute, s.now)
+	s.ownerLim = newLimiter(ownerRelaysPerMinute, s.now)
+	s.prepLim = newLimiter(ownerPreparesPerMinute, s.now)
+	s.maxVaults, s.maxRelays = d.Config.MaxVaultsPerDay, d.Config.MaxRelaysPerDay
+	if s.maxVaults == 0 {
+		s.maxVaults = defaultMaxVaultsPerDay
+	}
+	if s.maxRelays == 0 {
+		s.maxRelays = defaultMaxRelaysPerDay
+	}
 	return s.routes(), nil
 }
 
 func (s *Server) routes() http.Handler {
 	r := chi.NewRouter()
-	r.Use(s.requestID, s.logRequests, securityHeaders, s.cors, limitBody)
+	r.Use(s.requestID, s.recoverPanics, s.logRequests, securityHeaders, s.cors, limitBody)
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
 		problem(w, r, http.StatusNotFound, "not-found", "Not Found", "no such endpoint")
 	})
@@ -162,9 +178,14 @@ func (s *Server) routes() http.Handler {
 			r.Group(func(r chi.Router) {
 				r.Use(s.sameOrigin)
 				r.Post("/auth/logout", s.handleLogout)
-				r.Post("/vault", s.handleCreateVault)
-				r.Post("/vault/ops/prepare", s.handlePrepare)
-				r.Post("/vault/ops", s.handleRelay)
+				// Everything below is sponsored by the relayer: per-IP and
+				// per-owner budgets apply before any service call.
+				r.Group(func(r chi.Router) {
+					r.Use(s.ipLimit)
+					r.With(s.ownerLimit(s.prepLim)).Post("/vault/ops/prepare", s.handlePrepare)
+					r.With(s.ownerLimit(s.ownerLim)).Post("/vault", s.handleCreateVault)
+					r.With(s.ownerLimit(s.ownerLim)).Post("/vault/ops", s.handleRelay)
+				})
 			})
 		})
 	})
@@ -186,6 +207,60 @@ func NewServer(baseCtx context.Context, addr string, h http.Handler) *http.Serve
 }
 
 // ---- middleware ----
+
+// recoverPanics turns a panic in a handler or dependency into a logged 500
+// problem. http.ErrAbortHandler is re-panicked so net/http aborts quietly.
+func (s *Server) recoverPanics(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			rec := recover()
+			if rec == nil {
+				return
+			}
+			if rec == http.ErrAbortHandler { //nolint:errorlint // sentinel compared by identity, as net/http does
+				panic(rec)
+			}
+			s.log.ErrorContext(r.Context(), "panic in handler", "request_id", requestID(r.Context()),
+				"method", r.Method, "path", r.URL.Path, "panic", fmt.Sprint(rec), "stack", string(debug.Stack()))
+			problem(w, r, http.StatusInternalServerError, "internal", "Internal Server Error",
+				"internal error; quote request id "+requestID(r.Context())+" to the operator")
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ownerLimit charges the session's owner against l.
+func (s *Server) ownerLimit(l *limiter) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if ok, wait := l.allow(strings.ToLower(ownerOf(r).Hex())); !ok {
+				tooManyRequests(w, r, retrySeconds(wait), "too many requests for this owner; slow down")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// dailyCap enforces the global caps on sponsored transactions from the
+// database (count of non-failed relay rows in the last 24 h). It writes a 429
+// and returns false when kind (or, for kind "", any relay) is at its cap. The
+// check precedes the service call and is soft: concurrent requests may
+// overshoot by the number in flight.
+func (s *Server) dailyCap(w http.ResponseWriter, r *http.Request, kind string, limit uint64, slug string) bool {
+	n, err := s.store.CountRelayTxs(r.Context(), s.now().Add(-24*time.Hour), kind)
+	if err != nil {
+		s.internal(w, r, err)
+		return false
+	}
+	if uint64(max(n, 0)) >= limit {
+		w.Header().Set("Retry-After", "3600")
+		problem(w, r, http.StatusTooManyRequests, slug, "Too Many Requests",
+			"the daily limit for sponsored transactions has been reached; try again later")
+		return false
+	}
+	return true
+}
 
 func withOwner(ctx context.Context, o common.Address) context.Context {
 	return context.WithValue(ctx, keyOwner, o)

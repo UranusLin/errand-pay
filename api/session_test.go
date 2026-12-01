@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"crypto/ecdsa"
 	"fmt"
 	"math/big"
 	"strings"
@@ -8,18 +9,78 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/google/uuid"
 
+	"github.com/UranusLin/errand-pay/core/eip712"
 	"github.com/UranusLin/errand-pay/core/relayer"
 	"github.com/UranusLin/errand-pay/core/store"
 	"github.com/UranusLin/errand-pay/core/vaultops"
 )
 
-func sessionBody(action map[string]any) map[string]any {
-	return map[string]any{
-		"vault": addrA, "taskId": h32, "nonce": "9", "deadline": "1893456000",
-		"signature": sig65, "action": action,
+// sessKey is the task's session key in tests.
+var sessKey = func() *ecdsa.PrivateKey {
+	k, err := crypto.HexToECDSA("4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318")
+	if err != nil {
+		panic(err)
 	}
+	return k
+}()
+
+func sessionBody(action map[string]any) map[string]any {
+	return signedSessionBody(sessKey, addrA, h32, action)
+}
+
+func str(m map[string]any, k string) string { s, _ := m[k].(string); return s }
+
+func amt(s string) *big.Int { n, _ := new(big.Int).SetString(s, 10); return n }
+
+// actionHash mirrors what the API/vaultops compute. ok=false for malformed actions.
+func actionHash(dom eip712.Domain, a map[string]any) (common.Hash, bool) {
+	var (
+		h   common.Hash
+		err error
+	)
+	switch str(a, "type") {
+	case "fundHot":
+		h, err = eip712.ActionFundHot(amt(str(a, "amount")))
+	case "openChannel":
+		h, err = eip712.ActionOpenChannel(common.HexToAddress(str(a, "payee")), amt(str(a, "deposit")), common.HexToHash(str(a, "salt")))
+	case "topUpChannel":
+		h, err = eip712.ActionTopUpChannel(common.HexToHash(str(a, "channelId")), amt(str(a, "amount")))
+	case "payCart":
+		c, _ := a["cart"].(map[string]any)
+		fb, _ := new(big.Int).SetString(str(c, "fulfillBy"), 10)
+		ex, _ := new(big.Int).SetString(str(c, "expiry"), 10)
+		if fb == nil || ex == nil {
+			return h, false
+		}
+		var d common.Hash
+		d, err = eip712.CartDigest(dom, eip712.Cart{
+			TaskID: common.HexToHash(str(c, "taskId")), IntentHash: common.HexToHash(str(c, "intentHash")), OrderID: common.HexToHash(str(c, "orderId")),
+			Merchant: common.HexToAddress(str(c, "merchant")), Amount: amt(str(c, "amount")), ItemsHash: common.HexToHash(str(c, "itemsHash")),
+			FulfillBy: fb.Uint64(), Expiry: ex.Uint64(),
+		})
+		h = eip712.ActionPayCart(d)
+	default:
+		return h, false
+	}
+	return h, err == nil
+}
+
+func signedSessionBody(key *ecdsa.PrivateKey, vault, task string, action map[string]any) map[string]any {
+	body := map[string]any{
+		"vault": vault, "taskId": task, "nonce": "9", "deadline": "1893456000", "signature": sig65, "action": action,
+	}
+	dom := eip712.VaultDomain(44005, common.HexToAddress(vault))
+	if ah, ok := actionHash(dom, action); ok {
+		if digest, err := eip712.SessionOpDigest(dom, common.HexToHash(task), ah, big.NewInt(9), 1893456000); err == nil {
+			if sig, err := eip712.Sign(digest, key); err == nil {
+				body["signature"] = "0x" + common.Bytes2Hex(sig)
+			}
+		}
+	}
+	return body
 }
 
 func TestSessionOps_actions(t *testing.T) {

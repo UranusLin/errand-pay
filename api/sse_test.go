@@ -47,13 +47,7 @@ func openStream(t *testing.T, e *env, c *http.Cookie, lastID string) (*sseClient
 	if resp.StatusCode != 200 || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		t.Fatalf("stream: %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
 	}
-	cl := &sseClient{t: t, resp: resp, sc: bufio.NewScanner(resp.Body), ch: make(chan string, 256)}
-	go func() {
-		defer close(cl.ch)
-		for cl.sc.Scan() {
-			cl.ch <- cl.sc.Text()
-		}
-	}()
+	cl := newSSEClient(t, resp)
 	t.Cleanup(func() { _ = resp.Body.Close() })
 	return cl, cancel
 }
@@ -244,4 +238,15 @@ func TestNewServer_openStreamDoesNotBlockShutdown(t *testing.T) {
 	if err := srv.Shutdown(ctx); err != nil {
 		t.Fatalf("shutdown: %v (after %v)", err, time.Since(start))
 	}
+}
+
+func newSSEClient(t *testing.T, resp *http.Response) *sseClient {
+	cl := &sseClient{t: t, resp: resp, sc: bufio.NewScanner(resp.Body), ch: make(chan string, 256)}
+	go func() {
+		defer close(cl.ch)
+		for cl.sc.Scan() {
+			cl.ch <- cl.sc.Text()
+		}
+	}()
+	return cl
 }

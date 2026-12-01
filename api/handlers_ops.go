@@ -5,6 +5,10 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/UranusLin/errand-pay/core/eip712"
+
 	"github.com/UranusLin/errand-pay/core/vaultops"
 )
 
@@ -38,9 +42,20 @@ func (s *Server) handleSessionOp(w http.ResponseWriter, r *http.Request) {
 		// Scope by vault and task so unrelated agents cannot collide.
 		req.IdempotencyKey = "s:" + req.Vault.Hex() + ":" + req.TaskID.Hex() + ":" + key
 	}
-	bucket := strings.ToLower(req.Vault.Hex()) + "|" + req.TaskID.Hex()
+	// Key the bucket on the recovered signer so third parties, who know the
+	// public (vault, taskId), cannot drain the legitimate agent's budget with
+	// junk signed by other keys. No chain call is involved.
+	signer, err := s.recoverSigner(req)
+	if err != nil {
+		badRequest(w, r, "signature is not a valid signature over this session operation")
+		return
+	}
+	bucket := strings.ToLower(req.Vault.Hex()) + "|" + req.TaskID.Hex() + "|" + signer.Hex()
 	if ok, wait := s.taskLim.allow(bucket); !ok {
 		tooManyRequests(w, r, retrySeconds(wait), "too many session operations for this task; slow down")
+		return
+	}
+	if !s.dailyCap(w, r, "", s.maxRelays, "daily-relay-cap") {
 		return
 	}
 	res, err := s.vaults.RelaySessionOp(r.Context(), req)
@@ -76,4 +91,18 @@ func buildSessionRequest(vault, task, nonce, deadline, sig string, action json.R
 		return req, err
 	}
 	return req, nil
+}
+
+// recoverSigner recovers the key that signed req's SessionOp digest.
+func (s *Server) recoverSigner(req vaultops.SessionOpRequest) (common.Address, error) {
+	dom := eip712.VaultDomain(s.cfg.ChainID, req.Vault)
+	ah, err := req.Action.Hash(dom)
+	if err != nil {
+		return common.Address{}, err
+	}
+	digest, err := eip712.SessionOpDigest(dom, req.TaskID, ah, req.Nonce, req.Deadline)
+	if err != nil {
+		return common.Address{}, err
+	}
+	return eip712.Recover(digest, req.Signature)
 }

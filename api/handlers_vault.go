@@ -43,6 +43,9 @@ func (s *Server) handleCreateVault(w http.ResponseWriter, r *http.Request) {
 	if !decodeBody(w, r, &none, true) {
 		return
 	}
+	if !s.dailyCap(w, r, "createVault", s.maxVaults, "daily-vault-cap") || !s.dailyCap(w, r, "", s.maxRelays, "daily-relay-cap") {
+		return
+	}
 	vault, res, err := s.vaults.EnsureVault(r.Context(), ownerOf(r))
 	if err != nil {
 		s.serviceError(w, r, err)
@@ -135,6 +138,9 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 	owner := ownerOf(r)
 	req.Owner = owner
 	req.IdempotencyKey = "o:" + owner.Hex() + ":" + key
+	if !s.dailyCap(w, r, "", s.maxRelays, "daily-relay-cap") {
+		return
+	}
 	res, err := s.vaults.RelayOwnerOp(r.Context(), req)
 	if err != nil {
 		s.serviceError(w, r, err)

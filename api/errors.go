@@ -36,6 +36,7 @@ type ctxKey int
 const (
 	keyRequestID ctxKey = iota
 	keyOwner
+	keyExpiry
 )
 
 func requestID(ctx context.Context) string {

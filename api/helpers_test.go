@@ -59,6 +59,8 @@ type fakeStore struct {
 	events    []store.Event
 	txs       map[uuid.UUID]store.RelayTx
 	cursor    int64
+	counts    map[string]int // CountRelayTxs result by kind ("" = all)
+	countErr  error
 }
 
 type nonceRow struct {
@@ -111,7 +113,9 @@ func (f *fakeStore) ListEvents(_ context.Context, v common.Address, after store.
 		if e.Vault == nil || *e.Vault != v {
 			continue
 		}
-		if e.Block < after.Block || (e.Block == after.Block && e.LogIndex <= after.LogIndex) {
+		// Mirror Postgres: events.log_index is int32 and ListEvents binds int32(after.LogIndex).
+		ei, ai := int32(e.LogIndex), int32(after.LogIndex)
+		if e.Block < after.Block || (e.Block == after.Block && ei <= ai) {
 			continue
 		}
 		out = append(out, e)
@@ -202,12 +206,16 @@ type fakeVaults struct {
 	prepErr   error
 	ensureRes relayer.Result
 	ensureErr error
+	panicOn   bool
 }
 
 func (f *fakeVaults) EnsureVault(_ context.Context, o common.Address) (common.Address, relayer.Result, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.ensured = append(f.ensured, o)
+	if f.panicOn {
+		panic("kaboom secret-detail")
+	}
 	return vaultFor(o), f.ensureRes, f.ensureErr
 }
 
@@ -470,3 +478,9 @@ type (
 	configT = config.Config
 	depsT   = api.Deps
 )
+
+func (f *fakeStore) CountRelayTxs(_ context.Context, _ time.Time, kind string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.counts[kind], f.countErr
+}

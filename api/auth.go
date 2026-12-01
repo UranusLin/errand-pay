@@ -1,11 +1,13 @@
 package api
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -48,39 +50,40 @@ func (s *Server) clearCookie() *http.Cookie {
 }
 
 // ownerFromCookie validates the cookie MAC (in constant time) and expiry.
-func (s *Server) ownerFromCookie(r *http.Request) (common.Address, bool) {
+func (s *Server) ownerFromCookie(r *http.Request) (common.Address, time.Time, bool) {
 	c, err := r.Cookie(cookieName)
 	if err != nil {
-		return common.Address{}, false
+		return common.Address{}, time.Time{}, false
 	}
 	pb, mb, ok := strings.Cut(c.Value, ".")
 	if !ok {
-		return common.Address{}, false
+		return common.Address{}, time.Time{}, false
 	}
 	payload, err1 := b64.DecodeString(pb)
 	got, err2 := b64.DecodeString(mb)
 	if err1 != nil || err2 != nil || !hmac.Equal(got, s.mac(payload)) {
-		return common.Address{}, false
+		return common.Address{}, time.Time{}, false
 	}
 	addr, expStr, ok := strings.Cut(string(payload), "|")
 	if !ok || len(addr) != 42 || !common.IsHexAddress(addr) {
-		return common.Address{}, false
+		return common.Address{}, time.Time{}, false
 	}
 	exp, err := strconv.ParseInt(expStr, 10, 64)
 	if err != nil || !s.now().Before(time.Unix(exp, 0)) {
-		return common.Address{}, false
+		return common.Address{}, time.Time{}, false
 	}
-	return common.HexToAddress(addr), true
+	return common.HexToAddress(addr), time.Unix(exp, 0), true
 }
 
 func (s *Server) requireOwner(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		owner, ok := s.ownerFromCookie(r)
+		owner, exp, ok := s.ownerFromCookie(r)
 		if !ok {
 			unauthorized(w, r, "a valid session is required; sign in with Ethereum")
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(withOwner(r.Context(), owner)))
+		ctx := context.WithValue(withOwner(r.Context(), owner), keyExpiry, exp)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
@@ -124,8 +127,8 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uri := msg.GetURI()
-	uriOrigin := strings.ToLower(uri.Scheme + "://" + uri.Host)
-	if msg.GetDomain() != s.host || uriOrigin != strings.ToLower(s.origin) || uint64(max(msg.GetChainID(), 0)) != s.cfg.ChainID {
+	uriOrigin := normOrigin(uri.Scheme, uri.Host)
+	if !strings.EqualFold(msg.GetDomain(), s.host) || uriOrigin != s.origin || uint64(max(msg.GetChainID(), 0)) != s.cfg.ChainID {
 		deny()
 		return
 	}
@@ -164,11 +167,24 @@ func (s *Server) handleLogout(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// normOrigin lower-cases scheme and host and drops the scheme's default port.
+func normOrigin(scheme, host string) string {
+	scheme, host = strings.ToLower(scheme), strings.ToLower(host)
+	if h, p, err := net.SplitHostPort(host); err == nil && ((scheme == "http" && p == "80") || (scheme == "https" && p == "443")) {
+		host = h
+		if strings.Contains(h, ":") {
+			host = "[" + h + "]"
+		}
+	}
+	return scheme + "://" + host
+}
+
 // parseOrigin returns the normalised origin and its host.
 func parseOrigin(raw string) (origin, host string, secure bool, err error) {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || (u.Path != "" && u.Path != "/") {
 		return "", "", false, errBadOrigin
 	}
-	return u.Scheme + "://" + u.Host, u.Host, u.Scheme == "https", nil
+	origin = normOrigin(u.Scheme, u.Host)
+	return origin, origin[strings.Index(origin, "://")+3:], strings.EqualFold(u.Scheme, "https"), nil
 }

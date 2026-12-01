@@ -13,6 +13,12 @@ const (
 	sessionOpsPerMinute = 30
 	ipRequestsPerMinute = 120
 	maxLimiterKeys      = 100_000
+
+	ownerRelaysPerMinute   = 20
+	ownerPreparesPerMinute = 60
+
+	defaultMaxVaultsPerDay = 200
+	defaultMaxRelaysPerDay = 5000
 )
 
 // limiter is an in-memory token bucket keyed by string. Idle (full) buckets
@@ -23,6 +29,7 @@ type limiter struct {
 	now       func() time.Time
 	buckets   map[string]*bucket
 	lastSweep time.Time
+	maxKeys   int
 }
 
 type bucket struct {
@@ -31,7 +38,7 @@ type bucket struct {
 }
 
 func newLimiter(perMinute int, now func() time.Time) *limiter {
-	return &limiter{perMinute: float64(perMinute), now: now, buckets: map[string]*bucket{}}
+	return &limiter{perMinute: float64(perMinute), now: now, buckets: map[string]*bucket{}, maxKeys: maxLimiterKeys}
 }
 
 // allow takes one token for key. When none is available it reports how long
@@ -51,8 +58,8 @@ func (l *limiter) allow(key string) (ok bool, retryAfter time.Duration) {
 	}
 	b, found := l.buckets[key]
 	if !found {
-		if len(l.buckets) >= maxLimiterKeys {
-			return false, time.Minute
+		if len(l.buckets) >= l.maxKeys {
+			l.evictOne()
 		}
 		b = &bucket{tokens: l.perMinute, at: now}
 		l.buckets[key] = b
@@ -66,19 +73,37 @@ func (l *limiter) allow(key string) (ok bool, retryAfter time.Duration) {
 	return false, time.Duration((1 - b.tokens) / rate * float64(time.Second))
 }
 
+// evictOne removes the least recently touched of a small random sample (map
+// iteration order is random), so a full map never locks new clients out.
+func (l *limiter) evictOne() {
+	var victim string
+	var oldest time.Time
+	n := 0
+	for k, b := range l.buckets {
+		if n == 0 || b.at.Before(oldest) {
+			victim, oldest = k, b.at
+		}
+		if n++; n >= 16 {
+			break
+		}
+	}
+	delete(l.buckets, victim)
+}
+
 func retrySeconds(d time.Duration) int {
 	s := int(math.Ceil(d.Seconds()))
 	return max(s, 1)
 }
 
 // clientIP is the connection's remote address; X-Forwarded-For is only
-// consulted (rightmost entry, as appended by our own proxy) when trustProxy.
+// consulted (the last entry across all header lines, as appended by our own
+// proxy, and only when it parses as an IP) when trustProxy.
 func clientIP(r *http.Request, trustProxy bool) string {
 	if trustProxy {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if xff := strings.Join(r.Header.Values("X-Forwarded-For"), ","); xff != "" {
 			parts := strings.Split(xff, ",")
-			if ip := strings.TrimSpace(parts[len(parts)-1]); ip != "" {
-				return ip
+			if ip := net.ParseIP(strings.TrimSpace(parts[len(parts)-1])); ip != nil {
+				return ip.String()
 			}
 		}
 	}
@@ -89,9 +114,19 @@ func clientIP(r *http.Request, trustProxy bool) string {
 	return host
 }
 
+// ipKey buckets IPv6 clients by /64 (one subscriber typically owns a whole
+// /64, so per-address keys would be free to mint).
+func ipKey(ip string) string {
+	p := net.ParseIP(ip)
+	if p == nil || p.To4() != nil {
+		return ip
+	}
+	return p.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
 func (s *Server) ipLimit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if ok, wait := s.ipLim.allow(clientIP(r, s.cfg.TrustProxy)); !ok {
+		if ok, wait := s.ipLim.allow(ipKey(clientIP(r, s.cfg.TrustProxy))); !ok {
 			tooManyRequests(w, r, retrySeconds(wait), "too many requests from this address")
 			return
 		}

@@ -2,7 +2,7 @@
 
 JSON over HTTP. Amounts are **decimal strings** (token units, 6 decimals; at most 40 characters, `0..2^128-1`; nonces up to `2^256-1`). Addresses are 0x hex and checksummed in responses. `bytes32` values are `0x` + 64 hex. Byte strings (`data`, signatures) are `0x` hex.
 
-Configuration: `ERRAND_PUBLIC_ORIGIN` (SIWE domain/URI, CORS and CSRF origin), `ERRAND_SESSION_SECRET` (cookie HMAC), `ERRAND_RELAYER_PK` (required by `errand serve`), `ERRAND_TRUST_PROXY` (default `false`: the client IP is the connection's remote address; when `true` the rightmost `X-Forwarded-For` entry is used, only set it behind a proxy that appends it).
+Configuration: `ERRAND_MAX_VAULTS_PER_DAY` (default 200) and `ERRAND_MAX_RELAYS_PER_DAY` (default 5000) cap sponsored transactions, `ERRAND_PUBLIC_ORIGIN` (SIWE domain/URI, CORS and CSRF origin), `ERRAND_SESSION_SECRET` (cookie HMAC), `ERRAND_RELAYER_PK` (required by `errand serve`), `ERRAND_TRUST_PROXY` (default `false`: the client IP is the connection's remote address; when `true` the rightmost `X-Forwarded-For` entry is used, only set it behind a proxy that appends it).
 
 ## Conventions
 
@@ -37,7 +37,11 @@ Configuration: `ERRAND_PUBLIC_ORIGIN` (SIWE domain/URI, CORS and CSRF origin), `
 
 **Relay results** are `{"id","status","txHash"}` with `status` one of `queued|sent|mined|failed|dropped` (`failed` is returned as a 422 problem). Poll `GET /v1/txs/{id}`.
 
-**Rate limits** (in memory, per process): 120 requests/min per client IP across `GET /v1/auth/nonce`, `POST /v1/auth/verify`, `POST /v1/session/ops`; 30 session ops/min per `(vault, taskId)`, checked before any chain call.
+**Rate limits** (in memory, per process; all decided before any relayer or chain call; 429 with `Retry-After`):
+- 120 requests/min per client IP (IPv6 clients are keyed by /64) across `GET /v1/auth/nonce`, `POST /v1/auth/verify`, `POST /v1/session/ops` and the owner POSTs that reach the relayer (`/v1/vault`, `/v1/vault/ops/prepare`, `/v1/vault/ops`). When the limiter map is full the least recently used entry is evicted, so new clients are never locked out.
+- Per owner: 20/min on `POST /v1/vault` and `POST /v1/vault/ops` (shared), 60/min on `POST /v1/vault/ops/prepare`.
+- 30 session ops/min per `(vault, taskId, signer)`. The signer is recovered locally from the signature (no chain call), so third parties cannot drain a task's budget with junk signed by other keys; an unrecoverable signature is a 400 and charges nothing.
+- Global daily caps from the database (non-failed `relay_txs` created in the last 24 h): `type: urn:errand:problem:daily-vault-cap` when `createVault` rows reach `ERRAND_MAX_VAULTS_PER_DAY` (checked on `POST /v1/vault`, even for an owner who already has a vault), and `urn:errand:problem:daily-relay-cap` when all rows reach `ERRAND_MAX_RELAYS_PER_DAY` (checked on `POST /v1/vault`, `POST /v1/vault/ops`, `POST /v1/session/ops`). The caps are soft: concurrent requests can overshoot by the number in flight. `Retry-After` is 3600.
 
 ## Endpoints
 
@@ -119,7 +123,7 @@ Only transactions of the caller's vault; anything else (including a malformed id
 
 ### GET /v1/tasks, GET /v1/tasks/{taskId}
 ```
-200 {"items":[{"taskId":"0x..","sessionKey":"0x..","budget":"100","spent":"5","expiry":1893456000,"intentHash":"0x..","status":"active"}]}
+200 {"items":[{"taskId":"0x..","sessionKey":"0x..","budget":"100","spent":"5","expiry":1893456000,"intentHash":"0x..","status":"open"}]}
 ```
 
 ### GET /v1/approvals?status=pending|approved|rejected|expired
@@ -167,4 +171,4 @@ id: 12:1
 event: CartPaid
 data: {"id":"12:1","block":12,"logIndex":1,"txHash":"0x..","blockTime":"...","address":"0x..","vault":"0x..","name":"CartPaid","payload":{...}}
 ```
-Without `Last-Event-ID` the stream starts live (fetch history from `/v1/events` first). With `Last-Event-ID: <block>:<logIndex>` the server replays stored events after that position, then continues live without gaps or duplicates; if the indexer drops a slow stream it resyncs from the database transparently. A `: keepalive` comment is sent every 15 s.
+The resume point is the `Last-Event-ID` header or, for a browser `EventSource` (which cannot set it on its first connect), the query `?after=<block>:<logIndex>`; the header wins when both are present. Log indexes above 2^31-1 are rejected with 400 (also on `/v1/events?after=`). With a resume point the server replays stored events after it, then continues live without gaps or duplicates. With neither, the stream starts live: the server reads the index cursor, subscribes, and replays anything committed after the cursor, so history is not replayed. To bridge a snapshot gaplessly, fetch `/v1/events` and open the stream with `?after=<next>` (or with `Last-Event-ID`). If the indexer drops a slow stream it resyncs from the database transparently. A `: keepalive` comment is sent every 15 s. The stream ends when the session cookie expires; reconnect after signing in again.
