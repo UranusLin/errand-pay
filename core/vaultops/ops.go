@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -89,6 +90,9 @@ func buildAllowList() map[[4]byte]abi.Method {
 // Submitter is the part of the relayer the service needs.
 type Submitter interface {
 	Submit(ctx context.Context, req relayer.Request) (relayer.Result, error)
+	// Lookup returns the row stored under an idempotency key (wrapped
+	// relayer.ErrNotFound when there is none).
+	Lookup(ctx context.Context, idempotencyKey string) (relayer.Result, error)
 }
 
 // Reader is the on-chain read access the service needs.
@@ -172,7 +176,9 @@ type SessionOpRequest struct {
 
 // EnsureVault makes sure owner has a deployed vault. When it already exists the
 // address is returned with a zero Result and nothing is submitted. A VaultExists
-// revert (lost race) also counts as success and yields a zero Result.
+// revert (lost race) also counts as success and yields a zero Result. A
+// previous attempt that is still in flight (or mined) is returned as is; one
+// that was dropped or failed is retried under a fresh idempotency key.
 func (s *Service) EnsureVault(ctx context.Context, owner common.Address) (common.Address, relayer.Result, error) {
 	vault, deployed, err := s.rd.VaultOf(ctx, owner)
 	if err != nil {
@@ -185,12 +191,36 @@ func (s *Service) EnsureVault(ctx context.Context, owner common.Address) (common
 	if err != nil {
 		return common.Address{}, relayer.Result{}, fmt.Errorf("pack createVault: %w", err)
 	}
-	res, err := s.sub.Submit(ctx, relayer.Request{
-		Kind: "createVault", Vault: vault, To: s.factory, Data: data,
-		IdempotencyKey: "createVault:" + owner.Hex(),
-	})
-	if err != nil {
-		return common.Address{}, relayer.Result{}, err
+	// Attempts are keyed createVault:<owner>, then :1, :2, ... An attempt that
+	// is in flight, mined or lost to VaultExists is the answer; a dropped or
+	// failed one must not lock the owner out, so the next key is tried.
+	var res relayer.Result
+	for n := 0; ; n++ {
+		if n >= maxVaultAttempts {
+			return common.Address{}, relayer.Result{}, fmt.Errorf("createVault: %d failed attempts for this owner", n)
+		}
+		key := "createVault:" + owner.Hex()
+		if n > 0 {
+			key += ":" + strconv.Itoa(n)
+		}
+		prev, err := s.sub.Lookup(ctx, key)
+		if err == nil {
+			if deadAttempt(prev) {
+				continue
+			}
+			res = prev
+			break
+		}
+		if !errors.Is(err, relayer.ErrNotFound) {
+			return common.Address{}, relayer.Result{}, err
+		}
+		res, err = s.sub.Submit(ctx, relayer.Request{
+			Kind: "createVault", Vault: vault, To: s.factory, Data: data, IdempotencyKey: key,
+		})
+		if err != nil {
+			return common.Address{}, relayer.Result{}, err
+		}
+		break
 	}
 	if res.Status == relayer.StatusFailed {
 		if res.ErrorName == "VaultExists" {
@@ -199,6 +229,14 @@ func (s *Service) EnsureVault(ctx context.Context, owner common.Address) (common
 		return common.Address{}, res, fmt.Errorf("createVault failed: %s %s", res.ErrorName, res.ErrorDetail)
 	}
 	return vault, res, nil
+}
+
+// maxVaultAttempts bounds the createVault retry keys walked per owner.
+const maxVaultAttempts = 1000
+
+// deadAttempt reports a createVault row that ended without deploying the vault.
+func deadAttempt(r relayer.Result) bool {
+	return r.Status == relayer.StatusDropped || (r.Status == relayer.StatusFailed && r.ErrorName != "VaultExists")
 }
 
 // PrepareOwnerOp returns EIP-712 typed-data JSON (eth_signTypedData_v4 shape)

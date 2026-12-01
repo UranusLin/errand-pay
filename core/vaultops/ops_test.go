@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/signer/core/apitypes"
+	"github.com/google/uuid"
 
 	"github.com/UranusLin/errand-pay/core/chain/bindings"
 	"github.com/UranusLin/errand-pay/core/eip712"
@@ -27,14 +28,33 @@ var (
 	fixedNow    = time.Unix(1_800_000_000, 0)
 )
 
+// fakeRelayer answers every new Submit with res and remembers it under the
+// idempotency key; a repeated key returns the remembered row (like the relayer).
 type fakeRelayer struct {
-	reqs []relayer.Request
-	res  relayer.Result
+	reqs  []relayer.Request
+	res   relayer.Result
+	byKey map[string]relayer.Result
 }
 
 func (f *fakeRelayer) Submit(_ context.Context, r relayer.Request) (relayer.Result, error) {
 	f.reqs = append(f.reqs, r)
+	if r.IdempotencyKey != "" {
+		if f.byKey == nil {
+			f.byKey = map[string]relayer.Result{}
+		}
+		if prev, ok := f.byKey[r.IdempotencyKey]; ok {
+			return prev, nil
+		}
+		f.byKey[r.IdempotencyKey] = f.res
+	}
 	return f.res, nil
+}
+
+func (f *fakeRelayer) Lookup(_ context.Context, key string) (relayer.Result, error) {
+	if res, ok := f.byKey[key]; ok {
+		return res, nil
+	}
+	return relayer.Result{}, relayer.ErrNotFound
 }
 
 type fakeChain struct {
@@ -390,9 +410,58 @@ func TestEnsureVault_vaultExistsRevertIsSuccess(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, e.vault, v)
 
+	e = newEnv(t)
+	e.ch.deployed[e.owner] = false
 	e.rel.res = relayer.Result{Status: relayer.StatusFailed, ErrorName: "Other"}
 	_, _, err = e.svc.EnsureVault(context.Background(), e.owner)
 	require.Error(t, err)
+}
+
+func TestEnsureVault_deadAttemptIsRetriedUnderFreshKey(t *testing.T) {
+	for _, dead := range []relayer.Result{
+		{ID: uuid.New(), Status: relayer.StatusDropped},
+		{ID: uuid.New(), Status: relayer.StatusFailed, ErrorName: "Other"},
+	} {
+		t.Run(dead.Status, func(t *testing.T) {
+			e := newEnv(t)
+			e.ch.deployed[e.owner] = false
+			base := "createVault:" + e.owner.Hex()
+			e.rel.byKey = map[string]relayer.Result{base: dead}
+
+			fresh := relayer.Result{ID: uuid.New(), Status: relayer.StatusQueued}
+			e.rel.res = fresh
+			_, res, err := e.svc.EnsureVault(context.Background(), e.owner)
+			require.NoError(t, err)
+			require.Equal(t, fresh.ID, res.ID)
+			require.Len(t, e.rel.reqs, 1)
+			require.Equal(t, base+":1", e.rel.reqs[0].IdempotencyKey)
+
+			// The fresh attempt is in flight: a repeat returns it, nothing new.
+			e.rel.res = relayer.Result{ID: uuid.New(), Status: relayer.StatusQueued}
+			_, res, err = e.svc.EnsureVault(context.Background(), e.owner)
+			require.NoError(t, err)
+			require.Equal(t, fresh.ID, res.ID)
+			require.Len(t, e.rel.reqs, 1)
+
+			// It dies too: the next call moves on to key :2.
+			e.rel.byKey[base+":1"] = relayer.Result{ID: fresh.ID, Status: relayer.StatusDropped}
+			_, res, err = e.svc.EnsureVault(context.Background(), e.owner)
+			require.NoError(t, err)
+			require.Equal(t, e.rel.res.ID, res.ID)
+			require.Equal(t, base+":2", e.rel.reqs[len(e.rel.reqs)-1].IdempotencyKey)
+		})
+	}
+}
+
+func TestEnsureVault_inFlightAttemptIsReturned(t *testing.T) {
+	e := newEnv(t)
+	e.ch.deployed[e.owner] = false
+	first := relayer.Result{ID: uuid.New(), Status: relayer.StatusSent}
+	e.rel.byKey = map[string]relayer.Result{"createVault:" + e.owner.Hex(): first}
+	_, res, err := e.svc.EnsureVault(context.Background(), e.owner)
+	require.NoError(t, err)
+	require.Equal(t, first.ID, res.ID)
+	require.Empty(t, e.rel.reqs)
 }
 
 func unpack(t *testing.T, name string, data []byte) []any {

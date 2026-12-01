@@ -227,6 +227,16 @@ func (r *Relayer) Submit(ctx context.Context, req Request) (Result, error) {
 	return toResult(saved), nil
 }
 
+// Lookup returns the row stored under idempotencyKey (wrapped ErrNotFound when
+// there is none). It never submits anything.
+func (r *Relayer) Lookup(ctx context.Context, idempotencyKey string) (Result, error) {
+	row, err := r.st.RelayTxByKey(ctx, idempotencyKey)
+	if err != nil {
+		return Result{}, err
+	}
+	return toResult(row), nil
+}
+
 // Wait blocks until the row is mined, failed or dropped, or ctx ends.
 func (r *Relayer) Wait(ctx context.Context, id uuid.UUID) (Result, error) {
 	timer := time.NewTimer(r.opts.PollInterval)
