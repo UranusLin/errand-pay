@@ -48,6 +48,12 @@ Configuration is read from `ERRAND_*` environment variables (`core/config`):
 | `ERRAND_MAX_VAULTS_PER_DAY` | `200` | sponsored vault deployments per 24 h |
 | `ERRAND_MAX_RELAYS_PER_DAY` | `5000` | all sponsored relay transactions per 24 h |
 | `ERRAND_MAX_GAS` | `6000000` | gas ceiling per sponsored transaction (100000-30000000), applied to the gas limit actually sent (estimate x 1.2); a call above it fails with `GasLimitTooHigh` and uses no nonce |
+| `ERRAND_AGENT_ENABLED` | `true` | enable the agent feature |
+| `ERRAND_AGENT_KEY_SECRET` | optional (needed to run the agent) | base64 of 32 random bytes (`openssl rand -base64 32`); encrypts session keys at rest, never logged; losing it orphans stored keys of running tasks |
+| `ANTHROPIC_API_KEY` | optional (needed to run the agent) | Anthropic API key for the agent; never logged |
+| `ERRAND_AGENT_MODEL` | `claude-sonnet-5-5` | model the agent uses |
+| `ERRAND_AGENT_MAX_RUNS_PER_DAY` | `200` | agent runs per 24 h across all owners (1-100000) |
+| `ERRAND_AIR_URLS` | `http://localhost:8090` | comma-separated merchant (air) base URLs, http(s), at most 8 |
 
 PostgreSQL 15 or newer is required (the schema uses `NULLS NOT DISTINCT`); `task db:up` runs 17.
 
