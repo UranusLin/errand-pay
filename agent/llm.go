@@ -1,0 +1,239 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
+)
+
+// Message is one conversation turn.
+type Message struct {
+	Role    string // "user" | "assistant"
+	Content []Block
+}
+
+// Block is one content block: text, a tool call or a tool result.
+//
+// The seam does not carry thinking blocks yet; a multi-turn tool loop that
+// replays assistant turns on a thinking-by-default model needs that (Task 6).
+type Block struct {
+	Type      string // "text" | "tool_use" | "tool_result"
+	Text      string
+	ToolUseID string
+	ToolName  string
+	Input     json.RawMessage
+	IsError   bool
+}
+
+// ToolDef describes a tool the model may call.
+type ToolDef struct {
+	Name        string
+	Description string
+	InputSchema json.RawMessage // JSON schema object
+}
+
+// ModelRequest is one model call.
+type ModelRequest struct {
+	System    string
+	Messages  []Message
+	Tools     []ToolDef
+	ForceTool string // the model must answer by calling this tool
+	MaxTokens int
+}
+
+// ModelResponse is the model's answer.
+type ModelResponse struct {
+	Content      []Block
+	StopReason   string
+	InputTokens  int
+	OutputTokens int
+}
+
+// Model is the thin seam over the LLM so tests script it.
+type Model interface {
+	Complete(ctx context.Context, req ModelRequest) (ModelResponse, error)
+}
+
+const (
+	defaultMaxTokens = 4096
+	requestTimeout   = 60 * time.Second
+	modelRetries     = 2
+)
+
+// AnthropicOption tweaks NewAnthropicModel (mainly for tests).
+type AnthropicOption func(*anthropicModel)
+
+// WithBaseURL points the SDK at another API host.
+func WithBaseURL(u string) AnthropicOption { return func(m *anthropicModel) { m.baseURL = u } }
+
+// WithLogger sets the logger for non-retryable request failures.
+func WithLogger(l *slog.Logger) AnthropicOption { return func(m *anthropicModel) { m.log = l } }
+
+type anthropicModel struct {
+	client  anthropic.Client
+	model   string
+	baseURL string
+	log     *slog.Logger
+}
+
+// NewAnthropicModel returns a Model backed by the Anthropic Messages API. The
+// SDK retries 408/409/429/5xx (including 529 overloaded) and connection
+// errors at most twice, honouring Retry-After and the context; each attempt
+// has a 60 s timeout. The key is never logged.
+//
+// Forced tool use (tool_choice any/tool) is rejected with a 400 by the current
+// Sonnet/Opus models, so ForceTool is sent as tool_choice "auto" with parallel
+// calls disabled, strict tool schemas and an explicit instruction to call the
+// tool. Callers must still check that the tool was actually called.
+func NewAnthropicModel(apiKey, model string, opts ...AnthropicOption) Model {
+	m := &anthropicModel{model: model, log: slog.Default()}
+	for _, o := range opts {
+		o(m)
+	}
+	ro := []option.RequestOption{
+		option.WithAPIKey(apiKey),
+		option.WithMaxRetries(modelRetries),
+		option.WithRequestTimeout(requestTimeout),
+	}
+	if m.baseURL != "" {
+		ro = append(ro, option.WithBaseURL(m.baseURL))
+	}
+	m.client = anthropic.NewClient(ro...)
+	return m
+}
+
+func (m *anthropicModel) Complete(ctx context.Context, req ModelRequest) (ModelResponse, error) {
+	params, err := m.params(req)
+	if err != nil {
+		return ModelResponse{}, err
+	}
+	resp, err := m.client.Messages.New(ctx, params)
+	if err != nil {
+		var apierr *anthropic.Error
+		if errors.As(err, &apierr) {
+			if apierr.StatusCode >= 400 && apierr.StatusCode < 500 && apierr.StatusCode != http.StatusTooManyRequests {
+				// A 4xx other than rate limiting means our request is wrong (schema, params,
+				// model id) or the key is: make that loud. Status and type only.
+				m.log.Error("anthropic request rejected", "status", apierr.StatusCode, "model", m.model)
+			}
+			return ModelResponse{}, fmt.Errorf("anthropic: status %d", apierr.StatusCode)
+		}
+		if ctx.Err() != nil {
+			return ModelResponse{}, ctx.Err()
+		}
+		return ModelResponse{}, fmt.Errorf("anthropic: request failed: %w", err)
+	}
+	out := ModelResponse{
+		StopReason:   string(resp.StopReason),
+		InputTokens:  int(resp.Usage.InputTokens),
+		OutputTokens: int(resp.Usage.OutputTokens),
+	}
+	for _, b := range resp.Content {
+		switch b.Type {
+		case "text":
+			out.Content = append(out.Content, Block{Type: "text", Text: b.Text})
+		case "tool_use":
+			out.Content = append(out.Content, Block{Type: "tool_use", ToolUseID: b.ID, ToolName: b.Name, Input: b.Input})
+		}
+	}
+	return out, nil
+}
+
+func (m *anthropicModel) params(req ModelRequest) (anthropic.MessageNewParams, error) {
+	maxTokens := req.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = defaultMaxTokens
+	}
+	p := anthropic.MessageNewParams{Model: anthropic.Model(m.model), MaxTokens: int64(maxTokens)}
+	system := req.System
+	if req.ForceTool != "" {
+		system += "\n\nYou must answer by calling the tool `" + req.ForceTool + "` exactly once. Do not reply with plain text."
+	}
+	if system != "" {
+		p.System = []anthropic.TextBlockParam{{Text: system}}
+	}
+	for _, msg := range req.Messages {
+		var blocks []anthropic.ContentBlockParamUnion
+		for _, b := range msg.Content {
+			switch b.Type {
+			case "text":
+				blocks = append(blocks, anthropic.NewTextBlock(b.Text))
+			case "tool_use":
+				in := b.Input
+				if len(in) == 0 {
+					in = json.RawMessage(`{}`)
+				}
+				blocks = append(blocks, anthropic.NewToolUseBlock(b.ToolUseID, in, b.ToolName))
+			case "tool_result":
+				blocks = append(blocks, anthropic.NewToolResultBlock(b.ToolUseID, b.Text, b.IsError))
+			default:
+				return p, fmt.Errorf("agent: unknown block type %q", b.Type)
+			}
+		}
+		switch msg.Role {
+		case "user":
+			p.Messages = append(p.Messages, anthropic.NewUserMessage(blocks...))
+		case "assistant":
+			p.Messages = append(p.Messages, anthropic.NewAssistantMessage(blocks...))
+		default:
+			return p, fmt.Errorf("agent: unknown message role %q", msg.Role)
+		}
+	}
+	for _, t := range req.Tools {
+		tp, err := toolParam(t)
+		if err != nil {
+			return p, err
+		}
+		p.Tools = append(p.Tools, anthropic.ToolUnionParam{OfTool: &tp})
+	}
+	if len(req.Tools) > 0 {
+		p.ToolChoice = anthropic.ToolChoiceUnionParam{OfAuto: &anthropic.ToolChoiceAutoParam{
+			DisableParallelToolUse: anthropic.Bool(req.ForceTool != ""),
+		}}
+	}
+	return p, nil
+}
+
+func toolParam(t ToolDef) (anthropic.ToolParam, error) {
+	var schema map[string]json.RawMessage
+	if err := json.Unmarshal(t.InputSchema, &schema); err != nil {
+		return anthropic.ToolParam{}, fmt.Errorf("agent: tool %s schema: %w", t.Name, err)
+	}
+	in := anthropic.ToolInputSchemaParam{ExtraFields: map[string]any{}}
+	for k, v := range schema {
+		switch k {
+		case "type":
+		case "properties":
+			var props any
+			if err := json.Unmarshal(v, &props); err != nil {
+				return anthropic.ToolParam{}, fmt.Errorf("agent: tool %s schema: %w", t.Name, err)
+			}
+			in.Properties = props
+		case "required":
+			if err := json.Unmarshal(v, &in.Required); err != nil {
+				return anthropic.ToolParam{}, fmt.Errorf("agent: tool %s schema: %w", t.Name, err)
+			}
+		default:
+			var x any
+			if err := json.Unmarshal(v, &x); err != nil {
+				return anthropic.ToolParam{}, fmt.Errorf("agent: tool %s schema: %w", t.Name, err)
+			}
+			in.ExtraFields[k] = x
+		}
+	}
+	tp := anthropic.ToolParam{Name: t.Name, InputSchema: in}
+	if t.Description != "" {
+		tp.Description = anthropic.String(t.Description)
+	}
+	if ap, ok := in.ExtraFields["additionalProperties"].(bool); ok && !ap {
+		tp.Strict = anthropic.Bool(true) // strict needs additionalProperties:false
+	}
+	return tp, nil
+}
