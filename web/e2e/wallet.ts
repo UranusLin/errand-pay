@@ -12,11 +12,15 @@ export interface TestWallet {
   address: Hex;
   calls: string[];
   sendTransactionCalls: number;
+  /** Chain the wallet reports (default 44005). Mutable during a test. */
+  chainId: number;
+  /** Behave like wallets that refuse typed data whose domain.chainId differs from the active chain. */
+  refuseChainMismatch: boolean;
 }
 
-export async function installTestWallet(page: Page, privateKey: Hex): Promise<TestWallet> {
+export async function installTestWallet(page: Page, privateKey: Hex, chainId = 44005): Promise<TestWallet> {
   const account = privateKeyToAccount(privateKey);
-  const wallet: TestWallet = { address: account.address, calls: [], sendTransactionCalls: 0 };
+  const wallet: TestWallet = { address: account.address, calls: [], sendTransactionCalls: 0, chainId, refuseChainMismatch: false };
 
   await page.exposeFunction("__errandWallet", async (method: string, paramsJson: string) => {
     wallet.calls.push(method);
@@ -26,9 +30,9 @@ export async function installTestWallet(page: Page, privateKey: Hex): Promise<Te
       case "eth_accounts":
         return { result: [account.address] };
       case "eth_chainId":
-        return { result: "0xabe5" }; // 44005
+        return { result: `0x${wallet.chainId.toString(16)}` };
       case "net_version":
-        return { result: "44005" };
+        return { result: String(wallet.chainId) };
       case "wallet_requestPermissions":
       case "wallet_getPermissions":
         return { result: [{ parentCapability: "eth_accounts" }] };
@@ -43,7 +47,11 @@ export async function installTestWallet(page: Page, privateKey: Hex): Promise<Te
       case "eth_signTypedData_v4": {
         const [addr, json] = params as [string, string];
         if (addr.toLowerCase() !== account.address.toLowerCase()) return { error: { code: 4100, message: "unknown account" } };
-        const td = toViemTypedData(typeof json === "string" ? JSON.parse(json) : json);
+        const raw = typeof json === "string" ? JSON.parse(json) : json;
+        if (wallet.refuseChainMismatch && Number(raw?.domain?.chainId) !== wallet.chainId) {
+          return { error: { code: -32603, message: `Provided chainId "${raw?.domain?.chainId}" must match the active chainId "${wallet.chainId}"` } };
+        }
+        const td = toViemTypedData(raw);
         return { result: await account.signTypedData(td as Parameters<typeof account.signTypedData>[0]) };
       }
       case "eth_sendTransaction":

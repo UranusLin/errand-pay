@@ -28,7 +28,22 @@ async function mintTo(to: Hex, amount: bigint) {
   });
 }
 
+/** Screenshots are committed for design review; write them only when asked (E2E_SCREENSHOTS=1). */
+const WRITE_SHOTS = process.env.E2E_SCREENSHOTS === "1";
+
+async function noHorizontalScroll(page: Page, width = 360) {
+  await page.setViewportSize({ width, height: 780 });
+  await page.waitForTimeout(100);
+  const { scroll, client } = await page.evaluate(() => ({
+    scroll: document.documentElement.scrollWidth,
+    client: document.documentElement.clientWidth,
+  }));
+  expect(scroll, `horizontal overflow at ${width}px`).toBeLessThanOrEqual(client);
+  await page.setViewportSize({ width: 1440, height: 900 });
+}
+
 async function shoot(page: Page, name: string) {
+  if (!WRITE_SHOTS) return;
   for (const scheme of ["light", "dark"] as const) {
     for (const [label, width, height] of [
       ["desktop", 1440, 900],
@@ -55,6 +70,7 @@ test("connect → sign in → create vault → rules → payee → reload, witho
   await page.goto("/");
   await expect(page.getByRole("heading", { level: 1 })).toContainText("Send your AI on errands");
   await expect(page.getByText("Testnet demo").first()).toBeVisible();
+  await noHorizontalScroll(page);
   await shoot(page, "landing");
 
   // Connect → /vault shows the sign-in gate
@@ -105,6 +121,7 @@ test("connect → sign in → create vault → rules → payee → reload, witho
   await expect(page.getByTestId("vault-balance")).toContainText("250.00");
   await expect(page.getByRole("meter")).toHaveAttribute("aria-valuetext", /50\.00 tUSD8 of 50\.00 tUSD8 left today/);
 
+  await noHorizontalScroll(page);
   await shoot(page, "vault");
 
   // The wallet only signed: SIWE (personal_sign) and owner ops (eth_signTypedData_v4).
@@ -118,4 +135,47 @@ test("connect → sign in → create vault → rules → payee → reload, witho
   expect(csp).toEqual([]);
   // Expected 401/404 responses (session probe, optional merchants endpoint) log "Failed to load resource".
   expect(consoleErrors.filter((e) => !/Failed to load resource/.test(e))).toEqual([]);
+});
+
+test("wallet on another network: informational badge, sign-in and owner ops still work; pause and resume", async ({ page }) => {
+  const wallet = await installTestWallet(page, generatePrivateKey(), 1);
+
+  await page.goto("/vault");
+  await page.getByRole("button", { name: "Connect wallet" }).click();
+  await expect(page.getByText("Wallet on chain").filter({ visible: true })).toBeVisible();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByRole("button", { name: "Create vault" }).click();
+  await expect(page.getByTestId("vault-balance")).toBeVisible({ timeout: 90_000 });
+  await expect(page.getByText("Wallet on chain").filter({ visible: true })).toBeVisible();
+  await noHorizontalScroll(page);
+
+  // Pause, behind a confirmation step.
+  const pause = page.locator("#pause");
+  await pause.getByRole("switch", { name: "Vault paused" }).click();
+  await pause.getByRole("button", { name: "Pause vault" }).click();
+  await expect(pause.locator('[data-op-state="indexed"]')).toContainText("Vault paused.", { timeout: 90_000 });
+  await expect(pause.getByRole("switch", { name: "Vault paused" })).toHaveAttribute("aria-checked", "true");
+  await expect(page.getByRole("meter")).toHaveAttribute("aria-valuetext", /^Vault paused\./);
+  await expect(page.locator("section[aria-labelledby=vault-card]").getByText("Paused", { exact: true })).toBeVisible();
+  if (WRITE_SHOTS) {
+    await page.emulateMedia({ colorScheme: "light", reducedMotion: "reduce" });
+    await page.screenshot({ path: path.join(SHOTS, "vault-paused-light-desktop.png"), fullPage: true, animations: "disabled" });
+  }
+
+  // A wallet that refuses typed data for another chain: the user is told what to do.
+  wallet.refuseChainMismatch = true;
+  await pause.getByRole("switch", { name: "Vault paused" }).click();
+  await pause.getByRole("button", { name: "Resume vault" }).click();
+  await expect(pause.locator('[data-op-state="error"]')).toContainText("Switch the wallet to QDAY Aevum");
+
+  // Once it signs, resume goes through.
+  wallet.refuseChainMismatch = false;
+  await pause.getByRole("button", { name: "Try again" }).click();
+  await pause.getByRole("button", { name: "Resume vault" }).click();
+  await expect(pause.locator('[data-op-state="indexed"]')).toContainText("Vault resumed.", { timeout: 90_000 });
+
+  // Informational only: the dashboard never asked to switch or add a chain, and never sent.
+  expect(wallet.calls).not.toContain("wallet_switchEthereumChain");
+  expect(wallet.calls).not.toContain("wallet_addEthereumChain");
+  expect(wallet.sendTransactionCalls).toBe(0);
 });

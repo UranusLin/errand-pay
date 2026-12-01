@@ -137,7 +137,6 @@ log "api on $API (log: $TMP/serve.log)"
 # ---------------------------------------------------------------- web
 cd "$ROOT/web"
 export ERRAND_API_URL="$API"
-export ERRAND_WEB_DEPLOYMENTS="$DEPLOYMENTS"
 export ERRAND_WEB_DIST=".next-e2e"
 export NEXT_TELEMETRY_DISABLED=1
 if [[ "$WEB_MODE" == "dev" ]]; then
