@@ -19,18 +19,24 @@ type Client interface {
 	// offer_request_already_booked (IsAlreadyBooked). That makes a blind resend
 	// safe against double booking, but the error does NOT say whether the first
 	// attempt succeeded, so after it reconcile with FindOrderByIdempotencyKey;
-	// every genuinely new order needs a fresh search (a new offer request). A
-	// 502 airline_internal (IsAirlineError) is a definitive failure observed to
-	// create no order. Only a 429 is retried (Duffel rejected
-	// the request unprocessed); a 5xx, 408, transport error, timeout or unusable
-	// 2xx body is never retried and is returned as an *AmbiguousOrderError
-	// (IsAmbiguous, order may exist): reconcile with FindOrderByIdempotencyKey
-	// instead of resending. Instant orders require TotalAmount and Currency.
+	// every genuinely new order needs a fresh search (a new offer request).
+	//
+	// Outcome classification. Only a 429 is retried (Duffel rejected it
+	// unprocessed; a wait longer than Options.MaxRetryWait is returned as the
+	// 429 with APIError.RetryAfter). An outcome is CLEAN (a plain *APIError, no
+	// order can exist) only for a 4xx other than 408. Everything else returns an
+	// *AmbiguousOrderError (IsAmbiguous; the order MAY exist) that still wraps
+	// the underlying *APIError or transport error: every 5xx (including 502
+	// airline_internal), 408, any 1xx/3xx, a transport error, timeout or
+	// cancellation after sending, and an unusable 2xx body. Reconcile with
+	// FindOrderByIdempotencyKey before cancelling or rebooking. A context that
+	// is already cancelled before sending returns the raw context error and
+	// sends nothing. Instant orders require TotalAmount and Currency.
 	CreateOrder(ctx context.Context, r OrderRequest) (Order, error)
 	// FindOrderByIdempotencyKey scans GET /air/orders (newest first, up to
 	// maxFindPages pages of 50, following meta.after, which is an explicit null
-	// on the last page; Duffel has no metadata filter) for an order whose metadata.idempotency_key
-	// equals key, stopping at the first match.
+	// on the last page; Duffel has no metadata filter) for an order whose
+	// metadata.idempotency_key equals key, stopping at the first match.
 	//
 	// Found=false with Conclusive=false means UNKNOWN: more pages existed than
 	// were scanned, or the listing could not be fully trusted. The caller must

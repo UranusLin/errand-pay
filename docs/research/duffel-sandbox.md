@@ -217,7 +217,7 @@ Our predicates (derived from this list):
   code for a truly expired offer could not be observed (30 min expiry), so it stays UNVERIFIED and per the documented list).
 - `IsPaymentUnavailable` (instant balance payment impossible, caller may retry as hold): `insufficient_balance`,
   `payment_declined`. Not included: `payment_amount_does_not_match_*` and `price_changed` (re-quote, not a payment-method problem).
-- `IsRetryable`: HTTP 429, any 5xx, and transport errors (timeouts); never `order_not_created`, an ambiguous order outcome, or a definitive 502 `airline_internal`.
+- `IsRetryable`: HTTP 429, any 5xx, and transport errors (timeouts); never `order_not_created`, an ambiguous order outcome, or an oversized response. On `CreateOrder` every 5xx (including 502 `airline_internal`) is an ambiguous outcome.
 - `IsAlreadyBooked` (`offer_request_already_booked`), `IsAirlineError` (`airline_internal`, `airline_unknown`), `IsCurrencyMismatch` (`no_match` at `/payments/0/currency`), `IsPriceChanged` (observed: `payment_amount_does_not_match_order_amount`; documented only: `price_changed`).
 
 ## 7. Rate limits

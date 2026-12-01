@@ -391,9 +391,191 @@ func TestRetryAfter(t *testing.T) {
 		{"far date", h("Retry-After", time.Now().Add(24*time.Hour).UTC().Format(http.TimeFormat)), maxRetryAfter, maxRetryAfter},
 		{"ratelimit-reset date", h("Ratelimit-Reset", soon), time.Second, 4 * time.Second},
 	} {
-		if d := retryAfter(tc.hdr); d < tc.min || d > tc.max {
+		if d := retryAfter(tc.hdr, true); d < tc.min || d > tc.max {
 			t.Errorf("%s: %v not in [%v,%v]", tc.name, d, tc.min, tc.max)
 		}
+	}
+}
+
+func TestRetryAfter_non429IgnoresRatelimitReset(t *testing.T) {
+	reset := http.Header{"Ratelimit-Reset": {time.Now().Add(50 * time.Second).UTC().Format(http.TimeFormat)}}
+	if d := retryAfter(reset, false); d != time.Second {
+		t.Errorf("5xx must ignore ratelimit-reset, got %v", d)
+	}
+	if d := retryAfter(reset, true); d < 40*time.Second {
+		t.Errorf("429 must use it, got %v", d)
+	}
+}
+
+// Duffel sends ratelimit-* on EVERY response (header names/format observed
+// live); a 5xx read must still be retried once.
+func TestClient_5xxReadRetriedDespiteRatelimitHeaders(t *testing.T) {
+	var n int32
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Ratelimit-Limit", "120")
+		w.Header().Set("Ratelimit-Remaining", "118")
+		w.Header().Set("Ratelimit-Reset", time.Now().Add(55*time.Second).UTC().Format(http.TimeFormat))
+		if atomic.AddInt32(&n, 1) == 1 {
+			w.WriteHeader(503)
+			return
+		}
+		_, _ = w.Write(fixture(t, "offer.json"))
+	})
+	var slept atomic.Int64
+	c.sleep = func(_ context.Context, d time.Duration) error { slept.Store(int64(d)); return nil }
+	if _, err := c.GetOffer(context.Background(), "off_0001"); err != nil || atomic.LoadInt32(&n) != 2 {
+		t.Fatalf("err %v n %d", err, n)
+	}
+	if time.Duration(slept.Load()) != time.Second {
+		t.Errorf("slept %v, want default 1s", time.Duration(slept.Load()))
+	}
+}
+
+func TestClient_5xxRetryAfterIsClampedNotSkipped(t *testing.T) {
+	var n int32
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		if atomic.AddInt32(&n, 1) == 1 {
+			w.Header().Set("Retry-After", "120")
+			w.WriteHeader(500)
+			return
+		}
+		_, _ = w.Write(fixture(t, "offer.json"))
+	})
+	var slept atomic.Int64
+	c.sleep = func(_ context.Context, d time.Duration) error { slept.Store(int64(d)); return nil }
+	if _, err := c.GetOffer(context.Background(), "x"); err != nil || time.Duration(slept.Load()) != 5*time.Second {
+		t.Fatalf("err %v slept %v", err, time.Duration(slept.Load()))
+	}
+}
+
+func TestClient_second429AfterRetryIsReturned(t *testing.T) {
+	var n int32
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&n, 1)
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(429)
+	})
+	_, err := c.GetOffer(context.Background(), "x")
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Status != 429 || ae.RetryAfter != time.Second || atomic.LoadInt32(&n) != 2 {
+		t.Fatalf("err %v n %d", err, n)
+	}
+}
+
+func TestClient_long429OnCreateOrderIsCleanWithRetryAfter(t *testing.T) {
+	var n int32
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&n, 1)
+		w.Header().Set("Ratelimit-Reset", time.Now().Add(45*time.Second).UTC().Format(http.TimeFormat))
+		w.WriteHeader(429)
+	})
+	c.sleep = func(context.Context, time.Duration) error { t.Error("must not sleep"); return nil }
+	_, err := c.CreateOrder(context.Background(), orderReq(true))
+	var ae *APIError
+	if !errors.As(err, &ae) || IsAmbiguous(err) || ae.RetryAfter < 30*time.Second || atomic.LoadInt32(&n) != 1 {
+		t.Fatalf("err %v n %d", err, n)
+	}
+}
+
+// Pins the CreateOrder outcome classification. Bodies/headers for 429 and 504
+// are assumed shapes (never observed live).
+func TestCreateOrder_classificationMatrix(t *testing.T) {
+	type tc struct {
+		name      string
+		status    int
+		body      string
+		ambiguous bool
+		check     func(error) bool
+	}
+	empty := `{}`
+	cases := []tc{
+		{"2xx unusable", 201, `{"data":{"id":"o"}}`, true, nil},
+		{"400 generic", 400, empty, false, nil},
+		{"401", 401, `{"errors":[{"type":"authentication_error","code":"access_token_not_found"}]}`, false, nil},
+		{"422 generic", 422, `{"errors":[{"type":"validation_error","code":"validation_required"}]}`, false, nil},
+		{"422 already booked", 422, string(fixture(t, "error_already_booked.json")), false, IsAlreadyBooked},
+		{"404", 404, `{"errors":[{"type":"invalid_request_error","code":"not_found"}]}`, false, IsOfferGone},
+		{"408", 408, empty, true, nil},
+		{"500", 500, empty, true, nil},
+		{"502 airline_internal", 502, string(fixture(t, "error_airline_internal.json")), true, IsAirlineError},
+		{"502 other code", 502, `{"errors":[{"type":"airline_error","code":"invalid_order"}]}`, true, nil},
+		{"502 no body", 502, ``, true, nil},
+		{"503", 503, empty, true, nil},
+		{"504", 504, `{"errors":[{"type":"airline_error","code":"airline_internal"}]}`, true, IsAirlineError},
+		{"3xx", 302, ``, true, nil},
+	}
+	for _, k := range cases {
+		var n int32
+		c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+			atomic.AddInt32(&n, 1)
+			if k.status == 302 {
+				w.Header().Set("Location", "/elsewhere")
+			}
+			w.WriteHeader(k.status)
+			_, _ = w.Write([]byte(k.body))
+		})
+		_, err := c.CreateOrder(context.Background(), orderReq(true))
+		if err == nil || IsAmbiguous(err) != k.ambiguous || atomic.LoadInt32(&n) != 1 {
+			t.Errorf("%s: err %v ambiguous want %v requests %d", k.name, err, k.ambiguous, n)
+			continue
+		}
+		if k.ambiguous && k.status >= 300 {
+			var ae *APIError
+			if !errors.As(err, &ae) || ae.Status != k.status {
+				t.Errorf("%s: underlying APIError lost: %v", k.name, err)
+			}
+			if IsRetryable(err) {
+				t.Errorf("%s: ambiguous must not be retryable", k.name)
+			}
+		}
+		if k.check != nil && !k.check(err) {
+			t.Errorf("%s: predicate false for %v", k.name, err)
+		}
+	}
+	// 2xx valid -> Order
+	c := newTestClient(t, serve(t, &rec{}, 201, "order_hold.json"))
+	if o, err := c.CreateOrder(context.Background(), orderReq(true)); err != nil || o.ID == "" {
+		t.Errorf("2xx valid: %+v %v", o, err)
+	}
+	// 429 short -> retried once
+	var m int32
+	c = newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		if atomic.AddInt32(&m, 1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(429)
+			return
+		}
+		_, _ = w.Write(fixture(t, "order_hold.json"))
+	})
+	if _, err := c.CreateOrder(context.Background(), orderReq(true)); err != nil || atomic.LoadInt32(&m) != 2 {
+		t.Errorf("429 short: %v n %d", err, m)
+	}
+	// transport error, timeout, caller cancel mid-flight -> ambiguous; cancelled before send -> raw, nothing sent
+	dead := httptest.NewServer(http.NotFoundHandler())
+	dead.Close()
+	cl, _ := New(testToken, dead.URL, nil)
+	if _, err := cl.CreateOrder(context.Background(), orderReq(true)); !IsAmbiguous(err) {
+		t.Errorf("transport: %v", err)
+	}
+	var sent int32
+	started := make(chan struct{}, 1)
+	c = newTestClient(t, func(_ http.ResponseWriter, req *http.Request) {
+		_, _ = io.Copy(io.Discard, req.Body) // lets the server notice the client hanging up
+		atomic.AddInt32(&sent, 1)
+		started <- struct{}{}
+		<-req.Context().Done()
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { <-started; cancel() }()
+	if _, err := c.CreateOrder(ctx, orderReq(true)); !IsAmbiguous(err) || !errors.Is(err, context.Canceled) {
+		t.Errorf("cancel mid-flight: %v", err)
+	}
+	pre, cancel2 := context.WithCancel(context.Background())
+	cancel2()
+	before := atomic.LoadInt32(&sent)
+	_, err := c.CreateOrder(pre, orderReq(true))
+	if !errors.Is(err, context.Canceled) || IsAmbiguous(err) || atomic.LoadInt32(&sent) != before {
+		t.Errorf("pre-cancelled: %v sent %d->%d", err, before, sent)
 	}
 }
 

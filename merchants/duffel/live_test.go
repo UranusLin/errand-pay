@@ -23,7 +23,7 @@ func TestSearchOffers_exposesOwnerIATAAndRequestID(t *testing.T) {
 	}
 }
 
-func TestCreateOrder_airlineInternal502IsDefinitive(t *testing.T) {
+func TestCreateOrder_airlineInternal502IsAmbiguousButIdentifiable(t *testing.T) {
 	var n int32
 	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
 		atomic.AddInt32(&n, 1)
@@ -31,19 +31,9 @@ func TestCreateOrder_airlineInternal502IsDefinitive(t *testing.T) {
 		_, _ = w.Write(fixture(t, "error_airline_internal.json"))
 	})
 	_, err := c.CreateOrder(context.Background(), orderReq(false))
-	if err == nil || !IsAirlineError(err) || IsAmbiguous(err) || IsRetryable(err) || atomic.LoadInt32(&n) != 1 {
+	var ae *APIError
+	if !IsAmbiguous(err) || !IsAirlineError(err) || IsRetryable(err) || !errors.As(err, &ae) || ae.RequestID != "FZairline1" || atomic.LoadInt32(&n) != 1 {
 		t.Fatalf("err %v n %d", err, n)
-	}
-}
-
-func TestCreateOrder_airline504TimeoutStaysAmbiguous(t *testing.T) {
-	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(504)
-		_, _ = w.Write([]byte(`{"errors":[{"type":"airline_error","code":"airline_internal","title":"t","message":"timeout"}]}`))
-	})
-	_, err := c.CreateOrder(context.Background(), orderReq(false))
-	if !IsAmbiguous(err) || !IsAirlineError(err) {
-		t.Fatalf("%v", err)
 	}
 }
 

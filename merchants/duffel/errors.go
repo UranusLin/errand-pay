@@ -100,6 +100,7 @@ const (
 	// order on an offer with requires_instant_payment=true.
 	CodeNotValidWithSelectedOffer = "not_valid_with_selected_offer"
 	// CodeAirlineInternal: observed (502 airline_error) for real-airline offers.
+	// airline_unknown (also airline_error) is documented, not observed.
 	CodeAirlineInternal = "airline_internal"
 )
 
@@ -154,23 +155,18 @@ func IsCurrencyMismatch(err error) bool {
 // new order.
 func IsAlreadyBooked(err error) bool { return hasCode(err, CodeAlreadyBooked) }
 
-// IsAirlineError reports the airline-side failure class (airline_internal,
-// airline_unknown). Observed: a real-airline order in test mode returns 502
-// airline_internal after ~8 s and creates no order.
+// IsAirlineError reports the airline-side failure class: airline_internal
+// (observed live as 502 for real-airline offers in test mode) and
+// airline_unknown (documented, not observed).
+//
+// Informational; never implies that no order exists — callers must reconcile
+// with FindOrderByIdempotencyKey before cancelling or rebooking. On CreateOrder
+// it is typically true together with IsAmbiguous.
 func IsAirlineError(err error) bool { return hasCode(err, CodeAirlineInternal, "airline_unknown") }
-
-// isDefinitiveAirlineFailure is the only 5xx on POST /air/orders not treated as
-// ambiguous: 502 airline_error/airline_internal. Live evidence: 2+ real-airline
-// attempts (EVA, Starlux) each answered this way and the order list showed no
-// order afterwards. A 504 (documented as the timeout variant) stays ambiguous.
-func isDefinitiveAirlineFailure(err error) bool {
-	ae := apiErr(err)
-	return ae != nil && ae.Status == 502 && ae.Type == "airline_error" && ae.Code == CodeAirlineInternal
-}
 
 // IsRetryable reports a transient failure (429, 5xx, transport). It is false
 // for an *AmbiguousOrderError (resending could double-book), order_not_created,
-// oversized responses and a definitive 502 airline_internal. Whether a retry is safe is otherwise the caller's
+// oversized responses. Whether a retry is safe is otherwise the caller's
 // decision.
 func IsRetryable(err error) bool {
 	if IsAmbiguous(err) {
@@ -179,11 +175,8 @@ func IsRetryable(err error) bool {
 	if errors.Is(err, errTooLarge) {
 		return false
 	}
-	if isDefinitiveAirlineFailure(err) {
-		return false
-	}
 	if ae := apiErr(err); ae != nil {
-		if ae.Code == "order_not_created" {
+		if ae.Code == "order_not_created" { // documented, not observed
 			return false
 		}
 		return ae.Status == 429 || ae.Status >= 500

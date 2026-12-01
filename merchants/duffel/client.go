@@ -28,11 +28,14 @@ const (
 var errTooLarge = errors.New("response too large")
 
 // httpClient implements Client. Retry policy: a request is attempted at most
-// twice. 429 is retried for every call (Duffel rejected it before processing).
-// 5xx is retried only for calls that are safe to repeat; POST /air/orders is
-// not, because Duffel documents no server-side idempotency, so a 5xx or
-// timeout there leaves the outcome unknown and is returned as an
-// *AmbiguousOrderError. Go's transport silently replays a POST on a stale
+// twice. A 429 is retried once for every call, including POST /air/orders
+// (Duffel rejected it unprocessed), if the requested wait is <= MaxRetryWait;
+// a longer wait is returned as the 429 with APIError.RetryAfter set. A 5xx is
+// retried once, after min(Retry-After, MaxRetryWait) (default 1 s), only for
+// calls that are safe to repeat. POST /air/orders is never retried after
+// anything but a 429: Duffel documents no server-side idempotency, so on that
+// call every 5xx, 408, 1xx/3xx, transport error, timeout or unusable 2xx leaves
+// the outcome unknown and is returned as an *AmbiguousOrderError. Go's transport silently replays a POST on a stale
 // keep-alive connection only if it carries an Idempotency-Key header and its
 // body is replayable; the order POST sends no such header (the safeguard) and
 // also clears GetBody (belt and braces).
@@ -118,8 +121,9 @@ type callOpts struct {
 }
 
 // do returns the decoded 2xx body in out. Non-2xx become *APIError, transport
-// failures *TransportError, an oversized body a *TransportError wrapping errTooLarge; decode failures
-// are returned as decodeError so callers can treat them as ambiguous.
+// failures *TransportError, an oversized body a *TransportError wrapping
+// errTooLarge; decode failures are returned as decodeError so callers can
+// treat them as ambiguous.
 func (c *httpClient) do(ctx context.Context, method, path string, in, out any, o callOpts) error {
 	var payload []byte
 	if in != nil {
@@ -153,11 +157,27 @@ func (c *httpClient) do(ctx context.Context, method, path string, in, out any, o
 		}
 		ae := parseAPIError(status, body)
 		lastErr = ae
-		wait := retryAfter(hdr)
-		if status == 429 {
+		if attempt == 0 && status == 429 {
+			// Only a 429 consults Ratelimit-Reset (Duffel sends it on every
+			// response, up to 60 s away).
+			wait := retryAfter(hdr, true)
 			ae.RetryAfter = wait
+			if wait <= c.opts.MaxRetryWait {
+				if err := c.sleep(ctx, wait); err != nil {
+					return err
+				}
+				continue
+			}
+			return lastErr
 		}
-		if attempt == 0 && (status == 429 || (status >= 500 && o.retry5xx)) && wait <= c.opts.MaxRetryWait {
+		if status == 429 {
+			ae.RetryAfter = retryAfter(hdr, true)
+		}
+		if attempt == 0 && status >= 500 && o.retry5xx {
+			wait := retryAfter(hdr, false)
+			if wait > c.opts.MaxRetryWait {
+				wait = c.opts.MaxRetryWait
+			}
 			if err := c.sleep(ctx, wait); err != nil {
 				return err
 			}
@@ -219,12 +239,17 @@ func (c *httpClient) once(ctx context.Context, method, path string, payload []by
 	return resp.StatusCode, resp.Header, b, nil
 }
 
-// retryAfter reads Retry-After then Ratelimit-Reset (seconds or HTTP-date;
-// Duffel sends an HTTP-date), defaulting to 1 s and clamped to [0, 10 min].
+// retryAfter reads Retry-After and, only if rateLimited (a 429), then
+// Ratelimit-Reset (seconds or HTTP-date; Duffel sends an HTTP-date on every
+// response), defaulting to 1 s and clamped to [0, 10 min].
 // Compared in seconds first so huge, Inf or NaN values cannot overflow a Duration.
-func retryAfter(h http.Header) time.Duration {
+func retryAfter(h http.Header, rateLimited bool) time.Duration {
 	sec := 1.0
-	for _, k := range []string{"Retry-After", "Ratelimit-Reset"} {
+	keys := []string{"Retry-After"}
+	if rateLimited {
+		keys = append(keys, "Ratelimit-Reset")
+	}
+	for _, k := range keys {
 		v := strings.TrimSpace(h.Get(k))
 		if v == "" {
 			continue
@@ -490,6 +515,10 @@ func validateOrderRequest(r OrderRequest) error {
 	return nil
 }
 
+// cleanOrderStatus reports statuses on POST /air/orders that mean Duffel
+// rejected the request: 4xx other than 408.
+func cleanOrderStatus(s int) bool { return s >= 400 && s < 500 && s != http.StatusRequestTimeout }
+
 func (c *httpClient) CreateOrder(ctx context.Context, r OrderRequest) (Order, error) {
 	if err := validateOrderRequest(r); err != nil {
 		return Order{}, err
@@ -524,10 +553,11 @@ func (c *httpClient) CreateOrder(ctx context.Context, r OrderRequest) (Order, er
 			return Order{}, &AmbiguousOrderError{Reason: "transport failure", Err: err}
 		case errors.As(err, &de):
 			return Order{}, &AmbiguousOrderError{Reason: "unreadable success response", Err: err}
-		case isDefinitiveAirlineFailure(err):
-			return Order{}, err // observed: no order exists after this
-		case errors.As(err, &ae) && (ae.Status >= 500 || ae.Status == http.StatusRequestTimeout):
-			return Order{}, &AmbiguousOrderError{Reason: "server error", Err: err}
+		case errors.As(err, &ae) && !cleanOrderStatus(ae.Status):
+			// Every 5xx (including 502 airline_internal), 408 and any
+			// 1xx/3xx: an order may exist. A 4xx (except 408) and a 429 are
+			// clean rejections.
+			return Order{}, &AmbiguousOrderError{Reason: "unexpected status " + strconv.Itoa(ae.Status), Err: err}
 		}
 		return Order{}, err
 	}

@@ -267,3 +267,25 @@ func TestFake_concurrent(t *testing.T) {
 		t.Errorf("orders %d calls %d", len(f.Orders()), f.CreateCalls())
 	}
 }
+
+func TestFake_afterCommitWithReturnsErrorAsGiven(t *testing.T) {
+	f := NewFake(fakeOffers())
+	ctx := context.Background()
+	offers, _ := f.SearchOffers(ctx, OfferQuery{Origin: "TPE", Destination: "NRT", Date: "2026-12-20"})
+	clean := &APIError{Status: 400, Code: "bad_request"}
+	f.FailNextCreateAfterCommitWith(clean)
+	_, err := f.CreateOrder(ctx, hold(offers[0].ID, "kk"))
+	if !errors.Is(err, clean) || IsAmbiguous(err) {
+		t.Fatalf("must be returned verbatim: %v", err)
+	}
+	got := f.OrdersByIdempotencyKey("kk")
+	if len(got) != 1 || got[0].Cancelled() {
+		t.Fatalf("committed order: %+v", got)
+	}
+	if _, err := f.CreateOrder(ctx, hold(offers[0].ID, "kk")); !IsAlreadyBooked(err) {
+		t.Errorf("request consumed: %v", err)
+	}
+	if len(f.OrdersByIdempotencyKey("")) != 0 || len(f.OrdersByIdempotencyKey("nope")) != 0 {
+		t.Error("empty/unknown key")
+	}
+}

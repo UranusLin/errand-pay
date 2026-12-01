@@ -37,6 +37,20 @@ import (
 //     cancelled_at is a fixed instant.
 //   - An expired offer answers 422 offer_expired (documented, never observed
 //     live); an unknown offer 404 not_found (observed).
+//   - FailInstantOnly returns 422 invalid_state_error/insufficient_balance; the
+//     type and the whole scenario are unobserved live (the test balance never
+//     ran out; the code itself is documented).
+//   - The amount-mismatch pointer is "/payments" as observed for amount, but
+//     the Fake's message text is invented.
+//   - Validation order in CreateOrder (input, idempotency replay, scripted
+//     failures, instant failure, offer lookup/expiry, hold eligibility,
+//     currency, amount, already booked, duplicate heuristic) is a guess;
+//     Duffel's check order is unknown.
+//   - Cancelling an order does NOT free its offer request (unverified live).
+//   - Minted offers never expire unless Expire is called, and offer ids from
+//     older searches stay usable.
+//   - FailNextCreateAfterCommitWith can return any error for a committed
+//     order, including ones Duffel would never return for it.
 //   - FindOrderByIdempotencyKey is conclusive and sees every order unless
 //     SetFindInconclusive(true).
 type Fake struct {
@@ -55,6 +69,7 @@ type Fake struct {
 
 	failNext        error
 	failAfterCommit error
+	failAfterRaw    bool
 	failInst        bool
 	honourIdem      bool
 	rejectDup       bool
@@ -158,7 +173,17 @@ func (f *Fake) FailNextCreate(err error) {
 func (f *Fake) FailNextCreateAfterCommit(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.failAfterCommit = err
+	f.failAfterCommit, f.failAfterRaw = err, false
+}
+
+// FailNextCreateAfterCommitWith is FailNextCreateAfterCommit but returns err
+// exactly as given: the order is committed (and its offer request consumed)
+// while the caller sees, say, a clean *APIError or an airline error. It models
+// the dangerous case a reconcile-before-cancel/rebook flow must survive.
+func (f *Fake) FailNextCreateAfterCommitWith(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failAfterCommit, f.failAfterRaw = err, true
 }
 
 // FailInstantOnly makes every instant CreateOrder fail with a
@@ -220,6 +245,23 @@ func (f *Fake) OrderByIdempotencyKey(key string) (Order, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.findLocked(key)
+}
+
+// OrdersByIdempotencyKey returns every order created under key, oldest first,
+// so a test can assert "exactly one, not cancelled".
+func (f *Fake) OrdersByIdempotencyKey(key string) []Order {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []Order
+	if key == "" {
+		return out
+	}
+	for _, o := range f.orders {
+		if o.key == key {
+			out = append(out, cloneOrder(o.Order))
+		}
+	}
+	return out
 }
 
 func (f *Fake) findLocked(key string) (Order, bool) {
@@ -396,8 +438,11 @@ func (f *Fake) CreateOrder(_ context.Context, r OrderRequest) (Order, error) {
 	f.orders = append(f.orders, fakeOrder{Order: ord, key: r.IdempotencyKey, offerID: r.OfferID, reqID: o.OfferRequestID, paxSig: sig})
 	f.booked[o.OfferRequestID] = true
 	if f.failAfterCommit != nil {
-		err := f.failAfterCommit
+		err, raw := f.failAfterCommit, f.failAfterRaw
 		f.failAfterCommit = nil
+		if raw {
+			return Order{}, err
+		}
 		return Order{}, &AmbiguousOrderError{Reason: "fake: failure after commit", Err: err}
 	}
 	return cloneOrder(ord), nil
