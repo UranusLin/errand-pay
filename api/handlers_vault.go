@@ -43,7 +43,14 @@ func (s *Server) handleCreateVault(w http.ResponseWriter, r *http.Request) {
 	if !decodeBody(w, r, &none, true) {
 		return
 	}
-	if !s.dailyCap(w, r, "createVault", s.maxVaults, "daily-vault-cap") || !s.dailyCap(w, r, "", s.maxRelays, "daily-relay-cap") {
+	// An owner whose vault exists gets its address back without a relay, so
+	// the sponsored-gas caps do not apply.
+	_, deployed, err := s.chain.VaultOf(r.Context(), ownerOf(r))
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	if !deployed && (!s.dailyCap(w, r, "createVault", s.maxVaults, "daily-vault-cap") || !s.dailyCap(w, r, "", s.maxRelays, "daily-relay-cap")) {
 		return
 	}
 	vault, res, err := s.vaults.EnsureVault(r.Context(), ownerOf(r))

@@ -347,16 +347,7 @@ func (s *Service) RelaySessionOp(ctx context.Context, req SessionOpRequest) (rel
 	if key == (common.Address{}) {
 		return relayer.Result{}, ErrTaskNotFound
 	}
-	dom := eip712.VaultDomain(s.chainID, req.Vault)
-	ah, err := req.Action.Hash(dom)
-	if err != nil {
-		return relayer.Result{}, err
-	}
-	digest, err := eip712.SessionOpDigest(dom, req.TaskID, ah, req.Nonce, req.Deadline)
-	if err != nil {
-		return relayer.Result{}, err
-	}
-	signer, err := eip712.Recover(digest, req.Signature)
+	signer, err := SessionSigner(s.chainID, req)
 	if err != nil {
 		return relayer.Result{}, err
 	}
@@ -374,6 +365,26 @@ func (s *Service) RelaySessionOp(ctx context.Context, req SessionOpRequest) (rel
 		Kind: "sessionOp:" + req.Action.Name(), Vault: req.Vault, To: req.Vault, Data: calldata,
 		IdempotencyKey: req.IdempotencyKey,
 	})
+}
+
+// SessionSigner recovers the key that signed req's SessionOp digest (the EIP-712
+// digest over taskId, the action hash, nonce and deadline in req.Vault's
+// domain). It does no chain call; RelaySessionOp compares the result with the
+// task's on-chain session key, and the HTTP layer uses it to key rate limits.
+func SessionSigner(chainID uint64, req SessionOpRequest) (common.Address, error) {
+	if req.Action == nil {
+		return common.Address{}, ErrNoAction
+	}
+	dom := eip712.VaultDomain(chainID, req.Vault)
+	ah, err := req.Action.Hash(dom)
+	if err != nil {
+		return common.Address{}, err
+	}
+	digest, err := eip712.SessionOpDigest(dom, req.TaskID, ah, req.Nonce, req.Deadline)
+	if err != nil {
+		return common.Address{}, err
+	}
+	return eip712.Recover(digest, req.Signature)
 }
 
 // verifyVault checks that vault is the factory's vault for the owner it reports.

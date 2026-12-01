@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"fmt"
 	"math/big"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -69,12 +70,16 @@ func actionHash(dom eip712.Domain, a map[string]any) (common.Hash, bool) {
 }
 
 func signedSessionBody(key *ecdsa.PrivateKey, vault, task string, action map[string]any) map[string]any {
+	return signedSessionBodyAt(key, vault, task, action, 1893456000)
+}
+
+func signedSessionBodyAt(key *ecdsa.PrivateKey, vault, task string, action map[string]any, deadline uint64) map[string]any {
 	body := map[string]any{
-		"vault": vault, "taskId": task, "nonce": "9", "deadline": "1893456000", "signature": sig65, "action": action,
+		"vault": vault, "taskId": task, "nonce": "9", "deadline": strconv.FormatUint(deadline, 10), "signature": sig65, "action": action,
 	}
 	dom := eip712.VaultDomain(44005, common.HexToAddress(vault))
 	if ah, ok := actionHash(dom, action); ok {
-		if digest, err := eip712.SessionOpDigest(dom, common.HexToHash(task), ah, big.NewInt(9), 1893456000); err == nil {
+		if digest, err := eip712.SessionOpDigest(dom, common.HexToHash(task), ah, big.NewInt(9), deadline); err == nil {
 			if sig, err := eip712.Sign(digest, key); err == nil {
 				body["signature"] = "0x" + common.Bytes2Hex(sig)
 			}

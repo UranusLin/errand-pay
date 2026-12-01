@@ -6,21 +6,18 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
 	"github.com/UranusLin/errand-pay/core/store"
-
-	"github.com/UranusLin/errand-pay/core/eip712"
-
 	"github.com/UranusLin/errand-pay/core/vaultops"
 )
 
 // handleSessionOp is POST /v1/session/ops. There is no cookie: the session-key
 // signature, verified by vaultops against the task's on-chain key, is the auth.
-// Order: per-IP limit (middleware) -> decode/validate -> per (vault, task)
-// bucket -> vault service (the first step that can touch the chain).
+// Order: per-IP limit (middleware) -> decode/validate -> expired deadline ->
+// per (vault, task, signer) bucket -> daily cap -> vault service (the first
+// step that can touch the chain).
 func (s *Server) handleSessionOp(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Vault, TaskID, Nonce, Signature, IdempotencyKey string
@@ -47,10 +44,16 @@ func (s *Server) handleSessionOp(w http.ResponseWriter, r *http.Request) {
 		// Scope by vault and task so unrelated agents cannot collide.
 		req.IdempotencyKey = "s:" + req.Vault.Hex() + ":" + req.TaskID.Hex() + ":" + key
 	}
+	// An expired op can never succeed: reject it before charging the bucket,
+	// so replaying a victim's old signed op cannot drain the victim's budget.
+	if req.Deadline < uint64(max(s.now().Unix(), 0)) {
+		s.serviceError(w, r, vaultops.ErrDeadlineExpired)
+		return
+	}
 	// Key the bucket on the recovered signer so third parties, who know the
 	// public (vault, taskId), cannot drain the legitimate agent's budget with
 	// junk signed by other keys. No chain call is involved.
-	signer, err := s.recoverSigner(req)
+	signer, err := vaultops.SessionSigner(s.cfg.ChainID, req)
 	if err != nil {
 		badRequest(w, r, "signature is not a valid signature over this session operation")
 		return
@@ -121,18 +124,4 @@ func buildSessionRequest(vault, task, nonce, deadline, sig string, action json.R
 		return req, err
 	}
 	return req, nil
-}
-
-// recoverSigner recovers the key that signed req's SessionOp digest.
-func (s *Server) recoverSigner(req vaultops.SessionOpRequest) (common.Address, error) {
-	dom := eip712.VaultDomain(s.cfg.ChainID, req.Vault)
-	ah, err := req.Action.Hash(dom)
-	if err != nil {
-		return common.Address{}, err
-	}
-	digest, err := eip712.SessionOpDigest(dom, req.TaskID, ah, req.Nonce, req.Deadline)
-	if err != nil {
-		return common.Address{}, err
-	}
-	return eip712.Recover(digest, req.Signature)
 }

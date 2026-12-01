@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -250,11 +251,12 @@ func vaultFor(o common.Address) common.Address {
 	return common.BytesToAddress(crypto.Keccak256([]byte("vault"), o.Bytes()))
 }
 
-type fakeChain struct{}
+// fakeChain reports every owner's vault as deployed unless undeployed is set.
+type fakeChain struct{ undeployed *atomic.Bool }
 
 func (fakeChain) Head(context.Context) (uint64, error) { return 1234, nil }
-func (fakeChain) VaultOf(_ context.Context, o common.Address) (common.Address, bool, error) {
-	return vaultFor(o), true, nil
+func (f fakeChain) VaultOf(_ context.Context, o common.Address) (common.Address, bool, error) {
+	return vaultFor(o), f.undeployed == nil || !f.undeployed.Load(), nil
 }
 
 func (fakeChain) VaultBalances(context.Context, common.Address) (*big.Int, *big.Int, error) {
@@ -294,6 +296,7 @@ type env struct {
 	store  *fakeStore
 	vaults *fakeVaults
 	events *fakeEvents
+	chain  fakeChain
 	cfg    config.Config
 }
 
@@ -304,10 +307,11 @@ func newEnv(t *testing.T, mut ...func(*config.Config, *api.Deps)) *env {
 		store:  newFakeStore(),
 		vaults: &fakeVaults{},
 		events: &fakeEvents{},
+		chain:  fakeChain{undeployed: new(atomic.Bool)},
 		cfg:    config.Config{ChainID: 44005, PublicOrigin: origin, SessionSecret: secret},
 	}
 	d := api.Deps{
-		Vaults: e.vaults, Store: e.store, Chain: fakeChain{}, Events: e.events,
+		Vaults: e.vaults, Store: e.store, Chain: e.chain, Events: e.events,
 		RelayerAddress: common.HexToAddress("0x00000000000000000000000000000000000000aa"),
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Now:            e.clock.Now, HeartbeatInterval: 15 * time.Second,

@@ -1435,6 +1435,13 @@ func (f *fixture) testDailyCaps(t *testing.T) {
 		if got := f.relayerNonce(t); got != nonceBefore {
 			t.Fatalf("relayer nonce moved %d -> %d while capped", nonceBefore, got)
 		}
+		// An owner whose vault exists is not subject to the cap.
+		r = a.post("/v1/vault", "{}", nil)
+		cv.Tx = nil
+		r.decode(t, &cv)
+		if r.Status != 200 || cv.Tx != nil {
+			t.Fatalf("existing vault at the cap: %s, want 200 with tx null", r)
+		}
 	})
 	f.sub(t, "relay_cap", func(t *testing.T) {
 		base := f.startServer(t, func(c *config.Config) { c.MaxRelaysPerDay = uint64(count("") + 1) })

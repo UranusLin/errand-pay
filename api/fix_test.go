@@ -111,6 +111,7 @@ func TestDailyCaps(t *testing.T) {
 	body := map[string]any{"data": "0x01", "nonce": "5", "deadline": "1893456000", "signature": sig65}
 	t.Run("vault cap", func(t *testing.T) {
 		e := newEnv(t, func(c *configT, _ *depsT) { c.MaxVaultsPerDay = 3 })
+		e.chain.undeployed.Store(true)
 		c, _ := e.session(t)
 		e.store.counts = map[string]int{"createVault": 2}
 		if rec := e.call("POST", "/v1/vault", nil, withCookie(c)); rec.Code != 200 {
@@ -127,6 +128,7 @@ func TestDailyCaps(t *testing.T) {
 	})
 	t.Run("relay cap on owner and session ops", func(t *testing.T) {
 		e := newEnv(t, func(c *configT, _ *depsT) { c.MaxRelaysPerDay = 10 })
+		e.chain.undeployed.Store(true)
 		c, _ := e.session(t)
 		e.store.counts = map[string]int{"": 10}
 		p := wantProblem(t, e.call("POST", "/v1/vault/ops", body, withCookie(c), withHeader("Idempotency-Key", "k")), 429)
@@ -146,6 +148,7 @@ func TestDailyCaps(t *testing.T) {
 	})
 	t.Run("defaults", func(t *testing.T) {
 		e := newEnv(t)
+		e.chain.undeployed.Store(true)
 		c, _ := e.session(t)
 		e.store.counts = map[string]int{"createVault": 199}
 		if rec := e.call("POST", "/v1/vault", nil, withCookie(c)); rec.Code != 200 {
