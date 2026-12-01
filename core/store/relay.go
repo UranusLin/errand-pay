@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"time"
@@ -23,6 +25,13 @@ const (
 // ErrNotQueued is returned by SignAndMarkSent when the row is no longer queued.
 var ErrNotQueued = errors.New("store: relay tx is not queued")
 
+// ErrNotFound is returned (wrapped) when a relay tx does not exist.
+var ErrNotFound = errors.New("store: relay tx not found")
+
+// ErrIdempotencyConflict is returned by InsertRelayTx when the idempotency key
+// exists with a different payload (kind, vault, to, data).
+var ErrIdempotencyConflict = errors.New("store: idempotency key reused with a different payload")
+
 // RelayTx is one row of relay_txs.
 type RelayTx struct {
 	ID             uuid.UUID
@@ -40,9 +49,23 @@ type RelayTx struct {
 	RawTx          []byte
 	Hashes         []common.Hash // every hash broadcast for Nonce, oldest first
 	Resends        int
+	CancelStart    *int // index into Hashes of the first cancel tx; nil when not cancelling
+	PayloadHash    common.Hash
 	SentAt         *time.Time
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
+}
+
+// ComputePayloadHash hashes the caller-controlled fields with length prefixes.
+func (t RelayTx) ComputePayloadHash() common.Hash {
+	h := sha256.New()
+	for _, f := range [][]byte{[]byte(t.Kind), t.Vault.Bytes(), t.To.Bytes(), t.Data} {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(f)))
+		h.Write(n[:])
+		h.Write(f)
+	}
+	return common.BytesToHash(h.Sum(nil))
 }
 
 // SignedTx is what a signing callback hands back to SignAndMarkSent.
@@ -52,20 +75,21 @@ type SignedTx struct {
 }
 
 const relayCols = `id, kind, vault, to_addr, data, nonce, tx_hash, status, error_name, error_detail,
-	gas_used, block_number, coalesce(idempotency_key, ''), raw_tx, hashes, resends, sent_at, created_at, updated_at`
+	gas_used, block_number, coalesce(idempotency_key, ''), payload_hash, raw_tx, hashes, resends, cancel_start, sent_at, created_at, updated_at`
 
 func scanRelayTx(row pgx.Row) (RelayTx, error) {
 	var (
-		t                       RelayTx
-		vault, to, hash         []byte
-		hashes                  [][]byte
-		nonce, gasUsed, blockNo *int64
+		t                        RelayTx
+		vault, to, hash, payload []byte
+		hashes                   [][]byte
+		nonce, gasUsed, blockNo  *int64
 	)
 	err := row.Scan(&t.ID, &t.Kind, &vault, &to, &t.Data, &nonce, &hash, &t.Status, &t.ErrorName, &t.ErrorDetail,
-		&gasUsed, &blockNo, &t.IdempotencyKey, &t.RawTx, &hashes, &t.Resends, &t.SentAt, &t.CreatedAt, &t.UpdatedAt)
+		&gasUsed, &blockNo, &t.IdempotencyKey, &payload, &t.RawTx, &hashes, &t.Resends, &t.CancelStart, &t.SentAt, &t.CreatedAt, &t.UpdatedAt)
 	if err != nil {
 		return RelayTx{}, err
 	}
+	t.PayloadHash = common.BytesToHash(payload)
 	t.Vault, t.To = common.BytesToAddress(vault), common.BytesToAddress(to)
 	if hash != nil {
 		h := common.BytesToHash(hash)
@@ -101,26 +125,42 @@ func (s *Store) InsertRelayTx(ctx context.Context, t RelayTx) (RelayTx, error) {
 		t.ID = uuid.New()
 	}
 	row := s.pool.QueryRow(ctx, `
-		INSERT INTO relay_txs (id, kind, vault, to_addr, data, status, error_name, error_detail, idempotency_key)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		INSERT INTO relay_txs (id, kind, vault, to_addr, data, status, error_name, error_detail, idempotency_key, payload_hash)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		ON CONFLICT (idempotency_key) DO NOTHING
 		RETURNING `+relayCols,
-		t.ID, t.Kind, t.Vault.Bytes(), t.To.Bytes(), t.Data, t.Status, t.ErrorName, t.ErrorDetail, nullKey(t.IdempotencyKey))
+		t.ID, t.Kind, t.Vault.Bytes(), t.To.Bytes(), t.Data, t.Status, t.ErrorName, t.ErrorDetail, nullKey(t.IdempotencyKey), t.ComputePayloadHash().Bytes())
 	got, err := scanRelayTx(row)
 	if errors.Is(err, pgx.ErrNoRows) && t.IdempotencyKey != "" {
-		return s.RelayTxByKey(ctx, t.IdempotencyKey)
+		existing, err := s.RelayTxByKey(ctx, t.IdempotencyKey)
+		if err != nil {
+			return RelayTx{}, err
+		}
+		if existing.PayloadHash != t.ComputePayloadHash() {
+			return RelayTx{}, ErrIdempotencyConflict
+		}
+		return existing, nil
 	}
 	return got, err
 }
 
 // GetRelayTx loads a row by id.
 func (s *Store) GetRelayTx(ctx context.Context, id uuid.UUID) (RelayTx, error) {
-	return scanRelayTx(s.pool.QueryRow(ctx, `SELECT `+relayCols+` FROM relay_txs WHERE id = $1`, id))
+	t, err := scanRelayTx(s.pool.QueryRow(ctx, `SELECT `+relayCols+` FROM relay_txs WHERE id = $1`, id))
+	return t, notFound(err)
 }
 
-// RelayTxByKey loads a row by idempotency key (pgx.ErrNoRows when absent).
+func notFound(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w", ErrNotFound)
+	}
+	return err
+}
+
+// RelayTxByKey loads a row by idempotency key (ErrNotFound when absent).
 func (s *Store) RelayTxByKey(ctx context.Context, key string) (RelayTx, error) {
-	return scanRelayTx(s.pool.QueryRow(ctx, `SELECT `+relayCols+` FROM relay_txs WHERE idempotency_key = $1`, key))
+	t, err := scanRelayTx(s.pool.QueryRow(ctx, `SELECT `+relayCols+` FROM relay_txs WHERE idempotency_key = $1`, key))
+	return t, notFound(err)
 }
 
 func (s *Store) queryRelayTxs(ctx context.Context, sql string, args ...any) ([]RelayTx, error) {
@@ -211,8 +251,32 @@ func (s *Store) SignAndMarkSent(ctx context.Context, id uuid.UUID, now time.Time
 // ReplaceSent records a replacement transaction (same nonce, higher fees).
 func (s *Store) ReplaceSent(ctx context.Context, id uuid.UUID, signed SignedTx, resends int, now time.Time) error {
 	_, err := s.pool.Exec(ctx, `UPDATE relay_txs SET tx_hash = $2, raw_tx = $3, hashes = hashes || $2::bytea,
-			resends = $4, sent_at = $5, updated_at = now()
+			resends = $4, sent_at = $5, error_detail = '', updated_at = now()
 		WHERE id = $1 AND status = 'sent'`, id, signed.Hash.Bytes(), signed.Raw, resends, now)
+	return err
+}
+
+// StartCancel records the first cancel transaction (same nonce) for a sent row.
+func (s *Store) StartCancel(ctx context.Context, id uuid.UUID, signed SignedTx, now time.Time) error {
+	_, err := s.pool.Exec(ctx, `UPDATE relay_txs SET tx_hash = $2, raw_tx = $3, cancel_start = cardinality(hashes),
+			hashes = hashes || $2::bytea, sent_at = $4, error_detail = '', updated_at = now()
+		WHERE id = $1 AND status = 'sent' AND cancel_start IS NULL`, id, signed.Hash.Bytes(), signed.Raw, now)
+	return err
+}
+
+// TouchSent restarts the receipt timer of a sent row and replaces its detail.
+func (s *Store) TouchSent(ctx context.Context, id uuid.UUID, now time.Time, detail string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE relay_txs SET sent_at = $2, error_detail = $3, updated_at = now()
+		WHERE id = $1 AND status = 'sent'`, id, now, detail)
+	return err
+}
+
+// MarkDropped records that a cancel transaction consumed the nonce: the
+// original action did not execute.
+func (s *Store) MarkDropped(ctx context.Context, id uuid.UUID, cancelHash common.Hash, gasUsed, block uint64) error {
+	_, err := s.pool.Exec(ctx, `UPDATE relay_txs SET status = 'dropped', tx_hash = $2, gas_used = $3, block_number = $4,
+			error_name = '', error_detail = 'not executed: cancelled after no receipt', updated_at = now()
+		WHERE id = $1 AND status = 'sent'`, id, cancelHash.Bytes(), int64(gasUsed), int64(block))
 	return err
 }
 
@@ -238,9 +302,10 @@ func (s *Store) MarkFailedMined(ctx context.Context, id uuid.UUID, hash common.H
 	return err
 }
 
-// MarkTerminal moves a sent row to failed or dropped with a reason.
+// MarkTerminal moves a sent row to failed with a reason (dropped is reserved
+// for MarkDropped: a row may only be dropped once a cancel tx consumed its nonce).
 func (s *Store) MarkTerminal(ctx context.Context, id uuid.UUID, status, name, detail string) error {
-	if status != StatusFailed && status != StatusDropped {
+	if status != StatusFailed {
 		return fmt.Errorf("store: invalid terminal status %q", status)
 	}
 	_, err := s.pool.Exec(ctx, `UPDATE relay_txs SET status = $2, error_name = $3, error_detail = $4, updated_at = now()

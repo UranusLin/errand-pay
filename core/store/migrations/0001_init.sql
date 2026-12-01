@@ -13,11 +13,16 @@ CREATE TABLE relay_txs (
     gas_used        bigint,
     block_number    bigint,
     idempotency_key text        UNIQUE,
+    -- sha256 over (kind, vault, to, data): detects key reuse with another payload.
+    payload_hash    bytea       NOT NULL CHECK (length(payload_hash) = 32),
     -- Relayer bookkeeping: the signed transaction currently in flight, every
     -- hash broadcast for this nonce (replacements), and resend accounting.
     raw_tx          bytea,
     hashes          bytea[]     NOT NULL DEFAULT '{}',
     resends         integer     NOT NULL DEFAULT 0,
+    -- Index into hashes where cancel transactions (0-value self-transfer at the
+    -- same nonce) start; NULL while no cancel has been sent.
+    cancel_start    integer,
     sent_at         timestamptz,
     created_at      timestamptz NOT NULL DEFAULT now(),
     updated_at      timestamptz NOT NULL DEFAULT now()

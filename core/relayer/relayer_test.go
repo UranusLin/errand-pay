@@ -3,8 +3,10 @@ package relayer_test
 import (
 	"context"
 	"crypto/ecdsa"
+	"errors"
 	"math/big"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -200,14 +202,23 @@ func TestSubmit_idempotent(t *testing.T) {
 	if first.Status != "queued" {
 		t.Fatalf("first status = %s, want queued", first.Status)
 	}
-	other := e.request("same-key")
-	other.Kind = "different"
-	second, err := r.Submit(context.Background(), other)
+	second, err := r.Submit(context.Background(), e.request("same-key"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if second.ID != first.ID {
 		t.Fatalf("ids differ: %s vs %s", first.ID, second.ID)
+	}
+	// Same key, different payload: refused, nothing inserted.
+	other := e.request("same-key")
+	other.Kind = "different"
+	if _, err := r.Submit(context.Background(), other); !errors.Is(err, relayer.ErrIdempotencyConflict) {
+		t.Fatalf("different kind: err = %v, want ErrIdempotencyConflict", err)
+	}
+	other = e.request("same-key")
+	other.Data = []byte{0xde, 0xad}
+	if _, err := r.Submit(context.Background(), other); !errors.Is(err, relayer.ErrIdempotencyConflict) {
+		t.Fatalf("different data: err = %v, want ErrIdempotencyConflict", err)
 	}
 	var n int
 	if err := e.st.Pool().QueryRow(context.Background(), `SELECT count(*) FROM relay_txs`).Scan(&n); err != nil || n != 1 {
@@ -455,10 +466,33 @@ func TestRun_rebroadcastsRowUnknownToNode(t *testing.T) {
 	}
 }
 
-func TestRun_noReceiptResendsThenDrops(t *testing.T) {
+func TestWait_unknownIDIsErrNotFound(t *testing.T) {
+	e := setup(t)
+	r := e.newRelayer(relayer.Options{})
+	if _, err := r.Wait(context.Background(), uuid.New()); !errors.Is(err, relayer.ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+}
+
+func decodeRaw(t *testing.T, raw []byte) *types.Transaction {
+	t.Helper()
+	var tx types.Transaction
+	if err := tx.UnmarshalBinary(raw); err != nil {
+		t.Fatal(err)
+	}
+	return &tx
+}
+
+// atLeast125 reports whether next >= prev * 1.25.
+func atLeast125(next, prev *big.Int) bool {
+	return new(big.Int).Mul(next, big.NewInt(100)).Cmp(new(big.Int).Mul(prev, big.NewInt(125))) >= 0
+}
+
+func TestRun_noReceiptResendsThenCancelsAndDrops(t *testing.T) {
 	e := setup(t)
 	ctx := context.Background()
-	if err := e.eth.Client().Call(nil, "evm_setAutomine", false); err != nil {
+	rpc := e.eth.Client()
+	if err := rpc.Call(nil, "evm_setAutomine", false); err != nil {
 		t.Fatal(err)
 	}
 	r := e.newRelayer(relayer.Options{ReceiptTimeout: 100 * time.Millisecond, MaxResends: 2})
@@ -467,24 +501,157 @@ func TestRun_noReceiptResendsThenDrops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	// Observe every attempt (the stored raw tx changes with each resend).
+	var attempts []*types.Transaction
+	var row store.RelayTx
+	eventually(t, "cancel to be sent", func() bool {
+		row, _ = e.st.GetRelayTx(ctx, sub.ID)
+		if row.RawTx != nil && (len(attempts) == 0 || attempts[len(attempts)-1].Hash() != decodeRaw(t, row.RawTx).Hash()) {
+			attempts = append(attempts, decodeRaw(t, row.RawTx))
+		}
+		return row.CancelStart != nil
+	})
+	if row.Status != store.StatusSent {
+		t.Fatalf("status while cancelling = %s, want sent (never dropped before the nonce is consumed)", row.Status)
+	}
+	// 1 original + MaxResends replacements + the cancel.
+	if len(attempts) < 4 {
+		t.Fatalf("saw %d attempts, want >= 4", len(attempts))
+	}
+	cancel := attempts[len(attempts)-1]
+	if *row.CancelStart != 3 || cancel.Nonce() != 0 || cancel.Value().Sign() != 0 || cancel.Gas() != 21000 ||
+		cancel.To() == nil || *cancel.To() != r.Address() || len(cancel.Data()) != 0 {
+		t.Fatalf("cancel start=%d tx nonce=%d value=%s gas=%d to=%v: want a 0-value 21000-gas self transfer at nonce 0",
+			*row.CancelStart, cancel.Nonce(), cancel.Value(), cancel.Gas(), cancel.To())
+	}
+	// Every attempt bumps both fee fields by >= 25% (nodes require +10%).
+	for i := 1; i < len(attempts); i++ {
+		if attempts[i].Nonce() != 0 ||
+			!atLeast125(attempts[i].GasFeeCap(), attempts[i-1].GasFeeCap()) ||
+			!atLeast125(attempts[i].GasTipCap(), attempts[i-1].GasTipCap()) {
+			t.Fatalf("attempt %d fees (cap %s tip %s) not >=1.25x attempt %d (cap %s tip %s)", i,
+				attempts[i].GasFeeCap(), attempts[i].GasTipCap(), i-1, attempts[i-1].GasFeeCap(), attempts[i-1].GasTipCap())
+		}
+	}
+
+	// Later work must not take new nonces while the gap is open.
+	later, err := r.Submit(ctx, e.request("later"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := e.st.GetRelayTx(ctx, later.ID); got.Status != store.StatusQueued || got.Nonce != nil {
+		t.Fatalf("later row = %+v, want queued without nonce while cancelling", got)
+	}
+
+	if err := rpc.Call(nil, "evm_mine"); err != nil {
+		t.Fatal(err)
+	}
 	res := wait(t, r, sub.ID)
 	if res.Status != "dropped" {
 		t.Fatalf("result = %+v, want dropped", res)
 	}
-	row, _ := e.st.GetRelayTx(ctx, sub.ID)
-	if row.Resends != 2 || len(row.Hashes) != 3 {
-		t.Fatalf("resends=%d hashes=%d, want 2 and 3", row.Resends, len(row.Hashes))
+	if n, _ := e.eth.NonceAt(ctx, r.Address(), nil); n != 1 {
+		t.Fatalf("on-chain nonce = %d, want 1 (cancel consumed nonce 0)", n)
 	}
-	// Replacement fees must rise each time.
-	var prev *big.Int
+
+	// The queue resumes at the next nonce.
+	if err := rpc.Call(nil, "evm_setAutomine", true); err != nil {
+		t.Fatal(err)
+	}
+	if res := wait(t, r, later.ID); res.Status != "mined" {
+		t.Fatalf("later result = %+v, want mined", res)
+	}
+	got, _ := e.st.GetRelayTx(ctx, later.ID)
+	if got.Nonce == nil || *got.Nonce != 1 {
+		t.Fatalf("later nonce = %v, want 1", got.Nonce)
+	}
+}
+
+func TestRun_originalMinedAfterReplacementIsMined(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	rpc := e.eth.Client()
+	if err := rpc.Call(nil, "evm_setAutomine", false); err != nil {
+		t.Fatal(err)
+	}
+	a := e.newRelayer(relayer.Options{ReceiptTimeout: 400 * time.Millisecond})
+	stopA := run(t, a)
+	sub, err := a.Submit(ctx, e.request("orig"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var original *types.Transaction
+	eventually(t, "original to be sent", func() bool {
+		row, _ := e.st.GetRelayTx(ctx, sub.ID)
+		if row.Status == store.StatusSent && row.Resends == 0 && row.RawTx != nil {
+			original = decodeRaw(t, row.RawTx)
+		}
+		return original != nil
+	})
+	var row store.RelayTx
+	eventually(t, "replacement to be sent", func() bool {
+		row, _ = e.st.GetRelayTx(ctx, sub.ID)
+		return row.Resends >= 1
+	})
+	stopA()
+	row, _ = e.st.GetRelayTx(ctx, sub.ID)
+
+	// Evict every replacement, put the ORIGINAL back and mine it.
 	for _, h := range row.Hashes[1:] {
-		tx, _, err := e.eth.TransactionByHash(ctx, h)
-		if err != nil {
-			continue // replaced txs may already be evicted from the pool
-		}
-		if prev != nil && tx.GasFeeCap().Cmp(prev) <= 0 {
-			t.Fatalf("fee cap did not increase: %s <= %s", tx.GasFeeCap(), prev)
-		}
-		prev = tx.GasFeeCap()
+		_ = rpc.Call(nil, "anvil_dropTransaction", h) // already-evicted ones error; fine
+	}
+	// (the node may still hold the original in its pool; that is fine too)
+	if err := e.eth.SendTransaction(ctx, original); err != nil && !strings.Contains(err.Error(), "already imported") {
+		t.Fatalf("resend original: %v", err)
+	}
+	if err := rpc.Call(nil, "evm_mine"); err != nil {
+		t.Fatal(err)
+	}
+
+	b := e.newRelayer(relayer.Options{})
+	run(t, b)
+	res := wait(t, b, sub.ID)
+	if res.Status != "mined" || res.TxHash != original.Hash() {
+		t.Fatalf("result = %+v, want mined with the original hash %s", res, original.Hash())
+	}
+}
+
+func TestRun_insufficientFundsRecoversWhenFunded(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	rpc := e.eth.Client()
+	if err := rpc.Call(nil, "anvil_setBalance", crypto.PubkeyToAddress(e.relayKey.PublicKey), "0x0"); err != nil {
+		t.Fatal(err)
+	}
+	r := e.newRelayer(relayer.Options{ReceiptTimeout: 100 * time.Millisecond, MaxResends: 1})
+	run(t, r)
+	sub, err := r.Submit(ctx, e.request("broke"))
+	if err != nil || sub.Status != "queued" {
+		t.Fatalf("Submit = %+v, %v", sub, err)
+	}
+	eventually(t, "insufficient funds to be recorded", func() bool {
+		row, _ := e.st.GetRelayTx(ctx, sub.ID)
+		return row.Status == store.StatusSent && strings.Contains(row.ErrorDetail, "insufficient funds")
+	})
+	// Several receipt timeouts pass without a resend, cancel or drop.
+	time.Sleep(450 * time.Millisecond)
+	row, _ := e.st.GetRelayTx(ctx, sub.ID)
+	if row.Status != store.StatusSent || row.Resends != 0 || row.CancelStart != nil || len(row.Hashes) != 1 {
+		t.Fatalf("starved row = status %s resends %d cancel %v hashes %d; want untouched sent row",
+			row.Status, row.Resends, row.CancelStart, len(row.Hashes))
+	}
+
+	fund := "0x" + new(big.Int).Mul(big.NewInt(100), big.NewInt(1e18)).Text(16)
+	if err := rpc.Call(nil, "anvil_setBalance", r.Address(), fund); err != nil {
+		t.Fatal(err)
+	}
+	res := wait(t, r, sub.ID)
+	if res.Status != "mined" {
+		t.Fatalf("result after funding = %+v, want mined", res)
+	}
+	row, _ = e.st.GetRelayTx(ctx, sub.ID)
+	if row.Nonce == nil || *row.Nonce != 0 || row.Resends != 0 {
+		t.Fatalf("row nonce=%v resends=%d, want nonce 0 and no resends", row.Nonce, row.Resends)
 	}
 }

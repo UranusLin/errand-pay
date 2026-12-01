@@ -21,7 +21,6 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 
 	"github.com/UranusLin/errand-pay/core/chain"
 	"github.com/UranusLin/errand-pay/core/store"
@@ -35,6 +34,19 @@ const (
 	StatusFailed  = store.StatusFailed
 	StatusDropped = store.StatusDropped
 )
+
+// ErrNotFound is returned (wrapped) by Wait when the id is unknown.
+var ErrNotFound = store.ErrNotFound
+
+// ErrIdempotencyConflict is returned by Submit when IdempotencyKey was used
+// before with a different (Kind, Vault, To, Data).
+var ErrIdempotencyConflict = store.ErrIdempotencyConflict
+
+// detailInsufficient marks error_detail while the relayer account cannot pay
+// for gas; such rows are retried every ReceiptTimeout without counting resends.
+const detailInsufficient = "broadcast: insufficient funds"
+
+const cancelGas = 21000
 
 const (
 	minTip       = 1_000_000_000 // 1 gwei floor for the priority fee
@@ -163,9 +175,12 @@ func (r *Relayer) Submit(ctx context.Context, req Request) (Result, error) {
 	if req.IdempotencyKey != "" {
 		existing, err := r.st.RelayTxByKey(ctx, req.IdempotencyKey)
 		if err == nil {
+			if existing.PayloadHash != (store.RelayTx{Kind: req.Kind, Vault: req.Vault, To: req.To, Data: req.Data}).ComputePayloadHash() {
+				return Result{}, ErrIdempotencyConflict
+			}
 			return toResult(existing), nil
 		}
-		if !isNoRows(err) {
+		if !errors.Is(err, store.ErrNotFound) {
 			return Result{}, fmt.Errorf("lookup idempotency key: %w", err)
 		}
 	}
@@ -184,6 +199,9 @@ func (r *Relayer) Submit(ctx context.Context, req Request) (Result, error) {
 		row.Status, row.ErrorName, row.ErrorDetail = StatusFailed, rev.Name, rev.Error()
 	}
 	saved, err := r.st.InsertRelayTx(ctx, row)
+	if errors.Is(err, store.ErrIdempotencyConflict) {
+		return Result{}, ErrIdempotencyConflict
+	}
 	if err != nil {
 		return Result{}, fmt.Errorf("enqueue: %w", err)
 	}
@@ -270,14 +288,17 @@ func (r *Relayer) step(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("list sent: %w", err)
 	}
-	for _, row := range sent {
-		changed, err := r.watch(ctx, row)
+	cancelling := false
+	for i, row := range sent {
+		cancelling = cancelling || row.CancelStart != nil
+		changed, err := r.watch(ctx, row, i == 0)
 		if err != nil {
 			r.log.Warn("watch failed", "id", row.ID, "err", err)
 		}
 		progress = progress || changed
 	}
-	for ctx.Err() == nil {
+	// While a cancel is in flight its nonce is an open gap: hand out no new nonces.
+	for ctx.Err() == nil && !cancelling {
 		row, err := r.st.NextQueued(ctx)
 		if err != nil {
 			return progress, fmt.Errorf("next queued: %w", err)
@@ -360,6 +381,12 @@ func (r *Relayer) broadcast(ctx context.Context, id uuid.UUID, tx *types.Transac
 	if ctx.Err() != nil {
 		return
 	}
+	if isInsufficientFunds(err) {
+		r.log.Error("relayer account has insufficient funds; fund it and the queue resumes by itself",
+			"relayer", r.addr.Hex(), "id", id, "err", err)
+		_ = r.st.SetDetail(ctx, id, detailInsufficient+": "+err.Error())
+		return
+	}
 	r.log.Warn("broadcast failed; will retry", "id", id, "hash", tx.Hash(), "err", err)
 	_ = r.st.SetDetail(ctx, id, "broadcast: "+err.Error())
 }
@@ -370,6 +397,10 @@ func benignSendError(err error) bool {
 	m := strings.ToLower(err.Error())
 	return strings.Contains(m, "already known") || strings.Contains(m, "nonce too low") ||
 		strings.Contains(m, "known transaction")
+}
+
+func isInsufficientFunds(err error) bool {
+	return strings.Contains(strings.ToLower(err.Error()), "insufficient funds")
 }
 
 // fees returns tip and fee cap: cap = 2*baseFee + tip, tip floored at 1 gwei.
@@ -398,8 +429,16 @@ func bump(v *big.Int) *big.Int {
 	return out.Add(out, big.NewInt(1))
 }
 
-// watch advances one `sent` row. It reports whether the row changed state.
-func (r *Relayer) watch(ctx context.Context, row store.RelayTx) (bool, error) {
+// watch advances one `sent` row. head is true for the lowest-nonce sent row:
+// only it escalates (resend, cancel), because later nonces cannot mine before
+// it does. It reports whether the row changed state.
+//
+// A row only reaches a terminal status once its nonce is consumed on chain.
+// After MaxResends fee bumps without a receipt a cancel transaction (0-value
+// self-transfer, same nonce) is sent, and bumped every ReceiptTimeout; all
+// hashes of the row are watched, whichever mines first decides the outcome:
+// original/replacement -> mined or failed, cancel -> dropped.
+func (r *Relayer) watch(ctx context.Context, row store.RelayTx, head bool) (bool, error) {
 	if row.Nonce == nil || len(row.Hashes) == 0 {
 		return false, errors.New("sent row without nonce/hash")
 	}
@@ -409,13 +448,19 @@ func (r *Relayer) watch(ctx context.Context, row store.RelayTx) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("nonce at: %w", err)
 	}
-	for i := len(row.Hashes) - 1; i >= 0; i-- { // newest replacement first
+	for i := len(row.Hashes) - 1; i >= 0; i-- { // newest first
 		rc, err := r.c.Eth.TransactionReceipt(ctx, row.Hashes[i])
 		if errors.Is(err, ethereum.NotFound) {
 			continue
 		}
 		if err != nil {
 			return false, fmt.Errorf("receipt: %w", err)
+		}
+		if row.CancelStart != nil && i >= *row.CancelStart {
+			r.log.Error("relay tx dropped: cancel transaction consumed its nonce, action not executed",
+				"id", row.ID, "nonce", *row.Nonce, "cancel_hash", rc.TxHash)
+			defer r.notify()
+			return true, r.st.MarkDropped(ctx, row.ID, rc.TxHash, rc.GasUsed, rc.BlockNumber.Uint64())
 		}
 		return true, r.finalize(ctx, row, rc)
 	}
@@ -431,40 +476,70 @@ func (r *Relayer) watch(ctx context.Context, row store.RelayTx) (bool, error) {
 	if err := cur.UnmarshalBinary(row.RawTx); err != nil {
 		return false, fmt.Errorf("decode stored tx: %w", err)
 	}
+	starved := strings.HasPrefix(row.ErrorDetail, detailInsufficient)
 	timedOut := row.SentAt != nil && r.opts.Now().Sub(*row.SentAt) >= r.opts.ReceiptTimeout
 	if !timedOut {
-		if _, _, err := r.c.Eth.TransactionByHash(ctx, cur.Hash()); errors.Is(err, ethereum.NotFound) {
-			r.log.Warn("node does not know sent tx, rebroadcasting", "id", row.ID, "hash", cur.Hash())
-			r.broadcast(ctx, row.ID, &cur)
+		if !starved {
+			if _, _, err := r.c.Eth.TransactionByHash(ctx, cur.Hash()); errors.Is(err, ethereum.NotFound) {
+				r.log.Warn("node does not know sent tx, rebroadcasting", "id", row.ID, "hash", cur.Hash())
+				r.broadcast(ctx, row.ID, &cur)
+			}
 		}
 		return false, nil
 	}
+	if !head {
+		return false, nil
+	}
+	if starved {
+		// Out of gas money is not the transaction's fault: retry the same tx
+		// once per ReceiptTimeout, without counting resends or cancelling.
+		if err := r.st.TouchSent(ctx, row.ID, r.opts.Now(), ""); err != nil {
+			return false, err
+		}
+		r.broadcast(ctx, row.ID, &cur)
+		return false, nil
+	}
 
-	if row.Resends >= r.opts.MaxResends {
-		r.log.Error("ALERT relay tx dropped after resends; its nonce is now a gap that blocks later nonces",
-			"id", row.ID, "nonce", *row.Nonce, "resends", row.Resends, "last_hash", cur.Hash())
-		err := r.st.MarkTerminal(ctx, row.ID, StatusDropped, "",
-			fmt.Sprintf("no receipt after %d resends", row.Resends))
-		r.notify()
-		return true, err
+	signer := types.LatestSignerForChainID(cur.ChainId())
+	cancelling := row.CancelStart != nil
+	var next *types.Transaction
+	if cancelling || row.Resends >= r.opts.MaxResends {
+		to := r.addr
+		next, err = types.SignNewTx(r.key, signer, &types.DynamicFeeTx{
+			ChainID: cur.ChainId(), Nonce: cur.Nonce(), GasTipCap: bump(cur.GasTipCap()), GasFeeCap: bump(cur.GasFeeCap()),
+			Gas: cancelGas, To: &to,
+		})
+	} else {
+		next, err = types.SignNewTx(r.key, signer, &types.DynamicFeeTx{
+			ChainID: cur.ChainId(), Nonce: cur.Nonce(), GasTipCap: bump(cur.GasTipCap()), GasFeeCap: bump(cur.GasFeeCap()),
+			Gas: cur.Gas(), To: cur.To(), Data: cur.Data(),
+		})
 	}
-	repl, err := types.SignNewTx(r.key, types.LatestSignerForChainID(cur.ChainId()), &types.DynamicFeeTx{
-		ChainID: cur.ChainId(), Nonce: cur.Nonce(), GasTipCap: bump(cur.GasTipCap()), GasFeeCap: bump(cur.GasFeeCap()),
-		Gas: cur.Gas(), To: cur.To(), Data: cur.Data(),
-	})
 	if err != nil {
 		return false, err
 	}
-	raw, err := repl.MarshalBinary()
+	raw, err := next.MarshalBinary()
 	if err != nil {
 		return false, err
 	}
-	if err := r.st.ReplaceSent(ctx, row.ID, store.SignedTx{Hash: repl.Hash(), Raw: raw}, row.Resends+1, r.opts.Now()); err != nil {
+	signed := store.SignedTx{Hash: next.Hash(), Raw: raw}
+	switch {
+	case cancelling:
+		err = r.st.ReplaceSent(ctx, row.ID, signed, row.Resends+1, r.opts.Now())
+		r.log.Warn("cancel not mined in time, bumping fees", "id", row.ID, "nonce", *row.Nonce, "hash", next.Hash())
+	case row.Resends >= r.opts.MaxResends:
+		err = r.st.StartCancel(ctx, row.ID, signed, r.opts.Now())
+		r.log.Error("ALERT no receipt after all resends; cancelling nonce so the queue does not stall",
+			"id", row.ID, "nonce", *row.Nonce, "resends", row.Resends, "cancel_hash", next.Hash())
+	default:
+		err = r.st.ReplaceSent(ctx, row.ID, signed, row.Resends+1, r.opts.Now())
+		r.log.Warn("no receipt in time, resending with higher fees",
+			"id", row.ID, "nonce", *row.Nonce, "attempt", row.Resends+1, "hash", next.Hash())
+	}
+	if err != nil {
 		return false, err
 	}
-	r.log.Warn("no receipt in time, resending with higher fees",
-		"id", row.ID, "nonce", *row.Nonce, "attempt", row.Resends+1, "hash", repl.Hash())
-	r.broadcast(ctx, row.ID, repl)
+	r.broadcast(ctx, row.ID, next)
 	return true, nil
 }
 
@@ -506,5 +581,3 @@ func revertData(err error) ([]byte, bool) {
 	}
 	return nil, false
 }
-
-func isNoRows(err error) bool { return errors.Is(err, pgx.ErrNoRows) }
