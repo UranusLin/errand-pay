@@ -68,7 +68,7 @@ func awaitingInfo(t *testing.T, s *agent.Store, v *agent.KeyVault, owner common.
 	}
 	chain := randHash(t)
 	err = s.MarkAwaitingSignature(context.Background(), id, agent.Awaiting{
-		ChainTaskID: chain, Intent: json.RawMessage(`{"i":1}`), IntentHash: common.Hash{9},
+		Constraints: json.RawMessage(`{"confirmed":1}`), ChainTaskID: chain, Intent: json.RawMessage(`{"i":1}`), IntentHash: common.Hash{9},
 		SessionAddress: addr, SessionKeyEnc: enc, ExpiresAt: time.Now().Add(time.Hour),
 	})
 	if err != nil {
@@ -124,7 +124,7 @@ func TestStore_lifecycleAndReads(t *testing.T) {
 		t.Fatalf("%+v", task)
 	}
 	// Not allowed once running.
-	if err := s.MarkAwaitingSignature(ctx, id, agent.Awaiting{ChainTaskID: a.Chain, SessionAddress: a.Addr, SessionKeyEnc: enc}); !errors.Is(err, agent.ErrBadTransition) {
+	if err := s.MarkAwaitingSignature(ctx, id, agent.Awaiting{Constraints: json.RawMessage(`{}`), ChainTaskID: a.Chain, SessionAddress: a.Addr, SessionKeyEnc: enc}); !errors.Is(err, agent.ErrBadTransition) {
 		t.Fatalf("err = %v", err)
 	}
 	if err := s.MarkRunning(ctx, id, a.Chain, a.Addr); !errors.Is(err, agent.ErrBadTransition) {
@@ -148,12 +148,15 @@ func TestStore_reconfirmReplacesKeyAndMarkRunningChecksIt(t *testing.T) {
 	// Re-confirm: new key and address, same chain id.
 	addr2, enc2, _ := v.Generate(a.ID)
 	if err := s.MarkAwaitingSignature(ctx, a.ID, agent.Awaiting{
-		ChainTaskID: a.Chain, Intent: json.RawMessage(`{}`),
+		Constraints: json.RawMessage(`{"confirmed":2}`), ChainTaskID: a.Chain, Intent: json.RawMessage(`{}`),
 		SessionAddress: addr2, SessionKeyEnc: enc2, ExpiresAt: time.Now().Add(time.Hour),
 	}); err != nil {
 		t.Fatalf("re-confirm: %v", err)
 	}
 	task, _ := s.TaskByID(ctx, ownerA, a.ID)
+	if string(task.Constraints) != `{"confirmed": 2}` { // jsonb normalises spacing
+		t.Fatalf("constraints not overwritten: %s", task.Constraints)
+	}
 	if task.SessionAddress == nil || *task.SessionAddress != addr2 {
 		t.Fatalf("stored address %v, want %s", task.SessionAddress, addr2)
 	}
@@ -180,11 +183,13 @@ func TestStore_markAwaitingSignatureValidates(t *testing.T) {
 	s, v, ctx := newStore(t), newVault(t), context.Background()
 	id := draft(t, s, ownerA)
 	addr, enc, _ := v.Generate(id)
-	good := agent.Awaiting{ChainTaskID: randHash(t), SessionAddress: addr, SessionKeyEnc: enc}
+	good := agent.Awaiting{Constraints: json.RawMessage(`{}`), ChainTaskID: randHash(t), SessionAddress: addr, SessionKeyEnc: enc}
 	for name, mut := range map[string]func(*agent.Awaiting){
-		"empty key":  func(a *agent.Awaiting) { a.SessionKeyEnc = nil },
-		"zero addr":  func(a *agent.Awaiting) { a.SessionAddress = common.Address{} },
-		"zero chain": func(a *agent.Awaiting) { a.ChainTaskID = common.Hash{} },
+		"empty key":         func(a *agent.Awaiting) { a.SessionKeyEnc = nil },
+		"no constraints":    func(a *agent.Awaiting) { a.Constraints = nil },
+		"array constraints": func(a *agent.Awaiting) { a.Constraints = json.RawMessage(`[]`) },
+		"zero addr":         func(a *agent.Awaiting) { a.SessionAddress = common.Address{} },
+		"zero chain":        func(a *agent.Awaiting) { a.ChainTaskID = common.Hash{} },
 	} {
 		bad := good
 		mut(&bad)

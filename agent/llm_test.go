@@ -37,7 +37,6 @@ func TestAnthropicModel_mapsRequestAndResponse(t *testing.T) {
 		b, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(b, &body)
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(toolUseReply))
 	}))
 	defer srv.Close()
@@ -180,5 +179,47 @@ func TestAnthropicModel_contextCancelStopsRetries(t *testing.T) {
 	cancel()
 	if _, err := agent.NewAnthropicModel("k", "m", agent.WithBaseURL(srv.URL)).Complete(ctx, apiReq()); err == nil {
 		t.Fatal("expected an error")
+	}
+}
+
+func TestAnthropicModel_thinkingBlocksRoundTripVerbatim(t *testing.T) {
+	const reply = `{"id":"msg_2","type":"message","role":"assistant","model":"claude-sonnet-5-5",
+"content":[{"type":"thinking","thinking":"hmm","signature":"sig-abc"},{"type":"redacted_thinking","data":"ENC=="},
+{"type":"tool_use","id":"toolu_1","name":"search","input":{"q":"x"}}],
+"stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}`
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		bodies = append(bodies, m)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(reply))
+	}))
+	defer srv.Close()
+	m := agent.NewAnthropicModel("k", "m", agent.WithBaseURL(srv.URL))
+	first := agent.ModelRequest{Messages: []agent.Message{{Role: "user", Content: []agent.Block{{Type: "text", Text: "go"}}}}}
+	resp, err := m.Complete(context.Background(), first)
+	if err != nil || len(resp.Content) != 3 || resp.Content[0].Type != "thinking" || resp.Content[1].Type != "redacted_thinking" {
+		t.Fatalf("resp %+v err %v", resp, err)
+	}
+	if !strings.Contains(string(resp.Content[0].Raw), "sig-abc") {
+		t.Fatalf("raw = %s", resp.Content[0].Raw)
+	}
+	second := agent.ModelRequest{Messages: append(first.Messages,
+		agent.Message{Role: "assistant", Content: resp.Content},
+		agent.Message{Role: "user", Content: []agent.Block{{Type: "tool_result", ToolUseID: "toolu_1", Text: "ok"}}})}
+	if _, err := m.Complete(context.Background(), second); err != nil {
+		t.Fatal(err)
+	}
+	sent := bodies[1]["messages"].([]any)[1].(map[string]any)["content"].([]any)
+	th, rd, tu := sent[0].(map[string]any), sent[1].(map[string]any), sent[2].(map[string]any)
+	if th["type"] != "thinking" || th["thinking"] != "hmm" || th["signature"] != "sig-abc" ||
+		rd["type"] != "redacted_thinking" || rd["data"] != "ENC==" || tu["type"] != "tool_use" {
+		t.Fatalf("assistant turn not replayed verbatim and in order: %v", sent)
+	}
+	bad := agent.ModelRequest{Messages: []agent.Message{{Role: "assistant", Content: []agent.Block{{Type: "thinking", Raw: json.RawMessage(`{}`)}}}}}
+	if _, err := m.Complete(context.Background(), bad); err == nil {
+		t.Fatal("a thinking block without signature must be rejected locally")
 	}
 }

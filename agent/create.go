@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"math/big"
 	"reflect"
+	"slices"
 	"strconv"
 	"time"
 
@@ -22,8 +24,11 @@ import (
 
 // Confirm input limits.
 const (
-	MinExpiryMinutes = 5
+	MinExpiryMinutes = 15
 	MaxExpiryMinutes = 120
+	// minReuseLife is the least remaining life an identical re-confirm needs;
+	// below it the owner is asked for a fresh task (the owner-op deadline alone is 10 minutes).
+	minReuseLife     = 3 * time.Minute
 	MaxTaskMerchants = 8
 )
 
@@ -34,7 +39,7 @@ type ConfirmInput struct {
 	BudgetUSD         string               `json:"budgetUsd"`
 	MaxPerPurchaseUSD string               `json:"maxPerPurchaseUsd"`
 	Merchants         []common.Address     `json:"merchants"`
-	ExpiryMinutes     int                  `json:"expiryMinutes"` // 5..120
+	ExpiryMinutes     int                  `json:"expiryMinutes"` // 15..120
 	// AllowBlockedDemo lets the request include merchants that are not on the
 	// vault allowlist (the blocked-attempt demo; the UI labels it).
 	AllowBlockedDemo bool `json:"allowBlockedDemo"`
@@ -121,8 +126,8 @@ func fieldsOf(in eip712.Intent) IntentFields {
 // expiry. A repeated confirm with different input rebuilds the intent and
 // rotates the session key (and the task id): nothing was signed on chain yet,
 // so the old ciphertext is simply replaced. An identical re-confirm whose
-// intent has already expired fails with ErrIntentExpired instead of silently
-// rotating; change the input (for example the expiry) to start over.
+// intent has expired or has less than 3 minutes left fails with ErrIntentExpired
+// instead of silently rotating (a task that would lapse mid-run is not worth signing); change the input (for example the expiry) to start over.
 func (s *Service) Confirm(ctx context.Context, owner common.Address, id uuid.UUID, in ConfirmInput) (PreparedCreate, error) {
 	task, err := s.d.Tasks.TaskByID(ctx, owner, id)
 	if err != nil {
@@ -136,6 +141,7 @@ func (s *Service) Confirm(ctx context.Context, owner common.Address, id uuid.UUI
 	if verr != nil {
 		return PreparedCreate{}, verr
 	}
+	in = canonicalInput(in) // stored form; also what an identical re-confirm is compared on
 	vault, deployed, err := s.d.Chain.VaultOf(ctx, owner)
 	if err != nil {
 		return PreparedCreate{}, fmt.Errorf("agent: resolve vault: %w", err)
@@ -180,8 +186,12 @@ func (s *Service) Confirm(ctx context.Context, owner common.Address, id uuid.UUI
 	if err != nil {
 		return PreparedCreate{}, err
 	}
+	canon, err := in.Constraints.CanonicalJSON()
+	if err != nil {
+		return PreparedCreate{}, fmt.Errorf("agent: canonical constraints: %w", err)
+	}
 	if err := s.d.Tasks.MarkAwaitingSignature(ctx, id, Awaiting{
-		ChainTaskID: tid, Intent: rec, IntentHash: hash, SessionAddress: addr, SessionKeyEnc: enc,
+		Constraints: canon, ChainTaskID: tid, Intent: rec, IntentHash: hash, SessionAddress: addr, SessionKeyEnc: enc,
 		ExpiresAt: time.Unix(int64(expiry), 0),
 	}); err != nil {
 		return PreparedCreate{}, err
@@ -214,7 +224,7 @@ func (s *Service) reuse(ctx context.Context, owner common.Address, task Task, in
 		task.SessionAddress == nil || *task.SessionAddress != intent.SessionKey {
 		return PreparedCreate{}, false, nil // inconsistent record: rebuild
 	}
-	if intent.Expiry <= uint64(now.Unix()) {
+	if intent.Expiry < uint64(now.Add(minReuseLife).Unix()) {
 		return PreparedCreate{}, false, ErrIntentExpired
 	}
 	data, err := vaultops.CreateTask(intent)
@@ -239,6 +249,20 @@ func (s *Service) prepare(ctx context.Context, owner common.Address, intent eip7
 	return PreparedCreate{
 		TaskID: intent.TaskID, SessionKey: intent.SessionKey, Intent: intent, IntentHash: hash, Prepared: prepared,
 	}, nil
+}
+
+// canonicalInput puts the input in the form that is stored and compared:
+// normalised constraints, amounts as canonical cents ("300" -> "300.00") and
+// merchants sorted. Call it only on input validateInput accepted.
+func canonicalInput(in ConfirmInput) ConfirmInput {
+	in.Constraints = commerce.NormalizeConstraints(in.Constraints)
+	b, _ := parseCents(in.BudgetUSD)
+	m, _ := parseCents(in.MaxPerPurchaseUSD)
+	in.BudgetUSD = fmt.Sprintf("%d.%02d", b/100, b%100)
+	in.MaxPerPurchaseUSD = fmt.Sprintf("%d.%02d", m/100, m%100)
+	in.Merchants = slices.Clone(in.Merchants)
+	slices.SortFunc(in.Merchants, func(a, b common.Address) int { return bytes.Compare(a[:], b[:]) })
+	return in
 }
 
 // validateInput checks everything that needs no I/O and converts the amounts.

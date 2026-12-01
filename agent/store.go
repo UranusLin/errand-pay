@@ -75,11 +75,14 @@ var (
 // Task is an agent task row. It deliberately has no field for the encrypted
 // session key; use Store.SessionKeyEnc for that.
 type Task struct {
-	ID             uuid.UUID       `json:"id"`
-	Owner          common.Address  `json:"owner"`
-	Vault          common.Address  `json:"vault"`
-	ChainTaskID    *common.Hash    `json:"chainTaskId,omitempty"`
-	Prompt         string          `json:"prompt"`
+	ID          uuid.UUID      `json:"id"`
+	Owner       common.Address `json:"owner"`
+	Vault       common.Address `json:"vault"`
+	ChainTaskID *common.Hash   `json:"chainTaskId,omitempty"`
+	Prompt      string         `json:"prompt"`
+	// Constraints is the model's unreviewed draft while the task is draft; from
+	// awaiting_signature on it is the owner-confirmed value (canonical JSON whose
+	// keccak256 is the intent's constraintsHash).
 	Constraints    json.RawMessage `json:"constraints"`
 	Intent         json.RawMessage `json:"intent,omitempty"`
 	IntentHash     *common.Hash    `json:"intentHash,omitempty"`
@@ -116,6 +119,10 @@ type Quote struct {
 
 // Awaiting carries what MarkAwaitingSignature records once the intent is built.
 type Awaiting struct {
+	// Constraints is the owner-confirmed constraints JSON (commerce canonical
+	// form). It overwrites agent_tasks.constraints, so that column always
+	// agrees with the constraintsHash inside the intent the owner signs.
+	Constraints    json.RawMessage
 	ChainTaskID    common.Hash
 	Intent         json.RawMessage
 	IntentHash     common.Hash
@@ -183,7 +190,8 @@ func (s *Store) CreateDraft(ctx context.Context, owner, vault common.Address, pr
 // MarkAwaitingSignature records the built intent and the encrypted session key.
 // It is allowed from draft and as a re-confirm of awaiting_signature.
 //
-// It rejects (ErrInvalid) an empty ciphertext, a zero session address and a zero
+// It also overwrites the task's constraints with the confirmed ones. It rejects
+// (ErrInvalid) missing constraints, an empty ciphertext, a zero session address and a zero
 // chain task id.
 func (s *Store) MarkAwaitingSignature(ctx context.Context, id uuid.UUID, a Awaiting) error {
 	switch {
@@ -193,6 +201,8 @@ func (s *Store) MarkAwaitingSignature(ctx context.Context, id uuid.UUID, a Await
 		return fmt.Errorf("%w: zero session address", ErrInvalid)
 	case a.ChainTaskID == (common.Hash{}):
 		return fmt.Errorf("%w: zero chain task id", ErrInvalid)
+	case !json.Valid(a.Constraints) || a.Constraints[0] != '{':
+		return fmt.Errorf("%w: confirmed constraints must be a JSON object", ErrInvalid)
 	}
 	var intent any
 	if len(a.Intent) > 0 {
@@ -203,9 +213,9 @@ func (s *Store) MarkAwaitingSignature(ctx context.Context, id uuid.UUID, a Await
 		expires = a.ExpiresAt
 	}
 	tag, err := s.db.Pool().Exec(ctx, `UPDATE agent_tasks SET status = 'awaiting_signature', task_id = $2, intent = $3,
-		intent_hash = $4, session_address = $5, session_key_enc = $6, expires_at = $7, updated_at = now()
+		intent_hash = $4, session_address = $5, session_key_enc = $6, expires_at = $7, constraints = $8, updated_at = now()
 		WHERE id = $1 AND status IN ('draft', 'awaiting_signature')`,
-		id, a.ChainTaskID.Bytes(), intent, a.IntentHash.Bytes(), a.SessionAddress.Bytes(), a.SessionKeyEnc, expires)
+		id, a.ChainTaskID.Bytes(), intent, a.IntentHash.Bytes(), a.SessionAddress.Bytes(), a.SessionKeyEnc, expires, []byte(a.Constraints))
 	if isUnique(err) {
 		return ErrChainTaskIDInUse
 	}

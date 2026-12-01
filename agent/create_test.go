@@ -184,7 +184,7 @@ func TestConfirm_validation(t *testing.T) {
 		"budget over cap":      {mut(func(i *agent.ConfirmInput) { i.BudgetUSD = "100000.01" }), "budgetUsd"},
 		"budget float exp":     {mut(func(i *agent.ConfirmInput) { i.BudgetUSD = "3e2" }), "budgetUsd"},
 		"maxPer empty":         {mut(func(i *agent.ConfirmInput) { i.MaxPerPurchaseUSD = "" }), "maxPerPurchaseUsd"},
-		"expiry 4":             {mut(func(i *agent.ConfirmInput) { i.ExpiryMinutes = 4 }), "expiryMinutes"},
+		"expiry 14":            {mut(func(i *agent.ConfirmInput) { i.ExpiryMinutes = 14 }), "expiryMinutes"},
 		"expiry 121":           {mut(func(i *agent.ConfirmInput) { i.ExpiryMinutes = 121 }), "expiryMinutes"},
 		"no merchants":         {mut(func(i *agent.ConfirmInput) { i.Merchants = nil }), "merchants"},
 		"nine merchants":       {mut(func(i *agent.ConfirmInput) { i.Merchants = make([]common.Address, 9) }), "merchants"},
@@ -312,6 +312,15 @@ func TestConfirm_identicalButExpiredIsATypedError(t *testing.T) {
 	if _, err := h.svc.Confirm(context.Background(), h.owner, id, goodInput()); !errors.Is(err, agent.ErrIntentExpired) {
 		t.Fatalf("err = %v", err)
 	}
+	h.setNow(fixedNow.Add(27*time.Minute + time.Second)) // under 3 minutes of life left
+	if _, err := h.svc.Confirm(context.Background(), h.owner, id, goodInput()); !errors.Is(err, agent.ErrIntentExpired) {
+		t.Fatalf("near expiry: %v", err)
+	}
+	h.setNow(fixedNow.Add(27 * time.Minute)) // exactly 3 minutes left is still reusable
+	if _, err := h.svc.Confirm(context.Background(), h.owner, id, goodInput()); err != nil {
+		t.Fatalf("3 minutes left: %v", err)
+	}
+	h.setNow(fixedNow.Add(31 * time.Minute))
 	in := goodInput()
 	in.ExpiryMinutes = 45 // changing the input starts over
 	if _, err := h.svc.Confirm(context.Background(), h.owner, id, in); err != nil {
@@ -340,7 +349,7 @@ func TestConfirm_concurrentConfirmIsAConflict(t *testing.T) {
 		d.Tasks = racer{Tasks: d.Tasks, after: func() {
 			addr, enc, _ := hh.keys.Generate(id)
 			_ = hh.store.MarkAwaitingSignature(context.Background(), id, agent.Awaiting{
-				ChainTaskID: common.Hash{7}, Intent: json.RawMessage(`{}`), IntentHash: common.Hash{8},
+				Constraints: json.RawMessage(`{}`), ChainTaskID: common.Hash{7}, Intent: json.RawMessage(`{}`), IntentHash: common.Hash{8},
 				SessionAddress: addr, SessionKeyEnc: enc, ExpiresAt: fixedNow.Add(time.Hour),
 			})
 		}}
@@ -348,5 +357,102 @@ func TestConfirm_concurrentConfirmIsAConflict(t *testing.T) {
 	id = draftID(t, h)
 	if _, err := h.svc.Confirm(context.Background(), h.owner, id, goodInput()); !errors.Is(err, agent.ErrConflict) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func storedHash(t *testing.T, h *harness, id uuid.UUID) (stored, inIntent common.Hash) {
+	t.Helper()
+	task, err := h.store.TaskByID(context.Background(), h.owner, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := commerce.ParseConstraints(task.Constraints)
+	if err != nil {
+		t.Fatalf("stored constraints %s: %v", task.Constraints, err)
+	}
+	rec, err := agent.ParseIntentRecord(task.Intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.Hash(), rec.Intent.ConstraintsHash
+}
+
+func TestConfirm_storedConstraintsAreTheConfirmedOnes(t *testing.T) {
+	h := newHarness(t, agent.NewScriptedModel())
+	id, err := h.store.CreateDraft(context.Background(), h.owner, vaultA, sentence,
+		json.RawMessage(`{"constraints":{"origin":"SFO"},"budgetUsd":"1"}`)) // the model's unreviewed draft
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := goodInput()
+	in.Constraints.Origin = " tpe "
+	pc, err := h.svc.Confirm(context.Background(), h.owner, id, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, inIntent := storedHash(t, h, id)
+	if got != inIntent || got != pc.Intent.ConstraintsHash || got != goodInput().Constraints.Hash() {
+		t.Fatalf("column hash %s, intent record %s, returned %s", got, inIntent, pc.Intent.ConstraintsHash)
+	}
+	in2 := goodInput()
+	in2.Constraints.Destination, in2.Constraints.Note = "KIX", "window seat"
+	pc2, err := h.svc.Confirm(context.Background(), h.owner, id, in2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, inIntent = storedHash(t, h, id)
+	if got != inIntent || got != pc2.Intent.ConstraintsHash || got == pc.Intent.ConstraintsHash {
+		t.Fatalf("after re-confirm: column %s, intent %s, returned %s", got, inIntent, pc2.Intent.ConstraintsHash)
+	}
+}
+
+func TestConfirm_cosmeticResubmissionKeepsKey(t *testing.T) {
+	h, id := confirmH(t)
+	in := goodInput()
+	in.Merchants = []common.Address{merchB, merchA}
+	in.AllowBlockedDemo = true
+	first, err := h.svc.Confirm(context.Background(), h.owner, id, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cosmetic := in
+	cosmetic.BudgetUSD, cosmetic.MaxPerPurchaseUSD = "300", "150.0"
+	cosmetic.Merchants = []common.Address{merchA, merchB}
+	cosmetic.Constraints.Cabin, cosmetic.Constraints.Origin = "ECONOMY", " tpe"
+	second, err := h.svc.Confirm(context.Background(), h.owner, id, cosmetic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.SessionKey != first.SessionKey || second.TaskID != first.TaskID || second.IntentHash != first.IntentHash {
+		t.Fatal("cosmetic re-submission must not rotate the key")
+	}
+	changed := cosmetic
+	changed.MaxPerPurchaseUSD = "149.99"
+	third, err := h.svc.Confirm(context.Background(), h.owner, id, changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third.SessionKey == first.SessionKey {
+		t.Fatal("a real change must rotate the key")
+	}
+}
+
+func TestConfirm_prepareFailureThenIdenticalRetryRecovers(t *testing.T) {
+	h, id := confirmH(t)
+	h.ops.fail = errors.New("rpc down")
+	if _, err := h.svc.Confirm(context.Background(), h.owner, id, goodInput()); err == nil {
+		t.Fatal("expected the prepare error")
+	}
+	task, _ := h.store.TaskByID(context.Background(), h.owner, id)
+	if task.Status != agent.StatusAwaitingSignature || task.SessionAddress == nil {
+		t.Fatalf("intent should be stored already: %+v", task)
+	}
+	h.ops.fail = nil
+	pc, err := h.svc.Confirm(context.Background(), h.owner, id, goodInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pc.SessionKey != *task.SessionAddress || pc.TaskID != *task.ChainTaskID || pc.IntentHash != *task.IntentHash {
+		t.Fatal("retry must return the stored intent and key")
 	}
 }

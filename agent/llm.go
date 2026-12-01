@@ -21,15 +21,19 @@ type Message struct {
 
 // Block is one content block: text, a tool call or a tool result.
 //
-// The seam does not carry thinking blocks yet; a multi-turn tool loop that
-// replays assistant turns on a thinking-by-default model needs that (Task 6).
+// Thinking blocks ("thinking", "redacted_thinking") are opaque: Raw holds the
+// block exactly as the API returned it and must be passed back unmodified, in
+// order, in the assistant turn of a multi-turn tool loop (a modified block is
+// a 400). Raw is never logged and must never be put in step payloads or the
+// store; keep it in the in-memory conversation only.
 type Block struct {
-	Type      string // "text" | "tool_use" | "tool_result"
+	Type      string // "text" | "tool_use" | "tool_result" | "thinking" | "redacted_thinking"
 	Text      string
 	ToolUseID string
 	ToolName  string
 	Input     json.RawMessage
 	IsError   bool
+	Raw       json.RawMessage // thinking / redacted_thinking only
 }
 
 // ToolDef describes a tool the model may call.
@@ -141,6 +145,8 @@ func (m *anthropicModel) Complete(ctx context.Context, req ModelRequest) (ModelR
 			out.Content = append(out.Content, Block{Type: "text", Text: b.Text})
 		case "tool_use":
 			out.Content = append(out.Content, Block{Type: "tool_use", ToolUseID: b.ID, ToolName: b.Name, Input: b.Input})
+		case "thinking", "redacted_thinking":
+			out.Content = append(out.Content, Block{Type: b.Type, Raw: json.RawMessage(b.RawJSON())})
 		}
 	}
 	return out, nil
@@ -173,6 +179,18 @@ func (m *anthropicModel) params(req ModelRequest) (anthropic.MessageNewParams, e
 				blocks = append(blocks, anthropic.NewToolUseBlock(b.ToolUseID, in, b.ToolName))
 			case "tool_result":
 				blocks = append(blocks, anthropic.NewToolResultBlock(b.ToolUseID, b.Text, b.IsError))
+			case "thinking":
+				var tb anthropic.ThinkingBlockParam
+				if err := json.Unmarshal(b.Raw, &tb); err != nil || tb.Signature == "" {
+					return p, errors.New("agent: malformed thinking block")
+				}
+				blocks = append(blocks, anthropic.ContentBlockParamUnion{OfThinking: &tb})
+			case "redacted_thinking":
+				var rb anthropic.RedactedThinkingBlockParam
+				if err := json.Unmarshal(b.Raw, &rb); err != nil || rb.Data == "" {
+					return p, errors.New("agent: malformed redacted thinking block")
+				}
+				blocks = append(blocks, anthropic.ContentBlockParamUnion{OfRedactedThinking: &rb})
 			default:
 				return p, fmt.Errorf("agent: unknown block type %q", b.Type)
 			}

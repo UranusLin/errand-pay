@@ -39,6 +39,7 @@ func (f fakePayees) ListPayees(context.Context, common.Address) ([]store.Payee, 
 }
 
 type fakeOps struct {
+	fail  error
 	mu    sync.Mutex
 	n     int64
 	datas [][]byte
@@ -47,6 +48,9 @@ type fakeOps struct {
 func (f *fakeOps) PrepareOwnerOp(_ context.Context, _ common.Address, data []byte) (json.RawMessage, *big.Int, uint64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.fail != nil {
+		return nil, nil, 0, f.fail
+	}
 	f.n++
 	f.datas = append(f.datas, data)
 	return json.RawMessage(`{"primaryType":"OwnerOp"}`), big.NewInt(1000 + f.n), uint64(fixedNow.Unix()) + 600, nil

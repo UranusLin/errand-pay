@@ -26,6 +26,9 @@ type MerchantInfo struct {
 	BaseURL     string         `json:"baseUrl"`
 	Rate        string         `json:"rate"`
 	Allowlisted bool           `json:"allowlisted"`
+	// RateMismatch is set by the service when Rate differs from the demo rate
+	// used for the budget conversion.
+	RateMismatch bool `json:"rateMismatch,omitempty"`
 }
 
 // MerchantDirectory lists the merchants currently offered. Failures of single

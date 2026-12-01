@@ -104,6 +104,8 @@ func (s *Service) DraftIntent(ctx context.Context, owner common.Address, prompt 
 	if err := ValidatePrompt(prompt); err != nil {
 		return uuid.Nil, Draft{}, err
 	}
+	// Only the (counterfactual) vault address is needed to draft; whether it is
+	// deployed matters at Confirm, so the owner can review a draft first.
 	vault, _, err := s.d.Chain.VaultOf(ctx, owner)
 	if err != nil {
 		return uuid.Nil, Draft{}, fmt.Errorf("agent: resolve vault: %w", err)
@@ -124,6 +126,10 @@ func (s *Service) DraftIntent(ctx context.Context, owner common.Address, prompt 
 	}
 	for i := range merchants {
 		merchants[i].Allowlisted = allowed[merchants[i].Address]
+		if !s.sameRate(merchants[i].Rate) {
+			merchants[i].RateMismatch = true
+			warns = append(warns, fmt.Sprintf("merchant %q quotes at a different demo rate; its prices will not match your budget conversion", merchants[i].Name))
+		}
 	}
 	d.Merchants = merchants
 	d.Warnings = append(d.Warnings, warns...)
@@ -154,7 +160,7 @@ func (s *Service) parseWithModel(ctx context.Context, prompt string, now time.Ti
 	today := now.Format("2006-01-02")
 	resp, err := s.d.Model.Complete(ctx, ModelRequest{
 		System:    fmt.Sprintf(draftSystemTemplate, today),
-		Messages:  []Message{{Role: "user", Content: []Block{{Type: "text", Text: "<user_request>\n" + prompt + "\n</user_request>"}}}},
+		Messages:  []Message{{Role: "user", Content: []Block{{Type: "text", Text: "<user_request>\n" + neutralizeDelimiters(prompt) + "\n</user_request>"}}}},
 		Tools:     []ToolDef{{Name: ToolProposeFlight, Description: draftToolDescription, InputSchema: json.RawMessage(DraftToolSchema)}},
 		ForceTool: ToolProposeFlight,
 		MaxTokens: 4096,
@@ -366,4 +372,20 @@ func otherIATA(v string) string {
 		return "YYY"
 	}
 	return "ZZZ"
+}
+
+var delimiterRE = regexp.MustCompile(`(?i)</?\s*user_request\s*>`)
+
+// neutralizeDelimiters replaces the wrapper tags in the user's text so it
+// cannot close the data section early.
+func neutralizeDelimiters(p string) string {
+	return delimiterRE.ReplaceAllString(p, "[tag removed]")
+}
+
+// sameRate reports whether a merchant's advertised rate equals the demo rate
+// (compared by value, so "0.01" == "0.010").
+func (s *Service) sameRate(r string) bool {
+	a, e1 := commerce.ToBaseUnits("1", r)
+	b, e2 := commerce.ToBaseUnits("1", s.d.Rate)
+	return e1 == nil && e2 == nil && a.Cmp(b) == 0
 }
