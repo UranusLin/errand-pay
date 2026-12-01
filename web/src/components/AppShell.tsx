@@ -6,7 +6,8 @@ import { useEffect, useState, type ReactNode } from "react";
 import { useConnection } from "wagmi";
 import { shortAddress } from "@/lib/chain";
 import { useVault } from "@/lib/queries";
-import { useSession, useSignOut } from "@/lib/session";
+import { useSession, useSessionOwner, useSignOut } from "@/lib/session";
+import { signerMismatch } from "@/lib/signer";
 import { ThemeToggle } from "./ThemeToggle";
 import { ConnectButton, NetworkBadge, SignInPanel } from "./wallet";
 import { Wordmark } from "./Wordmark";
@@ -55,7 +56,7 @@ function AddressChip({ address }: { address: string }) {
           /* clipboard blocked */
         }
       }}
-      className="inline-flex min-h-9 items-center gap-2 rounded-md border border-rule bg-sheet px-2.5 hover:border-rule-strong"
+      className="inline-flex min-h-9 items-center gap-2 rounded-md border border-control bg-sheet px-2.5 hover:border-ink-2"
     >
       <span className="num text-xs whitespace-nowrap text-ink">{shortAddress(address)}</span>
       <span aria-live="polite" className="hidden text-xs font-medium text-ink-2 sm:inline">
@@ -66,21 +67,22 @@ function AddressChip({ address }: { address: string }) {
   );
 }
 
-/** Warns (does not block) when the connected wallet is not the vault owner of this session. */
+/**
+ * Shown as soon as the wallet's account differs from the session owner (wagmi follows the
+ * wallet's accountsChanged event). Owner ops refuse to ask the wallet to sign in that state.
+ */
 function OwnerMismatch() {
   const { address } = useConnection();
-  const { data: vault } = useVault();
+  const owner = useSessionOwner();
   const signOut = useSignOut();
-  if (!address || !vault || vault.owner.toLowerCase() === address.toLowerCase()) return null;
+  const message = signerMismatch(address, owner);
+  if (!message) return null;
   return (
-    <div aria-live="polite" className="border-b border-pending/40 bg-pending-soft">
+    <div aria-live="polite" data-testid="owner-mismatch" className="border-b border-pending/40 bg-pending-soft">
       <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-sm sm:px-8">
-        <p>
-          You are signed in as <span className="num">{shortAddress(vault.owner)}</span> but your wallet is on{" "}
-          <span className="num">{shortAddress(address)}</span>. Changes would be signed by the wrong key.
-        </p>
+        <p>{message}</p>
         <button type="button" onClick={() => signOut.mutate()} className="font-semibold underline underline-offset-4">
-          Sign in with this wallet
+          Sign out
         </button>
       </div>
     </div>

@@ -1,6 +1,7 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useVault } from "./queries";
 import { getConnection } from "wagmi/actions";
 import { ApiError, apiFetch } from "./api";
 import { buildSiweMessage } from "./siwe";
@@ -9,6 +10,8 @@ import { wagmiConfig } from "./wagmi";
 
 export type SessionStatus = "signed-in" | "signed-out";
 export const SESSION_KEY = ["session"] as const;
+/** The address the backend verified at sign-in (memory only; the cookie itself is HttpOnly). */
+export const SESSION_OWNER_KEY = ["session-owner"] as const;
 
 /**
  * There is no /me endpoint: the cookie is HttpOnly, so the session is probed with the cheapest
@@ -49,8 +52,9 @@ export function useSignIn() {
         silent401: true,
       });
     },
-    onSuccess: () => {
+    onSuccess: (res) => {
       qc.removeQueries({ predicate: (q) => q.queryKey[0] !== SESSION_KEY[0] });
+      qc.setQueryData(SESSION_OWNER_KEY, res.address);
       qc.setQueryData(SESSION_KEY, "signed-in" satisfies SessionStatus);
     },
   });
@@ -68,4 +72,19 @@ export function useSignOut() {
     },
     onSuccess: () => markSignedOut(qc),
   });
+}
+
+/**
+ * Who this session belongs to: the address returned by sign-in, or after a reload the vault's
+ * owner. Null when unknown (reloaded and no vault yet): then the backend's ErrBadSigner decides.
+ */
+export function useSessionOwner(): string | null {
+  const stored = useQuery({
+    queryKey: SESSION_OWNER_KEY,
+    queryFn: () => null as string | null,
+    enabled: false,
+    staleTime: Infinity,
+  }).data;
+  const vault = useVault().data;
+  return stored ?? vault?.owner ?? null;
 }

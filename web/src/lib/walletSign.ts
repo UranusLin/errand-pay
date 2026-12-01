@@ -4,6 +4,7 @@ import { createWalletClient, custom, type EIP1193Provider, type Hex } from "viem
 import { getConnection } from "wagmi/actions";
 import { CHAIN_ID } from "./chain";
 import { SignError, isUserRejection } from "./ownerOp";
+import { signerMismatch } from "./signer";
 import type { ViemTypedData } from "./typedData";
 import { wagmiConfig } from "./wagmi";
 
@@ -30,8 +31,11 @@ function explain(e: unknown, chainId: number | undefined): never {
   throw e;
 }
 
-export async function signTypedDataWithWallet(td: ViemTypedData): Promise<Hex> {
+/** Refuses to ask the wallet at all when its account is not the session owner. */
+export async function signTypedDataWithWallet(td: ViemTypedData, sessionOwner?: string | null): Promise<Hex> {
   const { account, chainId, wallet } = await client();
+  const mismatch = signerMismatch(account, sessionOwner);
+  if (mismatch) throw new SignError(mismatch);
   try {
     return await wallet.signTypedData({ account, ...td } as Parameters<typeof wallet.signTypedData>[0]);
   } catch (e) {

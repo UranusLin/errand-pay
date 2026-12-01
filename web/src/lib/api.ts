@@ -160,6 +160,9 @@ export function problemMessage(p: ApiProblem): string {
     case "daily-relay-cap":
       return `The demo relayer's daily transaction budget is used up. ${wait}`;
   }
+  if (problemKind(p) === "bad-signer") {
+    return "That signature isn't from the account you signed in with. Switch account in your wallet, or sign out and sign in again.";
+  }
   if (p.reason) return `The contract rejected the operation: ${p.reason}`;
   if (p.errorName) return `The contract rejected the operation: ${p.errorName}`;
   if (p.status === 401) return "Your session ended. Sign in again.";
