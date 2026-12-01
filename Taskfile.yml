@@ -55,6 +55,11 @@ tasks:
     cmds:
       - go test -tags e2e -count=1 -timeout 10m ./e2e/...
 
+  agent:live:
+    desc: Opt-in live LLM check of intent drafting (calls the real Anthropic API, costs a few cents; needs ANTHROPIC_API_KEY and task db:up)
+    cmds:
+      - ERRAND_LIVE_LLM=1 go test -count=1 -run '^TestLive_' -v ./agent/
+
   go:lint:
     desc: golangci-lint and gofumpt (must print nothing)
     cmds:

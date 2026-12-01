@@ -72,6 +72,9 @@ func TestDraft_requestShape(t *testing.T) {
 	if err := json.Unmarshal(r.Tools[0].InputSchema, &schema); err != nil {
 		t.Fatal(err)
 	}
+	if r.Tools[0].Strict {
+		t.Fatal("strict mode made the model drop fields; the tool must not be strict")
+	}
 	if schema["additionalProperties"] != false {
 		t.Fatal("schema must forbid additional properties")
 	}

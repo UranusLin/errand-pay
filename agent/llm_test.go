@@ -64,7 +64,7 @@ func TestAnthropicModel_mapsRequestAndResponse(t *testing.T) {
 	}
 	tool := body["tools"].([]any)[0].(map[string]any)
 	schema := tool["input_schema"].(map[string]any)
-	if tool["name"] != "propose_flight_intent" || tool["strict"] != true || schema["additionalProperties"] != false || schema["type"] != "object" {
+	if tool["name"] != "propose_flight_intent" || tool["strict"] != nil || schema["additionalProperties"] != false || schema["type"] != "object" {
 		t.Fatalf("tool = %v", tool)
 	}
 	if _, ok := schema["properties"].(map[string]any)["missing"]; !ok || len(schema["required"].([]any)) != 1 {
@@ -85,6 +85,25 @@ func TestAnthropicModel_mapsRequestAndResponse(t *testing.T) {
 	tu := resp.Content[1]
 	if tu.Type != "tool_use" || tu.ToolUseID != "toolu_9" || tu.ToolName != "propose_flight_intent" || !strings.Contains(string(tu.Input), `"missing"`) {
 		t.Fatalf("tool_use = %+v", tu)
+	}
+}
+
+func TestAnthropicModel_strictOnlyWhenAskedFor(t *testing.T) {
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(toolUseReply))
+	}))
+	defer srv.Close()
+	req := apiReq()
+	req.Tools[0].Strict = true
+	if _, err := agent.NewAnthropicModel("k", "m", agent.WithBaseURL(srv.URL)).Complete(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if body["tools"].([]any)[0].(map[string]any)["strict"] != true {
+		t.Fatalf("tools = %v", body["tools"])
 	}
 }
 
@@ -158,7 +177,7 @@ func TestAnthropicModel_badRequestNotRetriedAndLoggedWithoutSecrets(t *testing.T
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(400)
-		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"tool_choice: type tool is not supported sk-test-key"}}`))
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"tool_choice: type tool is not supported\u0007\n"}}`))
 	}))
 	defer srv.Close()
 	var logs bytes.Buffer
@@ -167,8 +186,16 @@ func TestAnthropicModel_badRequestNotRetriedAndLoggedWithoutSecrets(t *testing.T
 	if err == nil || calls.Load() != 1 {
 		t.Fatalf("calls %d err %v", calls.Load(), err)
 	}
-	if !strings.Contains(logs.String(), "status=400") || strings.Contains(logs.String(), "sk-test-key") || strings.Contains(err.Error(), "sk-test-key") {
-		t.Fatalf("logs %q err %v", logs.String(), err)
+	if !strings.Contains(logs.String(), "status=400") || !strings.Contains(logs.String(), "invalid_request_error") ||
+		!strings.Contains(logs.String(), "tool_choice: type tool is not supported") {
+		t.Fatalf("logs lack the API error type/message: %q", logs.String())
+	}
+	if want := "anthropic: status 400: invalid_request_error: tool_choice: type tool is not supported"; err.Error() != want {
+		t.Fatalf("err = %q", err)
+	}
+	if strings.Contains(logs.String(), "sk-test-key") || strings.Contains(err.Error(), "sk-test-key") ||
+		strings.Contains(logs.String(), "Bearer") || strings.ContainsAny(err.Error(), "\x07\n") {
+		t.Fatalf("secret or control characters leaked: logs %q err %q", logs.String(), err)
 	}
 }
 
@@ -221,5 +248,19 @@ func TestAnthropicModel_thinkingBlocksRoundTripVerbatim(t *testing.T) {
 	bad := agent.ModelRequest{Messages: []agent.Message{{Role: "assistant", Content: []agent.Block{{Type: "thinking", Raw: json.RawMessage(`{}`)}}}}}
 	if _, err := m.Complete(context.Background(), bad); err == nil {
 		t.Fatal("a thinking block without signature must be rejected locally")
+	}
+}
+
+func TestAnthropicModel_errorMessageIsCappedAndNeverEchoesTheKey(t *testing.T) {
+	long := strings.Repeat("x", 500)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(400)
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"` + long + `"}}`))
+	}))
+	defer srv.Close()
+	_, err := agent.NewAnthropicModel("sk-test-key", "m", agent.WithBaseURL(srv.URL)).Complete(context.Background(), apiReq())
+	if err == nil || len(err.Error()) > 300 || strings.Contains(err.Error(), "sk-test-key") {
+		t.Fatalf("err = %v", err)
 	}
 }

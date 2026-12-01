@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/anthropics/anthropic-sdk-go/v2/option"
@@ -41,6 +43,10 @@ type ToolDef struct {
 	Name        string
 	Description string
 	InputSchema json.RawMessage // JSON schema object
+	// Strict asks the API to enforce the schema exactly (needs
+	// additionalProperties:false). Default false: strict mode made the model
+	// drop fields it was given, and callers validate tool input anyway.
+	Strict bool
 }
 
 // ModelRequest is one model call.
@@ -124,10 +130,12 @@ func (m *anthropicModel) Complete(ctx context.Context, req ModelRequest) (ModelR
 		if errors.As(err, &apierr) {
 			if apierr.StatusCode >= 400 && apierr.StatusCode < 500 && apierr.StatusCode != http.StatusTooManyRequests {
 				// A 4xx other than rate limiting means our request is wrong (schema, params,
-				// model id) or the key is: make that loud. Status and type only.
-				m.log.Error("anthropic request rejected", "status", apierr.StatusCode, "model", m.model)
+				// model id) or the key is: make that loud. Status, error type and a
+				// capped message only; never the request, headers or key.
+				m.log.Warn("anthropic request rejected", "status", apierr.StatusCode, "model", m.model,
+					"type", string(apierr.Type()), "message", sanitizeAPIMessage(apierr.Message))
 			}
-			return ModelResponse{}, fmt.Errorf("anthropic: status %d", apierr.StatusCode)
+			return ModelResponse{}, fmt.Errorf("anthropic: status %d: %s", apierr.StatusCode, errorSummary(apierr))
 		}
 		if ctx.Err() != nil {
 			return ModelResponse{}, ctx.Err()
@@ -250,8 +258,34 @@ func toolParam(t ToolDef) (anthropic.ToolParam, error) {
 	if t.Description != "" {
 		tp.Description = anthropic.String(t.Description)
 	}
-	if ap, ok := in.ExtraFields["additionalProperties"].(bool); ok && !ap {
-		tp.Strict = anthropic.Bool(true) // strict needs additionalProperties:false
+	if t.Strict {
+		tp.Strict = anthropic.Bool(true)
 	}
 	return tp, nil
+}
+
+const maxAPIMessage = 200
+
+// sanitizeAPIMessage strips control characters and caps the length.
+func sanitizeAPIMessage(m string) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range m {
+		if unicode.IsControl(r) {
+			continue
+		}
+		if n++; n > maxAPIMessage {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func errorSummary(e *anthropic.Error) string {
+	t := sanitizeAPIMessage(string(e.Type()))
+	if t == "" {
+		t = "unknown_error"
+	}
+	return t + ": " + sanitizeAPIMessage(e.Message)
 }
