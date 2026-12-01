@@ -390,7 +390,8 @@ func (r *Relayer) step(ctx context.Context) (bool, error) {
 		}
 		progress = progress || changed
 		// A row whose nonce is confirmed on chain (receipt pending) is neither
-		// the head (nothing to escalate) nor a gap. On error consumed is false:
+		// the head (nothing to escalate) nor a gap. consumed is false only when
+		// the confirmed nonce could not be read or has not passed the row's:
 		// the conservative direction.
 		if !consumed {
 			head = false

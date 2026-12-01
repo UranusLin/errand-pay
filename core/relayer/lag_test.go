@@ -537,3 +537,85 @@ func TestLag_noBroadcastWhileReceiptPending(t *testing.T) {
 		t.Fatalf("broadcasts = %d, want %d", got, base)
 	}
 }
+
+// A lagging row (nonce consumed) is not the head: the next row, whose nonce is
+// not confirmed, escalates when its receipt times out.
+func TestLag_laggingRowDoesNotHoldTheHeadSlot(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	rpc := e.eth.Client()
+	node := newLagNode(e.eth)
+	node.hide(0, -1, false)
+	r := e.newRelayer(relayer.Options{Backend: node, ReceiptTimeout: 200 * time.Millisecond})
+	run(t, r)
+	a, err := r.Submit(ctx, e.request("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a's receipt to be hidden", func() bool { return node.hiddenCount(0) > 0 })
+	if err := rpc.Call(nil, "evm_setAutomine", false); err != nil {
+		t.Fatal(err)
+	}
+	b, err := r.Submit(ctx, e.request("b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "b to be resent while a lags", func() bool { return e.status(t, b.ID).Resends >= 1 })
+	if row := e.status(t, a.ID); row.Status != store.StatusSent || row.Resends != 0 {
+		t.Fatalf("a = %s resends %d, want lagging sent row without resends", row.Status, row.Resends)
+	}
+	if err := rpc.Call(nil, "evm_setAutomine", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := rpc.Call(nil, "evm_mine"); err != nil {
+		t.Fatal(err)
+	}
+	node.reveal(0)
+	for _, id := range []uuid.UUID{a.ID, b.ID} {
+		if res := wait(t, r, id); res.Status != relayer.StatusMined {
+			t.Fatalf("%s = %+v, want mined", id, res)
+		}
+	}
+}
+
+// Seeing any hash of the row (here: by hash, while the receipt still lags)
+// resets the unknown streak, so passes on both sides of it do not add up to
+// NonceConsumed.
+func TestLag_seenHashResetsConsumedCount(t *testing.T) {
+	const checks, grace = 3, 30 * time.Second
+	e := setup(t)
+	ctx := context.Background()
+	node := newLagNode(e.eth).gated()
+	node.hide(0, -1, true)
+	clk := newFakeClock()
+	r := e.newRelayer(relayer.Options{Backend: node, Now: clk.Now, ConsumedChecks: checks, ConsumedGrace: grace})
+	run(t, r)
+	sub, err := r.Submit(ctx, e.request("flicker"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := passer{t, node}
+	p.start()
+	eventually(t, "tx to mine", func() bool {
+		n, err := e.eth.NonceAt(ctx, r.Address(), nil)
+		return err == nil && n == 1
+	})
+	for range checks - 1 { // unknown streak of checks-1
+		p.pass()
+	}
+	node.hide(0, -1, false) // one backend knows the tx by hash: streak resets
+	p.pass()
+	node.hide(0, -1, true)
+	clk.Advance(2 * grace)
+	for range checks - 1 { // a new streak, again short of checks
+		p.pass()
+		if row := e.status(t, sub.ID); row.Status != store.StatusSent {
+			t.Fatalf("status %s/%s, want sent (streak must restart after the tx was seen)", row.Status, row.ErrorName)
+		}
+	}
+	node.reveal(0)
+	node.gate <- struct{}{}
+	if res := wait(t, r, sub.ID); res.Status != relayer.StatusMined {
+		t.Fatalf("result = %+v, want mined", res)
+	}
+}
