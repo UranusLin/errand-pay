@@ -92,8 +92,20 @@ type Options struct {
 	// failed with GasLimitTooHigh before a nonce is assigned. 0 selects
 	// DefaultMaxGas; there is no way to run uncapped.
 	MaxGas uint64
-	// Now is the clock used for receipt timeouts (default time.Now).
+	// ConsumedChecks is how many consecutive watch passes must find the row's
+	// nonce confirmed while none of its hashes is known to the node (no receipt,
+	// not found by hash) before the row is failed with NonceConsumed (default 5).
+	ConsumedChecks int
+	// ConsumedGrace is the minimum time between the first such observation and
+	// marking the row NonceConsumed (default 30s). Both conditions must hold.
+	ConsumedGrace time.Duration
+	// Now is the clock used for receipt timeouts and ConsumedGrace (default
+	// time.Now).
 	Now func() time.Time
+	// Backend overrides the chain calls the relayer makes (default: the
+	// chain.Client's ethclient). It exists so tests can inject node behaviour
+	// such as receipt lag.
+	Backend Backend
 	// Logger receives operational logs (default slog.Default()).
 	Logger *slog.Logger
 }
@@ -114,6 +126,12 @@ func (o Options) withDefaults() Options {
 	if o.MaxGas == 0 {
 		o.MaxGas = DefaultMaxGas
 	}
+	if o.ConsumedChecks <= 0 {
+		o.ConsumedChecks = 5
+	}
+	if o.ConsumedGrace <= 0 {
+		o.ConsumedGrace = 30 * time.Second
+	}
 	if o.Now == nil {
 		o.Now = time.Now
 	}
@@ -123,9 +141,24 @@ func (o Options) withDefaults() Options {
 	return o
 }
 
+// Backend is the subset of the node API the relayer uses. *ethclient.Client
+// implements it.
+type Backend interface {
+	ChainID(ctx context.Context) (*big.Int, error)
+	NonceAt(ctx context.Context, account common.Address, blockNumber *big.Int) (uint64, error)
+	PendingNonceAt(ctx context.Context, account common.Address) (uint64, error)
+	HeaderByNumber(ctx context.Context, number *big.Int) (*types.Header, error)
+	SuggestGasTipCap(ctx context.Context) (*big.Int, error)
+	EstimateGas(ctx context.Context, msg ethereum.CallMsg) (uint64, error)
+	CallContract(ctx context.Context, msg ethereum.CallMsg, blockNumber *big.Int) ([]byte, error)
+	SendTransaction(ctx context.Context, tx *types.Transaction) error
+	TransactionReceipt(ctx context.Context, txHash common.Hash) (*types.Receipt, error)
+	TransactionByHash(ctx context.Context, hash common.Hash) (tx *types.Transaction, isPending bool, err error)
+}
+
 // Relayer simulates, queues, signs, sends and watches transactions.
 type Relayer struct {
-	c    *chain.Client
+	eth  Backend
 	st   *store.Store
 	key  *ecdsa.PrivateKey
 	addr common.Address
@@ -134,6 +167,11 @@ type Relayer struct {
 
 	wake chan struct{} // nudges the sender after Submit
 
+	// lag tracks sent rows whose nonce is confirmed on chain but for which no
+	// receipt was found yet (see watchConsumed). Only the Run goroutine touches
+	// it; it is lost on restart, which only restarts the count (safe direction).
+	lag map[uuid.UUID]*lagState
+
 	mu      sync.Mutex
 	changed chan struct{} // closed and replaced whenever a row changes state
 }
@@ -141,13 +179,18 @@ type Relayer struct {
 // New creates a Relayer. key is the gas-paying account; it is never logged.
 func New(c *chain.Client, s *store.Store, key *ecdsa.PrivateKey, opts Options) *Relayer {
 	opts = opts.withDefaults()
+	eth := opts.Backend
+	if eth == nil {
+		eth = c.Eth
+	}
 	return &Relayer{
-		c: c, st: s, key: key,
+		eth: eth, st: s, key: key,
 		addr:    crypto.PubkeyToAddress(key.PublicKey),
 		opts:    opts,
 		log:     opts.Logger.With("component", "relayer", "relayer", crypto.PubkeyToAddress(key.PublicKey).Hex()),
 		wake:    make(chan struct{}, 1),
 		changed: make(chan struct{}),
+		lag:     map[uuid.UUID]*lagState{},
 	}
 }
 
@@ -210,7 +253,7 @@ func (r *Relayer) Submit(ctx context.Context, req Request) (Result, error) {
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return Result{}, fmt.Errorf("lookup in-flight payload: %w", err)
 	}
-	_, err := r.c.Eth.CallContract(ctx, ethereum.CallMsg{From: r.addr, To: &req.To, Data: req.Data}, nil)
+	_, err := r.eth.CallContract(ctx, ethereum.CallMsg{From: r.addr, To: &req.To, Data: req.Data}, nil)
 	if err != nil {
 		data, isRevert := revertData(err)
 		if !isRevert {
@@ -274,7 +317,7 @@ func (r *Relayer) Wait(ctx context.Context, id uuid.UUID) (Result, error) {
 // HTTP API accepts requests, so a key change is judged on the rows left by the
 // previous process only. Calling it again with the same key is harmless.
 func (r *Relayer) Bind(ctx context.Context) error {
-	pending, err := r.c.Eth.PendingNonceAt(ctx, r.addr)
+	pending, err := r.eth.PendingNonceAt(ctx, r.addr)
 	if err != nil {
 		return fmt.Errorf("pending nonce: %w", err)
 	}
@@ -286,7 +329,13 @@ func (r *Relayer) Bind(ctx context.Context) error {
 		r.log.Warn("relayer key changed; next_nonce reset to the new account's pending nonce",
 			"previous", bound.Previous.Hex(), "next_nonce", bound.NextNonce)
 	}
-	r.log.Info("relayer state bound", "next_nonce", bound.NextNonce, "node_pending_nonce", pending)
+	// serve binds before the API starts and Run binds again: log at INFO only
+	// when the binding changed (first bind of the database or key rotation).
+	level := slog.LevelDebug
+	if bound.Previous == nil || *bound.Previous != r.addr {
+		level = slog.LevelInfo
+	}
+	r.log.Log(ctx, level, "relayer state bound", "next_nonce", bound.NextNonce, "node_pending_nonce", pending)
 	return nil
 }
 
@@ -333,14 +382,20 @@ func (r *Relayer) step(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("list sent: %w", err)
 	}
-	cancelling := false
-	for i, row := range sent {
-		cancelling = cancelling || row.CancelStart != nil
-		changed, err := r.watch(ctx, row, i == 0)
+	cancelling, head := false, true
+	for _, row := range sent {
+		changed, consumed, err := r.watch(ctx, row, head)
 		if err != nil {
 			r.log.Warn("watch failed", "id", row.ID, "err", err)
 		}
 		progress = progress || changed
+		// A row whose nonce is confirmed on chain (receipt pending) is neither
+		// the head (nothing to escalate) nor a gap. On error consumed is false:
+		// the conservative direction.
+		if !consumed {
+			head = false
+			cancelling = cancelling || row.CancelStart != nil
+		}
 	}
 	// While a cancel is in flight its nonce is an open gap: hand out no new nonces.
 	for ctx.Err() == nil && !cancelling {
@@ -363,7 +418,7 @@ func (r *Relayer) step(ctx context.Context) (bool, error) {
 func (r *Relayer) send(ctx context.Context, row store.RelayTx) error {
 	to := row.To
 	msg := ethereum.CallMsg{From: r.addr, To: &to, Data: row.Data}
-	est, err := r.c.Eth.EstimateGas(ctx, msg)
+	est, err := r.eth.EstimateGas(ctx, msg)
 	if err != nil {
 		data, isRevert := revertData(err)
 		if !isRevert {
@@ -391,7 +446,7 @@ func (r *Relayer) send(ctx context.Context, row store.RelayTx) error {
 	if err != nil {
 		return err
 	}
-	chainID, err := r.c.Eth.ChainID(ctx)
+	chainID, err := r.eth.ChainID(ctx)
 	if err != nil {
 		return fmt.Errorf("chain id: %w", err)
 	}
@@ -428,7 +483,7 @@ func (r *Relayer) send(ctx context.Context, row store.RelayTx) error {
 // broadcast sends tx; failures other than benign duplicates are recorded in
 // error_detail and retried by watch (the row is already durable as `sent`).
 func (r *Relayer) broadcast(ctx context.Context, id uuid.UUID, tx *types.Transaction) {
-	err := r.c.Eth.SendTransaction(ctx, tx)
+	err := r.eth.SendTransaction(ctx, tx)
 	if err == nil || benignSendError(err) {
 		return
 	}
@@ -459,14 +514,14 @@ func isInsufficientFunds(err error) bool {
 
 // fees returns tip and fee cap: cap = 2*baseFee + tip, tip floored at 1 gwei.
 func (r *Relayer) fees(ctx context.Context) (tip, feeCap *big.Int, err error) {
-	head, err := r.c.Eth.HeaderByNumber(ctx, nil)
+	head, err := r.eth.HeaderByNumber(ctx, nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("latest header: %w", err)
 	}
 	if head.BaseFee == nil {
 		return nil, nil, errors.New("chain does not report a base fee (EIP-1559 required)")
 	}
-	tip, err = r.c.Eth.SuggestGasTipCap(ctx)
+	tip, err = r.eth.SuggestGasTipCap(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("max priority fee: %w", err)
 	}
@@ -483,75 +538,88 @@ func bump(v *big.Int) *big.Int {
 	return out.Add(out, big.NewInt(1))
 }
 
-// watch advances one `sent` row. head is true for the lowest-nonce sent row:
-// only it escalates (resend, cancel), because later nonces cannot mine before
-// it does. It reports whether the row changed state.
+// lagState is the in-memory record of a row whose nonce is confirmed while
+// none of its receipts is visible yet.
+type lagState struct {
+	unknown   int       // consecutive passes on which no hash of the row was known to the node
+	firstSeen time.Time // first pass of the current `unknown` streak
+	logged    bool      // "receipt pending" was logged for this row
+}
+
+// watch advances one `sent` row. head is true for the lowest-nonce sent row
+// whose nonce is not yet confirmed: only it escalates (resend, cancel),
+// because later nonces cannot mine before it does. It reports whether the row
+// changed state and whether its nonce is confirmed consumed on chain.
 //
 // A row only reaches a terminal status once its nonce is consumed on chain.
 // After MaxResends fee bumps without a receipt a cancel transaction (0-value
 // self-transfer, same nonce) is sent, and bumped every ReceiptTimeout; all
 // hashes of the row are watched, whichever mines first decides the outcome:
 // original/replacement -> mined or failed, cancel -> dropped.
-func (r *Relayer) watch(ctx context.Context, row store.RelayTx, head bool) (bool, error) {
+func (r *Relayer) watch(ctx context.Context, row store.RelayTx, head bool) (changed, consumed bool, err error) {
 	if row.Nonce == nil || len(row.Hashes) == 0 {
-		return false, errors.New("sent row without nonce/hash")
+		return false, false, errors.New("sent row without nonce/hash")
 	}
-	// Read the confirmed nonce BEFORE receipts: if it already passed ours, the
-	// receipt lookup below cannot miss our own transaction.
-	confirmed, err := r.c.Eth.NonceAt(ctx, r.addr, nil)
+	// The confirmed nonce is read before the receipts, but a receipt may still
+	// be missing after the nonce passed ours (receipt indexing lag on the node,
+	// or a load-balanced RPC whose backends are out of sync): that case is
+	// handled by watchConsumed and is never terminal by itself.
+	confirmed, err := r.eth.NonceAt(ctx, r.addr, nil)
 	if err != nil {
-		return false, fmt.Errorf("nonce at: %w", err)
+		return false, false, fmt.Errorf("nonce at: %w", err)
 	}
+	consumed = confirmed > *row.Nonce
 	for i := len(row.Hashes) - 1; i >= 0; i-- { // newest first
-		rc, err := r.c.Eth.TransactionReceipt(ctx, row.Hashes[i])
+		rc, err := r.eth.TransactionReceipt(ctx, row.Hashes[i])
 		if errors.Is(err, ethereum.NotFound) {
 			continue
 		}
 		if err != nil {
-			return false, fmt.Errorf("receipt: %w", err)
+			return false, consumed, fmt.Errorf("receipt: %w", err)
 		}
+		delete(r.lag, row.ID)
 		if row.CancelStart != nil && i >= *row.CancelStart {
 			r.log.Error("relay tx dropped: cancel transaction consumed its nonce, action not executed",
 				"id", row.ID, "nonce", *row.Nonce, "cancel_hash", rc.TxHash)
 			defer r.notify()
-			return true, r.st.MarkDropped(ctx, row.ID, rc.TxHash, rc.GasUsed, rc.BlockNumber.Uint64())
+			return true, true, r.st.MarkDropped(ctx, row.ID, rc.TxHash, rc.GasUsed, rc.BlockNumber.Uint64())
 		}
-		return true, r.finalize(ctx, row, rc)
+		return true, true, r.finalize(ctx, row, rc)
 	}
-	if confirmed > *row.Nonce {
-		r.log.Error("nonce consumed by a transaction that is not ours", "id", row.ID, "nonce", *row.Nonce)
-		err := r.st.MarkTerminal(ctx, row.ID, StatusFailed, "NonceConsumed",
-			"nonce was used by a transaction other than this relay tx")
-		r.notify()
-		return true, err
+	if consumed {
+		terminal, err := r.watchConsumed(ctx, row)
+		return terminal, true, err
+	}
+	if st := r.lag[row.ID]; st != nil { // the node reports the nonce unconfirmed again
+		st.unknown = 0
 	}
 
 	var cur types.Transaction
 	if err := cur.UnmarshalBinary(row.RawTx); err != nil {
-		return false, fmt.Errorf("decode stored tx: %w", err)
+		return false, false, fmt.Errorf("decode stored tx: %w", err)
 	}
 	starved := strings.HasPrefix(row.ErrorDetail, detailInsufficient)
 	timedOut := row.SentAt != nil && r.opts.Now().Sub(*row.SentAt) >= r.opts.ReceiptTimeout
 	if !timedOut {
 		if !starved {
-			if _, _, err := r.c.Eth.TransactionByHash(ctx, cur.Hash()); errors.Is(err, ethereum.NotFound) {
+			if _, _, err := r.eth.TransactionByHash(ctx, cur.Hash()); errors.Is(err, ethereum.NotFound) {
 				r.log.Warn("node does not know sent tx, rebroadcasting", "id", row.ID, "hash", cur.Hash())
 				r.broadcast(ctx, row.ID, &cur)
 			}
 		}
-		return false, nil
+		return false, false, nil
 	}
 	if !head {
-		return false, nil
+		return false, false, nil
 	}
 	if starved {
 		// Out of gas money is not the transaction's fault: retry the same tx
 		// once per ReceiptTimeout, without counting resends or cancelling.
 		if err := r.st.TouchSent(ctx, row.ID, r.opts.Now(), ""); err != nil {
-			return false, err
+			return false, false, err
 		}
 		r.broadcast(ctx, row.ID, &cur)
-		return false, nil
+		return false, false, nil
 	}
 
 	signer := types.LatestSignerForChainID(cur.ChainId())
@@ -570,11 +638,11 @@ func (r *Relayer) watch(ctx context.Context, row store.RelayTx, head bool) (bool
 		})
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	raw, err := next.MarshalBinary()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	signed := store.SignedTx{Hash: next.Hash(), Raw: raw}
 	switch {
@@ -591,10 +659,60 @@ func (r *Relayer) watch(ctx context.Context, row store.RelayTx, head bool) (bool
 			"id", row.ID, "nonce", *row.Nonce, "attempt", row.Resends+1, "hash", next.Hash())
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	r.broadcast(ctx, row.ID, next)
-	return true, nil
+	return true, false, nil
+}
+
+// watchConsumed handles a row whose nonce is confirmed on chain while none of
+// its hashes has a visible receipt. That alone is not terminal: the node may
+// not have indexed the receipt yet. The row stays `sent` and is never
+// rebroadcast, bumped or cancelled (its nonce is used). It is failed with
+// NonceConsumed only on positive evidence that none of its own transactions
+// mined: every hash unknown to the node (not found by hash, no receipt) on at
+// least ConsumedChecks consecutive passes spanning at least ConsumedGrace.
+func (r *Relayer) watchConsumed(ctx context.Context, row store.RelayTx) (bool, error) {
+	st := r.lag[row.ID]
+	if st == nil {
+		st = &lagState{}
+		r.lag[row.ID] = st
+	}
+	known := false
+	for _, h := range row.Hashes {
+		_, _, err := r.eth.TransactionByHash(ctx, h)
+		if errors.Is(err, ethereum.NotFound) {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("transaction by hash: %w", err) // neither counts nor resets
+		}
+		known = true // mined (receipt not indexed yet) or still pending: ours, wait
+		break
+	}
+	if !st.logged {
+		st.logged = true
+		r.log.Info("receipt pending after nonce confirmed", "id", row.ID, "nonce", *row.Nonce, "known_to_node", known)
+	}
+	if known {
+		st.unknown = 0
+		return false, nil
+	}
+	now := r.opts.Now()
+	if st.unknown == 0 {
+		st.firstSeen = now
+	}
+	st.unknown++
+	if st.unknown < r.opts.ConsumedChecks || now.Sub(st.firstSeen) < r.opts.ConsumedGrace {
+		return false, nil
+	}
+	delete(r.lag, row.ID)
+	r.log.Error("nonce consumed by a transaction that is not ours", "id", row.ID, "nonce", *row.Nonce,
+		"checks", st.unknown, "since", now.Sub(st.firstSeen))
+	err := r.st.MarkTerminal(ctx, row.ID, StatusFailed, "NonceConsumed",
+		"nonce was used by a transaction other than this relay tx")
+	r.notify()
+	return true, err
 }
 
 func (r *Relayer) finalize(ctx context.Context, row store.RelayTx, rc *types.Receipt) error {
@@ -605,7 +723,7 @@ func (r *Relayer) finalize(ctx context.Context, row store.RelayTx, rc *types.Rec
 	}
 	name, detail := "", "reverted (reason unavailable)"
 	to := row.To
-	_, err := r.c.Eth.CallContract(ctx, ethereum.CallMsg{From: r.addr, To: &to, Data: row.Data}, rc.BlockNumber)
+	_, err := r.eth.CallContract(ctx, ethereum.CallMsg{From: r.addr, To: &to, Data: row.Data}, rc.BlockNumber)
 	if err != nil {
 		if data, isRevert := revertData(err); isRevert {
 			rev := chain.DecodeRevert(data)
