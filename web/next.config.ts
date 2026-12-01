@@ -20,8 +20,11 @@ const securityHeaders = [
   { key: "X-Frame-Options", value: "DENY" },
   { key: "Cross-Origin-Opener-Policy", value: "same-origin-allow-popups" },
   { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()" },
-  { key: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains" },
 ];
+// HSTS only for production builds (never pin a dev host to https).
+if (process.env.NODE_ENV === "production") {
+  securityHeaders.push({ key: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains" });
+}
 
 const nextConfig: NextConfig = {
   // Nonce-based CSP needs every page rendered per request, so no static shells / PPR.

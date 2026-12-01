@@ -38,3 +38,16 @@ describe("checkAddress", () => {
     (v) => expect(checkAddress(v).ok).toBe(false),
   );
 });
+
+describe("explorer links", async () => {
+  const { explorerAddress, explorerTx } = await import("./chain");
+  it("only for strictly valid values", () => {
+    expect(explorerAddress("0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC")).toBe(
+      "https://explorer-test.qday.info/address/0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+    );
+    expect(explorerAddress("0x3C44/../../evil")).toBeNull();
+    expect(explorerAddress("javascript:alert(1)")).toBeNull();
+    expect(explorerTx(`0x${"a".repeat(64)}`)).toBe(`https://explorer-test.qday.info/tx/0x${"a".repeat(64)}`);
+    expect(explorerTx("0xh")).toBeNull();
+  });
+});

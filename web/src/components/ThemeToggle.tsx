@@ -49,7 +49,7 @@ export function ThemeToggle() {
         apply(t);
         window.dispatchEvent(new Event(EVENT));
       }}
-      className="inline-flex min-h-9 min-w-9 items-center justify-center gap-2 rounded-md border border-rule px-2.5 text-xs font-medium text-ink-2 hover:border-rule-strong hover:text-ink"
+      className="inline-flex min-h-9 min-w-9 items-center justify-center gap-2 rounded-md border border-control px-2.5 text-xs font-medium text-ink-2 hover:border-ink-2 hover:text-ink"
       aria-label={`Theme: ${LABEL[current]}. Switch to ${LABEL[NEXT[current]]}.`}
     >
       <span aria-hidden className="relative inline-block size-3 overflow-hidden rounded-full border border-current">

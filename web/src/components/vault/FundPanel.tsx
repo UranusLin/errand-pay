@@ -18,9 +18,11 @@ export function FundPanel({ vault }: { vault: string }) {
         </p>
         <div className="mt-2.5 flex flex-wrap items-center gap-3">
           <CopyButton value={vault} label="Copy address" />
-          <ExternalLink href={explorerAddress(vault)} className="text-xs text-ink-2">
-            View on explorer
-          </ExternalLink>
+          {explorerAddress(vault) ? (
+            <ExternalLink href={explorerAddress(vault)} className="text-xs text-ink-2">
+              View on explorer
+            </ExternalLink>
+          ) : null}
         </div>
       </div>
       <ul className="mt-4 space-y-2 text-sm text-ink-2">

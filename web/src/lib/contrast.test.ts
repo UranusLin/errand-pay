@@ -56,6 +56,10 @@ const PAIRS: [fg: string, bg: string, min: number][] = [
   ["fail", "sheet", 4.5],
   ["fail", "paper", 4.5],
   ["rule-strong", "sheet", 1.9],
+  // WCAG 1.4.11 non-text contrast: input, switch, button and meter borders.
+  ["control", "sheet", 3],
+  ["control", "paper", 3],
+  ["control", "sunk", 3],
 ];
 
 describe.each([

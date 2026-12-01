@@ -21,7 +21,11 @@ export function ConnectButton({ className, label = "Connect wallet", onConnected
     () => true,
   );
 
-  const usable = connectors.filter((c) => c.type !== "injected" || hasInjected);
+  // EIP-6963 wallets appear as their own connectors (with an rdns); the generic "injected"
+  // connector (window.ethereum) is offered only when window.ethereum exists and no announced
+  // wallet already covers it.
+  const announced = connectors.filter((c) => c.type === "injected" && c.id !== "injected");
+  const usable = connectors.filter((c) => (c.id === "injected" ? hasInjected && announced.length === 0 : true));
   const connect = async (id: string) => {
     setError(null);
     const connector = connectors.find((c) => c.uid === id);
@@ -48,7 +52,7 @@ export function ConnectButton({ className, label = "Connect wallet", onConnected
         ) : (
           usable.map((c, i) => (
             <Button key={c.uid} variant={i === 0 ? "primary" : "secondary"} busy={isPending} onClick={() => connect(c.uid)}>
-              {c.type === "injected" ? "Browser wallet" : c.name}
+              {c.id === "injected" ? "Browser wallet" : c.name}
             </Button>
           ))
         )}

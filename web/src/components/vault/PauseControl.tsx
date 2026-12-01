@@ -55,7 +55,7 @@ export function PauseControl({ vault }: { vault: Vault }) {
           }}
           className={cx(
             "relative h-7 w-12 shrink-0 rounded-full border transition-colors duration-[240ms] disabled:opacity-45",
-            vault.paused ? "hatch border-ink bg-sheet" : "border-rule-strong bg-leash-soft",
+            vault.paused ? "hatch border-ink bg-sheet" : "border-control bg-sheet",
           )}
         >
           <span

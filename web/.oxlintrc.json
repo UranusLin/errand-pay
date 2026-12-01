@@ -46,7 +46,8 @@
         "vitest/no-conditional-expect": "off",
         "vitest/require-to-throw-message": "off",
         "no-console": "off",
-        "no-underscore-dangle": "off"
+        "no-underscore-dangle": "off",
+        "vitest/valid-expect": "off"
       }
     }
   ]

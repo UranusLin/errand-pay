@@ -30,6 +30,8 @@ export const wagmiConfig = createConfig({
   ],
   transports: { [aevum.id]: http() },
   ssr: true,
+  // EIP-6963: wallets that only announce themselves (no window.ethereum) are offered too.
+  multiInjectedProviderDiscovery: true,
   storage: createStorage({ storage: cookieStorage, key: "errand.wagmi" }),
 });
 

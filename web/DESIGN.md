@@ -54,7 +54,8 @@ All colours are OKLCH custom properties on `:root` (light) and `[data-theme="dar
 | `--ink-2` | `oklch(0.44 0.018 255)` | `oklch(0.76 0.012 85)` | secondary text (AA on paper and sheet) |
 | `--ink-3` | `oklch(0.53 0.015 255)` | `oklch(0.66 0.012 85)` | captions, tick labels (AA for ≥ 14 px bold / large; used sparingly) |
 | `--rule` | `oklch(0.86 0.012 85)` | `oklch(0.34 0.012 250)` | hairlines, borders |
-| `--rule-strong` | `oklch(0.72 0.015 85)` | `oklch(0.48 0.012 250)` | input borders, ticks |
+| `--rule-strong` | `oklch(0.72 0.015 85)` | `oklch(0.48 0.012 250)` | ticks, hatches, dashed empty-state frames (decorative) |
+| `--control` | `oklch(0.6 0.015 85)` | `oklch(0.58 0.012 250)` | borders of inputs, switches, buttons, copy chips and the meter track: ≥ 3:1 on sheet, paper and sunk (WCAG 1.4.11) |
 | `--leash` | `oklch(0.47 0.085 168)` | `oklch(0.79 0.1 168)` | primary action, leash fill, focus ring |
 | `--leash-ink` | `oklch(0.985 0.01 168)` | `oklch(0.2 0.03 168)` | text on `--leash` |
 | `--leash-soft` | `oklch(0.93 0.03 168)` | `oklch(0.3 0.045 168)` | selected / allowed backgrounds |
@@ -68,7 +69,8 @@ All colours are OKLCH custom properties on `:root` (light) and `[data-theme="dar
 | `--blocked` | `--ink` text; 45° hatch of `--rule-strong` on tracks and glyphs only | same | contract blocked a payment / paused vault |
 
 Contrast is verified with `scripts`-free arithmetic in `src/lib/__tests__/contrast.test.ts`
-(text roles ≥ 4.5:1 on `--paper` and `--sheet` in both themes; `--leash-ink` on `--leash` ≥ 4.5:1).
+(text roles ≥ 4.5:1 on `--paper` and `--sheet` in both themes; `--leash-ink` on `--leash` ≥ 4.5:1;
+`--control` ≥ 3:1 on `--sheet`, `--paper` and `--sunk`).
 
 ### Typography
 Self-hosted at build with `next/font/google` (no runtime third-party requests).
@@ -103,10 +105,10 @@ uppercase, `letter-spacing: .08em`, `--ink-2`.
 ## Components
 
 - **Buttons.** Primary: `--leash` fill, `--leash-ink` text, `r-md`, 40 px tall (44 px on touch),
-  600 weight. Secondary: `--sheet` with `--rule-strong` border. Quiet: text-only with underline on
+  600 weight. Secondary: `--sheet` with `--control` border. Quiet: text-only with underline on
   hover. Destructive actions are secondary buttons whose confirm step turns `--fail`. Disabled:
   45 % opacity and `cursor: not-allowed`; a busy button keeps its width and shows the pending tick.
-- **Inputs.** `--sheet`, 1 px `--rule-strong`, `r-sm`, mono for amounts/addresses with the unit as
+- **Inputs.** `--sheet`, 1 px `--control`, `r-sm`, mono for amounts/addresses with the unit as
   a fixed suffix inside the field (`tUSD8`). Error text sits below in `--fail` with an icon-free
   sentence. Labels always visible above the field (no placeholder-as-label).
 - **Focus.** 2 px `--leash` outline with 2 px offset on every interactive element
@@ -124,7 +126,9 @@ uppercase, `letter-spacing: .08em`, `--ink-2`.
 - **The leash meter.** A horizontal track (`--sunk`, 12 px tall, `r-sm`) with ticks every 10 % of
   the daily limit (`--rule-strong`, labelled at 0, 50 %, 100 % in `xs` mono). The used part is a
   solid `--ink` fill; remaining is `--leash`; the auto-approve threshold is a vertical marker
-  labelled "auto-approve ≤ X tUSD8". When paused, the whole track is hatched. Text alternative:
+  labelled "auto-approve ≤ X tUSD8". When paused, the remaining part turns grey with an ink hatch:
+  paused must never read as green. A daily limit of 0 draws an empty track labelled "No daily
+  allowance set". Every scale figure carries its unit; a legend line explains the collar. Text alternative:
   `role="meter"` with `aria-valuenow/min/max` and a sentence ("4.20 of 5.00 tUSD8 left today").
 - **Empty states.** One sentence of what will appear here, one sentence of how to get there,
   and the single action. No illustrations.
@@ -135,7 +139,10 @@ uppercase, `letter-spacing: .08em`, `--ink-2`.
 - **Rate limited.** Same panel in `--pending-soft`: which limit, and "Try again in N s" counting
   down.
 - **Operation status (inline).** A one-line strip under the triggering control: state pill + copy
-  + tx link when there is a hash. Success copy appears only at `indexed`.
+  + tx link when there is a hash. Success copy appears only at `indexed`. While the wallet is
+  asked to sign, the strip shows the human summary built from the verified calldata
+  ("You are signing: …"). After "Confirmed on chain. Waiting for the indexer…" a form keeps the
+  submitted values (read-only) and a list keeps a pending row until the read reflects them.
 
 ## What we avoid
 - Purple/blue gradients, neon on black, glass, glow, blobs, 3D coins, rockets.

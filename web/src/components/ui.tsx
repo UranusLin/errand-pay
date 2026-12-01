@@ -14,7 +14,7 @@ type Variant = "primary" | "secondary" | "quiet" | "danger";
 
 const VARIANTS: Record<Variant, string> = {
   primary: "bg-leash text-leash-ink hover:brightness-110 active:brightness-95 border border-transparent",
-  secondary: "bg-sheet text-ink border border-rule-strong hover:bg-sunk",
+  secondary: "bg-sheet text-ink border border-control hover:bg-sunk",
   quiet: "bg-transparent text-ink border border-transparent underline-offset-4 hover:underline px-1!",
   danger: "bg-fail text-paper border border-transparent hover:brightness-110",
 };
@@ -67,7 +67,7 @@ const TONES: Record<Tone, string> = {
   mined: "text-mined bg-mined-soft",
   ok: "text-leash bg-leash-soft",
   fail: "text-fail bg-fail-soft",
-  blocked: "text-ink bg-sunk ring-1 ring-inset ring-rule-strong",
+  blocked: "text-ink bg-sunk ring-1 ring-inset ring-control",
   neutral: "text-ink-2 bg-sunk",
 };
 
@@ -156,7 +156,9 @@ export function Skeleton({ className }: { className?: string }) {
 
 /* ------------------------------------------------------------------ links / copy */
 
-export function ExternalLink({ href, children, className }: { href: string; children: ReactNode; className?: string }) {
+/** External link (new tab, noopener). A null href (an unvalidated value) renders plain text. */
+export function ExternalLink({ href, children, className }: { href: string | null; children: ReactNode; className?: string }) {
+  if (!href) return <span className={className}>{children}</span>;
   return (
     <a
       href={href}
@@ -191,7 +193,7 @@ export function CopyButton({ value, label = "Copy" }: { value: string; label?: s
           /* clipboard blocked: the value is visible and selectable */
         }
       }}
-      className="inline-flex min-h-7 items-center rounded-sm border border-rule px-1.5 text-xs font-medium text-ink-2 transition-colors duration-[120ms] hover:border-rule-strong hover:text-ink pointer-coarse:min-h-9 pointer-coarse:px-2.5"
+      className="inline-flex min-h-7 items-center rounded-sm border border-control px-1.5 text-xs font-medium text-ink-2 transition-colors duration-[120ms] hover:border-ink-2 hover:text-ink pointer-coarse:min-h-9 pointer-coarse:px-2.5"
     >
       <span aria-live="polite">{copied ? "Copied" : label}</span>
       <span className="sr-only"> {value}</span>
@@ -207,7 +209,7 @@ export function Address({ value, full = false, explorer = true }: { value: strin
         {full ? value : shortAddress(value)}
       </span>
       <CopyButton value={value} />
-      {explorer ? (
+      {explorer && explorerAddress(value) ? (
         <ExternalLink href={explorerAddress(value)} className="text-xs text-ink-2">
           Explorer
         </ExternalLink>

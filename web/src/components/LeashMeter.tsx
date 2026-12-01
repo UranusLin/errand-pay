@@ -27,9 +27,12 @@ export function LeashMeter({ dailyLimit, remainingToday, autoApproveThreshold, p
   const thresholdPm = perMille(autoApproveThreshold, dailyLimit);
   const spendable = balance !== undefined && balance < remaining ? balance : remaining;
   const balanceCaps = balance !== undefined && balance < remaining;
-  const summary = paused
-    ? `Vault paused. ${formatToken(remaining)} of ${formatToken(dailyLimit)} would be left today.`
-    : `${formatToken(remaining)} of ${formatToken(dailyLimit)} left today.`;
+  const noLimit = dailyLimit === 0n;
+  const summary = noLimit
+    ? "No daily allowance set: agents cannot spend from this vault."
+    : paused
+      ? `Vault paused. ${formatToken(remaining)} of ${formatToken(dailyLimit)} would be left today.`
+      : `${formatToken(remaining)} of ${formatToken(dailyLimit)} left today.`;
 
   return (
     <figure className="m-0">
@@ -42,52 +45,61 @@ export function LeashMeter({ dailyLimit, remainingToday, autoApproveThreshold, p
           </span>
         </span>
         <span className="num text-sm text-ink-2">
-          of {formatToken(dailyLimit)} <span className="font-sans">daily limit</span>
+          {noLimit ? (
+            <span className="font-sans font-medium text-ink">No daily allowance set</span>
+          ) : (
+            <>
+              of {formatToken(dailyLimit)} <span className="font-sans">daily limit</span>
+            </>
+          )}
         </span>
       </figcaption>
 
-      <meter className="sr-only" min={0} max={1000} value={1000 - usedPm} aria-label="Remaining daily allowance" aria-valuetext={summary}>
+      <meter className="sr-only" min={0} max={1000} value={noLimit ? 0 : 1000 - usedPm} aria-label="Remaining daily allowance" aria-valuetext={summary}>
         {summary}
       </meter>
-      <div aria-hidden className={cx("relative mt-5", compact ? "mb-9" : "mb-10")}>
-        {/* track */}
-        <div className="relative h-3 overflow-hidden rounded-sm bg-sunk ring-1 ring-rule ring-inset">
-          <div className="absolute inset-y-0 left-0 bg-ink" style={{ width: pct(usedPm) }} />
-          <div
-            className="leash-fill absolute inset-y-0 bg-leash"
-            style={{ left: pct(usedPm), width: pct(1000 - usedPm) }}
-          />
-          {paused ? <div className="hatch absolute inset-0 bg-sheet/70" /> : null}
+      <div aria-hidden className={cx("relative mt-5", compact ? "mb-9" : "mb-10")} data-paused={paused || undefined}>
+        {/* track: used = ink, left = leash green; paused = grey with an ink hatch (never green) */}
+        <div className="relative h-3 overflow-hidden rounded-sm bg-sunk ring-1 ring-control ring-inset">
+          {noLimit ? null : (
+            <>
+              <div className="absolute inset-y-0 left-0 bg-ink" style={{ width: pct(usedPm) }} />
+              <div
+                className={cx("leash-fill absolute inset-y-0", paused ? "hatch-ink bg-sunk" : "bg-leash")}
+                style={{ left: pct(usedPm), width: pct(1000 - usedPm) }}
+              />
+            </>
+          )}
           {/* ticks every 10 % */}
           {Array.from({ length: 9 }, (_, i) => (
-            <span
-              key={i}
-              aria-hidden
-              className="absolute inset-y-0 w-px bg-sheet/60"
-              style={{ left: `${(i + 1) * 10}%` }}
-            />
+            <span key={i} aria-hidden className="absolute inset-y-0 w-px bg-sheet/60" style={{ left: `${(i + 1) * 10}%` }} />
           ))}
         </div>
 
-        {/* collar: where the agent is on its leash */}
-        <span
-          aria-hidden
-          className="absolute size-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-ink bg-sheet shadow-[0_0_0_3px_var(--sheet)]"
-          style={{ left: pct(usedPm), top: "6px" }}
-        />
+        {noLimit ? null : (
+          <>
+            {/* collar: where the agent is on its leash */}
+            <span
+              aria-hidden
+              className="absolute size-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-ink bg-sheet shadow-[0_0_0_3px_var(--sheet)]"
+              style={{ left: pct(usedPm), top: "6px" }}
+            />
+            {/* auto-approve threshold marker */}
+            {thresholdPm > 0 && thresholdPm < 1000 ? (
+              <span aria-hidden className="absolute -top-1.5 h-[calc(0.75rem+0.75rem)] w-0.5 bg-pending" style={{ left: pct(thresholdPm) }} />
+            ) : null}
+          </>
+        )}
 
-        {/* auto-approve threshold marker */}
-        {thresholdPm > 0 && thresholdPm < 1000 ? (
-          <span aria-hidden className="absolute -top-1.5 h-[calc(0.75rem+0.75rem)] w-0.5 bg-pending" style={{ left: pct(thresholdPm) }} />
-        ) : null}
-
-        {/* scale */}
+        {/* scale, every figure with its unit */}
         <div aria-hidden className="num absolute inset-x-0 top-5 text-[0.6875rem] text-ink-2">
-          <span className="absolute left-0">0</span>
-          <span className="absolute -translate-x-1/2" style={{ left: "50%" }}>
-            {formatUnits(dailyLimit / 2n, { group: true })}
-          </span>
-          <span className="absolute right-0">{formatUnits(dailyLimit, { group: true })}</span>
+          <span className="absolute left-0">0 tUSD8</span>
+          {noLimit ? null : (
+            <span className="absolute -translate-x-1/2 whitespace-nowrap" style={{ left: "50%" }}>
+              {formatToken(dailyLimit / 2n)}
+            </span>
+          )}
+          <span className="absolute right-0 whitespace-nowrap">{formatToken(dailyLimit)}</span>
         </div>
       </div>
 
@@ -109,7 +121,7 @@ export function LeashMeter({ dailyLimit, remainingToday, autoApproveThreshold, p
         {balance !== undefined ? (
           <div className="col-span-2 sm:col-span-1">
             <dt className="flex items-center gap-1.5 text-ink-2">
-            <span aria-hidden className="inline-block size-2 shrink-0 rounded-[2px] bg-leash" />
+            <span aria-hidden className={cx("inline-block size-2 shrink-0 rounded-[2px]", paused ? "hatch-ink bg-sunk ring-1 ring-ink" : "bg-leash")} />
             Spendable now
           </dt>
             <dd className="num text-ink">
@@ -120,6 +132,12 @@ export function LeashMeter({ dailyLimit, remainingToday, autoApproveThreshold, p
           </div>
         ) : null}
       </dl>
+      {noLimit ? null : (
+        <p className="mt-3 flex items-center gap-1.5 text-xs text-ink-2">
+          <span aria-hidden className="inline-block size-3 shrink-0 rounded-full border-2 border-ink bg-sheet" />
+          The collar marks how much of today&apos;s limit is used.
+        </p>
+      )}
     </figure>
   );
 }

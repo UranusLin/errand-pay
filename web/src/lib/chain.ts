@@ -32,8 +32,12 @@ export function deployments(): Deployments {
   }
 }
 
-export const explorerAddress = (a: string) => `${EXPLORER}/address/${a}`;
-export const explorerTx = (h: string) => `${EXPLORER}/tx/${h}`;
+export const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+export const TX_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
+
+/** Explorer links only for strictly valid values; anything else is rendered as plain text. */
+export const explorerAddress = (a: string): string | null => (ADDRESS_RE.test(a) ? `${EXPLORER}/address/${a}` : null);
+export const explorerTx = (h: string): string | null => (TX_HASH_RE.test(h) ? `${EXPLORER}/tx/${h}` : null);
 
 export function shortAddress(a: string): string {
   return a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a;
