@@ -21,6 +21,7 @@ type txView struct {
 	TxHash    *string `json:"txHash"`
 	Kind      string  `json:"kind,omitempty"`
 	ErrorName string  `json:"errorName,omitempty"`
+	Reason    string  `json:"reason,omitempty"` // failed Error(string)/Panic reverts only; sanitised
 }
 
 func hashPtr(h common.Hash) *string {
@@ -35,11 +36,17 @@ func newTxView(res relayer.Result) *txView {
 	if res.ID == uuid.Nil {
 		return nil
 	}
-	return &txView{ID: res.ID.String(), Status: res.Status, TxHash: hashPtr(res.TxHash), ErrorName: res.ErrorName}
+	return &txView{
+		ID: res.ID.String(), Status: res.Status, TxHash: hashPtr(res.TxHash), ErrorName: res.ErrorName,
+		Reason: revertReason(res.Status, res.ErrorName, res.ErrorDetail),
+	}
 }
 
 func relayTxView(t store.RelayTx) *txView {
-	v := &txView{ID: t.ID.String(), Status: t.Status, Kind: t.Kind, ErrorName: t.ErrorName}
+	v := &txView{
+		ID: t.ID.String(), Status: t.Status, Kind: t.Kind, ErrorName: t.ErrorName,
+		Reason: revertReason(t.Status, t.ErrorName, t.ErrorDetail),
+	}
 	if t.TxHash != nil {
 		v.TxHash = hashPtr(*t.TxHash)
 	}

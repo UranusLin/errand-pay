@@ -10,7 +10,11 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/UranusLin/errand-pay/core/chain"
 	"github.com/UranusLin/errand-pay/core/eip712"
 	"github.com/UranusLin/errand-pay/core/relayer"
 	"github.com/UranusLin/errand-pay/core/store"
@@ -27,6 +31,9 @@ type Problem struct {
 	Status    int    `json:"status"`
 	Detail    string `json:"detail"`
 	ErrorName string `json:"errorName,omitempty"`
+	// Reason is the revert string of Error(string) or "panic 0x.." of
+	// Panic(uint256); contract-supplied, sanitised (see revertReason).
+	Reason    string `json:"reason,omitempty"`
 	TxID      string `json:"txId,omitempty"`
 	RequestID string `json:"requestId,omitempty"`
 }
@@ -140,13 +147,17 @@ func (s *Server) relayResult(w http.ResponseWriter, r *http.Request, res relayer
 	if res.Status == relayer.StatusFailed {
 		title := "Reverted"
 		detail := "the contract rejected the operation"
+		reason := revertReason(res.Status, res.ErrorName, res.ErrorDetail)
 		if res.ErrorName != "" {
 			title = res.ErrorName
 			detail = "the contract rejected the operation: " + res.ErrorName
 		}
+		if reason != "" {
+			detail = "the contract rejected the operation: " + reason
+		}
 		writeProblem(w, r, Problem{
 			Type: "contract-revert", Title: title, Status: http.StatusUnprocessableEntity,
-			Detail: detail, ErrorName: res.ErrorName, TxID: res.ID.String(),
+			Detail: detail, ErrorName: res.ErrorName, Reason: reason, TxID: res.ID.String(),
 		})
 		return
 	}
@@ -164,4 +175,32 @@ const (
 func tooManyRequests(w http.ResponseWriter, r *http.Request, slug string, retryAfterSeconds int, detail string) {
 	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds))
 	problem(w, r, http.StatusTooManyRequests, slug, "Too Many Requests", detail)
+}
+
+// maxReasonLen caps the revert reason exposed by the API, in characters.
+const maxReasonLen = 200
+
+// revertReason returns the client-safe reason of a failed relay tx: only for
+// Error(string) and Panic(uint256) reverts whose stored detail has exactly the
+// shape the relayer writes for a decoded revert (anything else, such as raw
+// RPC or broadcast errors, yields ""). The text is contract-supplied and
+// untrusted: invalid UTF-8, control and format characters (including bidi
+// overrides) are removed and it is capped at maxReasonLen characters. It is
+// only ever emitted as a JSON string, never interpreted.
+func revertReason(status, name, detail string) string {
+	if status != relayer.StatusFailed {
+		return ""
+	}
+	raw := strings.ToValidUTF8(chain.ReasonFromDetail(name, detail), "")
+	clean := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, raw)
+	clean = strings.TrimSpace(clean)
+	if utf8.RuneCountInString(clean) > maxReasonLen {
+		clean = string([]rune(clean)[:maxReasonLen])
+	}
+	return clean
 }

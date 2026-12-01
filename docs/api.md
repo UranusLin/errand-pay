@@ -14,7 +14,17 @@ Configuration: see the `ERRAND_*` list in the README. The ones that shape this A
  "txId":"6f1c...","requestId":"9f2a4c1e5b7d8a03"}
 ```
 
-`type` is a stable URI per error kind, `title` is the Go error name for known service errors (`ErrBadSigner`, ...) or the decoded revert name. Internal failures return 500 `urn:errand:problem:internal` with only the `requestId` (the cause is in the server log under that id).
+`type` is a stable URI per error kind, `title` is the Go error name for known service errors (`ErrBadSigner`, ...) or the decoded revert name.
+
+**Revert reasons:** a `contract-revert` problem has `errorName` set to the decoded error. For a standard `Error(string)` revert (`errorName` `"Error"`, e.g. an ERC-20 `require` message) and for `Panic(uint256)` (`errorName` `"Panic"`) it also carries `reason`, and `detail` reads `the contract rejected the operation: <reason>`:
+
+```json
+{"type":"urn:errand:problem:contract-revert","title":"Error","status":422,
+ "detail":"the contract rejected the operation: ERC20: transfer amount exceeds balance","errorName":"Error",
+ "reason":"ERC20: transfer amount exceeds balance","txId":"6f1c...","requestId":"9f2a4c1e5b7d8a03"}
+```
+
+`reason` is the revert string for `Error(string)` and `panic 0x<code>` (hex) for `Panic(uint256)`; it is absent for custom errors (the name says it all) and whenever the cause is not a decoded revert. It is text chosen by the contract: invalid UTF-8, control and format characters are removed and it is capped at 200 characters; display it as plain text, never interpret it. Failed relay txs returned by `GET /v1/txs/{id}` and `GET /v1/session/txs/{id}` carry the same `reason` field. Internal failures return 500 `urn:errand:problem:internal` with only the `requestId` (the cause is in the server log under that id).
 
 | Status | Meaning |
 |---|---|
@@ -24,7 +34,7 @@ Configuration: see the `ERRAND_*` list in the README. The ones that shape this A
 | 404 | unknown resource, **another owner's tx**, owner has no indexed vault (single-resource reads), `ErrTaskNotFound` (session op for a task the vault does not have) |
 | 409 | `ErrVaultNotDeployed`, `ErrIdempotencyConflict` (same key, different payload) |
 | 413 | body over 64 KiB |
-| 422 | the contract simulation reverted (`errorName` set) |
+| 422 | the contract simulation reverted (`errorName` set; `reason` for `Error(string)` / `Panic(uint256)`) |
 | 429 | rate limited (`Retry-After` seconds); `type` says which limit: `rate-limited-ip`, `rate-limited-owner`, `rate-limited-task`, `daily-vault-cap`, `daily-relay-cap` |
 | 503 | `urn:errand:problem:unavailable`: the chain RPC is unreachable (`GET /healthz`) or the request was interrupted (server shutting down, client gone); retry |
 
@@ -115,7 +125,7 @@ Header `Idempotency-Key` required. Relays the owner-signed operation (`signature
 ```
 POST {"data":"0x...","nonce":"1234...","deadline":"1893456000","signature":"0x<65 bytes>"}
 200 {"id":"6f1c...","status":"queued","txHash":null}
-422 problem+json with errorName   // simulation revert
+422 problem+json with errorName (and reason for Error(string)/Panic)   // simulation revert
 ```
 
 ### GET /v1/txs/{id}
@@ -123,6 +133,7 @@ Only transactions of the caller's vault; anything else (including a malformed id
 ```
 200 {"id":"6f1c...","status":"mined","txHash":"0x...","kind":"ownerOp:withdraw"}
 200 {"id":"6f1c...","status":"failed","txHash":null,"kind":"...","errorName":"PayeeNotAllowed"}
+200 {"id":"6f1c...","status":"failed","txHash":"0x...","kind":"sessionOp:payCart","errorName":"Error","reason":"ERC20: transfer amount exceeds balance"}
 ```
 
 ### GET /v1/tasks, GET /v1/tasks/{taskId}
