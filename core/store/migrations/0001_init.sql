@@ -29,6 +29,11 @@ CREATE TABLE relay_txs (
 );
 
 CREATE INDEX relay_txs_status_created_idx ON relay_txs (status, created_at);
+-- Daily sponsored-gas caps count rows by creation time.
+CREATE INDEX relay_txs_created_idx ON relay_txs (created_at);
+-- At most one in-flight row per payload: the same signed call submitted under
+-- several idempotency keys must not be broadcast (and pay gas) more than once.
+CREATE UNIQUE INDEX relay_txs_inflight_payload_idx ON relay_txs (payload_hash) WHERE status IN ('queued', 'sent');
 
 CREATE TABLE relayer_state (
     id         integer PRIMARY KEY CHECK (id = 1),

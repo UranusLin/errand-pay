@@ -173,7 +173,8 @@ func toResult(t store.RelayTx) Result {
 // Submit simulates the call from the relayer account. A revert is recorded as
 // a failed row (no nonce is consumed). Otherwise the call is queued for the
 // sender. A repeated non-empty IdempotencyKey returns the existing row without
-// simulating again. Errors are returned only for infrastructure problems; the
+// simulating again, and so does a payload identical to a row that is still
+// queued or sent, whatever its key. Errors are returned only for infrastructure problems; the
 // call itself failing is reported through Result.
 func (r *Relayer) Submit(ctx context.Context, req Request) (Result, error) {
 	if req.IdempotencyKey != "" {
@@ -192,6 +193,14 @@ func (r *Relayer) Submit(ctx context.Context, req Request) (Result, error) {
 	row := store.RelayTx{
 		Kind: req.Kind, Vault: req.Vault, To: req.To, Data: req.Data,
 		IdempotencyKey: req.IdempotencyKey, Status: StatusQueued,
+	}
+	// The same payload still in flight (under any key) is that row: a second
+	// broadcast would only revert on chain and burn gas. InsertRelayTx repeats
+	// this check race-free through a partial unique index.
+	if inflight, err := r.st.InFlightByPayload(ctx, row.ComputePayloadHash()); err == nil {
+		return toResult(inflight), nil
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return Result{}, fmt.Errorf("lookup in-flight payload: %w", err)
 	}
 	_, err := r.c.Eth.CallContract(ctx, ethereum.CallMsg{From: r.addr, To: &req.To, Data: req.Data}, nil)
 	if err != nil {

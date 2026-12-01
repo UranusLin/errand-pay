@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"errors"
+	"fmt"
 	"math/big"
 	"sort"
 	"strings"
@@ -106,7 +107,17 @@ func (e *env) newRelayer(opts relayer.Options) *relayer.Relayer {
 	return relayer.New(e.client, e.st, e.relayKey, opts)
 }
 
+// request is a poke() call. Its Vault is derived from key so different keys
+// are different payloads (identical in-flight payloads are deduplicated).
 func (e *env) request(key string) relayer.Request {
+	return relayer.Request{
+		Kind: "test", Vault: common.BytesToAddress(crypto.Keccak256([]byte(key))), To: e.target, Data: e.poke,
+		IdempotencyKey: key,
+	}
+}
+
+// samePayload is a poke() call whose payload does not depend on key.
+func (e *env) samePayload(key string) relayer.Request {
 	return relayer.Request{Kind: "test", Vault: common.Address{0xaa}, To: e.target, Data: e.poke, IdempotencyKey: key}
 }
 
@@ -688,5 +699,54 @@ func TestRun_gasAboveCeilingFailsWithoutNonce(t *testing.T) {
 	run(t, r2)
 	if got := wait(t, r2, ok.ID); got.Status != "mined" {
 		t.Fatalf("under ceiling: %+v, want mined", got)
+	}
+}
+
+func TestSubmit_inFlightPayloadUnderAnotherKeyReturnsExistingRow(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	r := e.newRelayer(relayer.Options{})
+	first, err := r.Submit(ctx, e.samePayload("a"))
+	if err != nil || first.Status != "queued" {
+		t.Fatalf("first = %+v, %v", first, err)
+	}
+	for _, key := range []string{"b", ""} {
+		dup, err := r.Submit(ctx, e.samePayload(key))
+		if err != nil || dup.ID != first.ID {
+			t.Fatalf("key %q while queued = %+v, %v; want row %s", key, dup, err, first.ID)
+		}
+	}
+	// Concurrent duplicates under fresh keys collapse onto the same row too.
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dup, err := r.Submit(ctx, e.samePayload(fmt.Sprintf("c%d", i)))
+			if err != nil || dup.ID != first.ID {
+				t.Errorf("concurrent %d = %+v, %v", i, dup, err)
+			}
+		}()
+	}
+	wg.Wait()
+	var n int
+	if err := e.st.Pool().QueryRow(ctx, `SELECT count(*) FROM relay_txs`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("rows = %d, %v; want 1", n, err)
+	}
+
+	run(t, r)
+	if res := wait(t, r, first.ID); res.Status != "mined" {
+		t.Fatalf("first = %+v, want mined", res)
+	}
+	if got, _ := e.eth.NonceAt(ctx, r.Address(), nil); got != 1 {
+		t.Fatalf("on-chain nonce = %d, want 1 (one transaction)", got)
+	}
+	// Once the first is terminal, the same payload is a new submission.
+	again, err := r.Submit(ctx, e.samePayload("d"))
+	if err != nil || again.ID == first.ID {
+		t.Fatalf("after mined = %+v, %v; want a new row", again, err)
+	}
+	if res := wait(t, r, again.ID); res.Status != "mined" {
+		t.Fatalf("again = %+v, want mined", res)
 	}
 }

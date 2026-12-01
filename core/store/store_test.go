@@ -24,8 +24,8 @@ func TestMigrate_idempotent(t *testing.T) {
 func TestInsertRelayTx_nullNoncesDoNotCollide(t *testing.T) {
 	s := storetest.New(t)
 	ctx := context.Background()
-	for range 3 {
-		if _, err := s.InsertRelayTx(ctx, store.RelayTx{Kind: "k", Vault: common.Address{1}, To: common.Address{2}, Data: []byte{1}, Status: store.StatusQueued}); err != nil {
+	for i := range 3 {
+		if _, err := s.InsertRelayTx(ctx, store.RelayTx{Kind: "k", Vault: common.Address{1}, To: common.Address{2}, Data: []byte{byte(i)}, Status: store.StatusQueued}); err != nil {
 			t.Fatalf("insert with NULL nonce and NULL key: %v", err)
 		}
 	}

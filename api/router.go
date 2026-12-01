@@ -49,7 +49,7 @@ type Store interface {
 	ListOrders(ctx context.Context, vault common.Address) ([]store.Order, error)
 	ListPayees(ctx context.Context, vault common.Address) ([]store.Payee, error)
 	GetRelayTx(ctx context.Context, id uuid.UUID) (store.RelayTx, error)
-	// CountRelayTxs counts non-failed relay rows created since `since` (kind "" = all).
+	// CountRelayTxs counts gas-spending relay rows created since `since` (kind "" = all).
 	CountRelayTxs(ctx context.Context, since time.Time, kind string) (int, error)
 }
 

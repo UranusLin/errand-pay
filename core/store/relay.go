@@ -119,29 +119,57 @@ func nullKey(k string) *string {
 
 // InsertRelayTx inserts t (status queued or failed; ID is generated when zero).
 // When t.IdempotencyKey is already present, the existing row is returned and
-// nothing is written.
+// nothing is written (ErrIdempotencyConflict if its payload differs). When a
+// queued t has the payload of a row that is still queued or sent, that row is
+// returned instead, whatever its key: the partial unique index
+// relay_txs_inflight_payload_idx makes this race-free across processes.
 func (s *Store) InsertRelayTx(ctx context.Context, t RelayTx) (RelayTx, error) {
 	if t.ID == uuid.Nil {
 		t.ID = uuid.New()
 	}
-	row := s.pool.QueryRow(ctx, `
-		INSERT INTO relay_txs (id, kind, vault, to_addr, data, status, error_name, error_detail, idempotency_key, payload_hash)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		ON CONFLICT (idempotency_key) DO NOTHING
-		RETURNING `+relayCols,
-		t.ID, t.Kind, t.Vault.Bytes(), t.To.Bytes(), t.Data, t.Status, t.ErrorName, t.ErrorDetail, nullKey(t.IdempotencyKey), t.ComputePayloadHash().Bytes())
-	got, err := scanRelayTx(row)
-	if errors.Is(err, pgx.ErrNoRows) && t.IdempotencyKey != "" {
-		existing, err := s.RelayTxByKey(ctx, t.IdempotencyKey)
-		if err != nil {
+	payload := t.ComputePayloadHash()
+	// The conflicting row may turn terminal between the INSERT and the lookup;
+	// then the INSERT is simply retried.
+	for range 5 {
+		row := s.pool.QueryRow(ctx, `
+			INSERT INTO relay_txs (id, kind, vault, to_addr, data, status, error_name, error_detail, idempotency_key, payload_hash)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			ON CONFLICT DO NOTHING
+			RETURNING `+relayCols,
+			t.ID, t.Kind, t.Vault.Bytes(), t.To.Bytes(), t.Data, t.Status, t.ErrorName, t.ErrorDetail, nullKey(t.IdempotencyKey), payload.Bytes())
+		got, err := scanRelayTx(row)
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return got, err
+		}
+		if t.IdempotencyKey != "" {
+			existing, err := s.RelayTxByKey(ctx, t.IdempotencyKey)
+			if err == nil {
+				if existing.PayloadHash != payload {
+					return RelayTx{}, ErrIdempotencyConflict
+				}
+				return existing, nil
+			}
+			if !errors.Is(err, ErrNotFound) {
+				return RelayTx{}, err
+			}
+		}
+		existing, err := s.InFlightByPayload(ctx, payload)
+		if err == nil {
+			return existing, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
 			return RelayTx{}, err
 		}
-		if existing.PayloadHash != t.ComputePayloadHash() {
-			return RelayTx{}, ErrIdempotencyConflict
-		}
-		return existing, nil
 	}
-	return got, err
+	return RelayTx{}, errors.New("store: insert relay tx: conflict did not resolve")
+}
+
+// InFlightByPayload returns the queued or sent row with this payload hash
+// (ErrNotFound when there is none).
+func (s *Store) InFlightByPayload(ctx context.Context, payload common.Hash) (RelayTx, error) {
+	t, err := scanRelayTx(s.pool.QueryRow(ctx, `SELECT `+relayCols+` FROM relay_txs
+		WHERE payload_hash = $1 AND status IN ('queued', 'sent')`, payload.Bytes()))
+	return t, notFound(err)
 }
 
 // GetRelayTx loads a row by id.
