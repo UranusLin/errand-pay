@@ -1,0 +1,49 @@
+name: go
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**"]
+  pull_request:
+    paths-ignore: ["docs/**"]
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: errand
+          POSTGRES_USER: errand
+          POSTGRES_PASSWORD: errand
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U errand -d errand"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    env:
+      ERRAND_TEST_DATABASE_URL: postgres://errand:errand@localhost:55432/errand?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: foundry-rs/foundry-toolchain@v1
+      - name: bindings are up to date
+        run: |
+          ./scripts/gen-bindings.sh
+          git diff --exit-code -- core/chain/bindings
+          test -z "$(git ls-files --others --exclude-standard core/chain/bindings)"
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.15.0
+      - name: gofumpt
+        run: |
+          go install mvdan.cc/gofumpt@v0.12.0
+          test -z "$(gofumpt -l .)"
+      - run: go test ./...

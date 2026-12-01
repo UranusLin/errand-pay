@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: errand
+      POSTGRES_USER: errand
+      POSTGRES_PASSWORD: errand
+    ports:
+      - "55432:5432"
+    volumes:
+      - errand-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U errand -d errand"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  errand-pgdata:

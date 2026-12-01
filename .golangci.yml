@@ -1,0 +1,20 @@
+version: "2"
+
+run:
+  build-tags:
+    - e2e
+
+linters:
+  default: standard
+  enable:
+    - errorlint
+    - gocritic
+    - misspell
+    - revive
+  exclusions:
+    # Skip files carrying the standard "Code generated ... DO NOT EDIT" header (abigen bindings).
+    generated: strict
+
+formatters:
+  enable:
+    - gofumpt
