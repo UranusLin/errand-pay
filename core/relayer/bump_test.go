@@ -20,3 +20,12 @@ func TestBump(t *testing.T) {
 		t.Error("bump mutated its argument")
 	}
 }
+
+func TestOptions_zeroMaxGasMeansDefaultCeiling(t *testing.T) {
+	if got := (Options{}).withDefaults().MaxGas; DefaultMaxGas != 6_000_000 || got != DefaultMaxGas {
+		t.Fatalf("zero MaxGas -> %d, want the 6,000,000 default", got)
+	}
+	if got := (Options{MaxGas: 21_000}).withDefaults().MaxGas; got != 21_000 {
+		t.Fatalf("explicit MaxGas -> %d, want 21000", got)
+	}
+}

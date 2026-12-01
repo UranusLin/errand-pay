@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -19,12 +20,15 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/UranusLin/errand-pay/core/chain"
+	"github.com/UranusLin/errand-pay/core/chain/bindings"
 	"github.com/UranusLin/errand-pay/core/chain/bindings/testbind"
 	"github.com/UranusLin/errand-pay/core/chain/chaintest"
 	"github.com/UranusLin/errand-pay/core/config"
+	"github.com/UranusLin/errand-pay/core/eip712"
 	"github.com/UranusLin/errand-pay/core/relayer"
 	"github.com/UranusLin/errand-pay/core/store"
 	"github.com/UranusLin/errand-pay/core/store/storetest"
+	"github.com/UranusLin/errand-pay/core/vaultops"
 )
 
 const testWait = 30 * time.Second
@@ -832,5 +836,94 @@ func TestRun_keyChangeWithOutstandingRowsIsFatal(t *testing.T) {
 	}
 	if n, _ := e.st.NextNonce(ctx); n != 0 {
 		t.Fatalf("next_nonce = %d, want unchanged 0", n)
+	}
+}
+
+// TestRun_defaultGasCeilingCoversLargestOps checks that the default MaxGas
+// (6,000,000) admits the two heaviest sponsored calls: createVault and a
+// createTask with vaultops.MaxMerchants merchants relayed via executeOwnerOp.
+func TestRun_defaultGasCeilingCoversLargestOps(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	r := e.newRelayer(relayer.Options{}) // MaxGas 0 = the default ceiling
+	run(t, r)
+	ownerKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := crypto.PubkeyToAddress(ownerKey.PublicKey)
+	factory := e.client.Dep.Factory
+	fa, err := bindings.AgentVaultFactoryMetaData.GetAbi()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cv, err := fa.Pack("createVault", owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := func(name string, to common.Address, data []byte) {
+		t.Helper()
+		est, err := e.eth.EstimateGas(ctx, ethereum.CallMsg{From: r.Address(), To: &to, Data: data})
+		if err != nil {
+			t.Fatalf("estimate %s: %v", name, err)
+		}
+		gas := uint64(float64(est) * 1.2)
+		t.Logf("%s: estimate %d, x1.2 = %d (ceiling %d)", name, est, gas, relayer.DefaultMaxGas)
+		if gas > relayer.DefaultMaxGas {
+			t.Fatalf("%s needs %d gas, above the default ceiling %d", name, gas, relayer.DefaultMaxGas)
+		}
+	}
+	report("createVault", factory, cv)
+	sub, err := r.Submit(ctx, relayer.Request{Kind: "createVault", Vault: common.Address{1}, To: factory, Data: cv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := wait(t, r, sub.ID); res.Status != "mined" {
+		t.Fatalf("createVault under the default ceiling = %+v, want mined", res)
+	}
+	vault, deployed, err := e.client.VaultOf(ctx, owner)
+	if err != nil || !deployed {
+		t.Fatalf("vault not deployed: %v", err)
+	}
+
+	head, err := e.eth.HeaderByNumber(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	merchants := make([]common.Address, vaultops.MaxMerchants)
+	for i := range merchants {
+		merchants[i] = common.BigToAddress(big.NewInt(int64(1000 + i)))
+	}
+	task, err := vaultops.CreateTask(eip712.Intent{
+		TaskID: common.HexToHash("0x7a5c"), SessionKey: common.HexToAddress("0x5e55"), Budget: big.NewInt(1_000_000),
+		HotAllowance: big.NewInt(0), Expiry: head.Time + 3600, Merchants: merchants, MaxPerPurchase: big.NewInt(1000),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce, deadline := big.NewInt(1), head.Time+600
+	digest, err := eip712.OwnerOpDigest(eip712.VaultDomain(chaintest.ChainID, vault), task, nonce, deadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := eip712.Sign(digest, ownerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	va, err := bindings.AgentVaultMetaData.GetAbi()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec, err := va.Pack("executeOwnerOp", task, nonce, deadline, sig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report("executeOwnerOp(createTask, 64 merchants)", vault, exec)
+	sub, err = r.Submit(ctx, relayer.Request{Kind: "ownerOp:createTask", Vault: vault, To: vault, Data: exec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := wait(t, r, sub.ID); res.Status != "mined" {
+		t.Fatalf("createTask(64 merchants) under the default ceiling = %+v, want mined", res)
 	}
 }

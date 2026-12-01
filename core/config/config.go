@@ -29,9 +29,14 @@ type Config struct {
 	MaxRelaysPerDay uint64        // ERRAND_MAX_RELAYS_PER_DAY (all relayed transactions per 24 h, default 5000)
 	TrustProxy      bool          // ERRAND_TRUST_PROXY (use X-Forwarded-For for client IPs; default false)
 	IndexerBatch    uint64        // ERRAND_INDEXER_BATCH (max blocks per eth_getLogs, 1..10000, default 1000)
+	MaxGas          uint64        // ERRAND_MAX_GAS (gas ceiling per sponsored transaction, 100000..30000000, default 6000000)
 }
 
-const maxIndexerBatch = 10000
+const (
+	maxIndexerBatch = 10000
+	minMaxGas       = 100_000
+	maxMaxGas       = 30_000_000
+)
 
 // Load reads the configuration from the environment. Every missing or invalid
 // variable is reported in a single joined error.
@@ -62,6 +67,9 @@ func Load() (Config, error) {
 	}
 	if c.IndexerBatch, err = uintVar("ERRAND_INDEXER_BATCH", 1000); err != nil || c.IndexerBatch == 0 || c.IndexerBatch > maxIndexerBatch {
 		errs = append(errs, fmt.Errorf("ERRAND_INDEXER_BATCH must be an integer from 1 to %d", maxIndexerBatch))
+	}
+	if c.MaxGas, err = uintVar("ERRAND_MAX_GAS", 6_000_000); err != nil || c.MaxGas < minMaxGas || c.MaxGas > maxMaxGas {
+		errs = append(errs, fmt.Errorf("ERRAND_MAX_GAS must be an integer from %d to %d", minMaxGas, maxMaxGas))
 	}
 	if c.PollInterval, err = durationVar("ERRAND_POLL_INTERVAL", 2*time.Second); err != nil {
 		errs = append(errs, err)

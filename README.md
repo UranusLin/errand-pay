@@ -47,6 +47,9 @@ Configuration is read from `ERRAND_*` environment variables (`core/config`):
 | `ERRAND_TRUST_PROXY` | `false` | take the client IP from the rightmost `X-Forwarded-For` (only behind a proxy that appends it) |
 | `ERRAND_MAX_VAULTS_PER_DAY` | `200` | sponsored vault deployments per 24 h |
 | `ERRAND_MAX_RELAYS_PER_DAY` | `5000` | all sponsored relay transactions per 24 h |
+| `ERRAND_MAX_GAS` | `6000000` | gas ceiling per sponsored transaction (100000-30000000), applied to the gas limit actually sent (estimate x 1.2); a call above it fails with `GasLimitTooHigh` and uses no nonce |
+
+PostgreSQL 15 or newer is required (the schema uses `NULLS NOT DISTINCT`); `task db:up` runs 17.
 
 Local dev database: `task db:up`, then `ERRAND_DATABASE_URL=postgres://errand:errand@localhost:55432/errand?sslmode=disable`. `core/store/migrations/0001_init.sql` was edited in place before the first deployment; a dev database created from an older version must be recreated (`task db:down && task db:up`).
 

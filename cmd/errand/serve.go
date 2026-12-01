@@ -28,6 +28,11 @@ import (
 
 const shutdownGrace = 10 * time.Second
 
+// instanceLockKey is the advisory-lock key serve holds. It is always
+// store.InstanceLockKey in production; tests replace it so they never take
+// the production key on a shared database.
+var instanceLockKey = store.InstanceLockKey
+
 // relayerKey parses ERRAND_RELAYER_PK. The returned error never contains any
 // part of the value (parser errors can echo characters of it).
 func relayerKey(raw string) (*ecdsa.PrivateKey, error) {
@@ -63,7 +68,7 @@ func serve(stderr io.Writer) int {
 
 	// One serve per database: the relayer owns the nonce sequence, and limits
 	// and SSE fan-out are in memory. Held on a dedicated connection until exit.
-	lock, err := store.AcquireInstanceLock(sigCtx, cfg.DatabaseURL, store.InstanceLockKey)
+	lock, err := store.AcquireInstanceLock(sigCtx, cfg.DatabaseURL, instanceLockKey)
 	if errors.Is(err, store.ErrInstanceLocked) {
 		return fail(errors.New("another errand serve instance is using this database"))
 	}
@@ -86,7 +91,7 @@ func serve(stderr io.Writer) int {
 		return fail(err)
 	}
 
-	rl := relayer.New(c, st, key, relayer.Options{Logger: log})
+	rl := relayer.New(c, st, key, relayer.Options{MaxGas: cfg.MaxGas, Logger: log})
 	ix := indexer.New(c, st, indexer.Options{
 		Confirmations: cfg.Confirmations, PollInterval: cfg.PollInterval, BatchSize: cfg.IndexerBatch, Logger: log,
 	})

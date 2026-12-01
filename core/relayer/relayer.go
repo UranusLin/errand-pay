@@ -71,6 +71,10 @@ type Result struct {
 	BlockNumber uint64
 }
 
+// DefaultMaxGas is the per-transaction gas ceiling when Options.MaxGas is 0.
+// createVault needs ~3.69M (x1.2 = ~4.43M), the heaviest sponsored call.
+const DefaultMaxGas = 6_000_000
+
 // Options tunes the relayer. Zero values select the defaults.
 type Options struct {
 	// ReceiptTimeout is how long a broadcast may stay without a receipt before
@@ -83,9 +87,10 @@ type Options struct {
 	MaxResends int
 	// GasMultiplier scales eth_estimateGas (default 1.2).
 	GasMultiplier float64
-	// MaxGas caps the gas limit of one sponsored transaction. A queued row
-	// whose estimate x GasMultiplier exceeds it is failed with GasLimitTooHigh
-	// before a nonce is assigned. 0 means no ceiling.
+	// MaxGas caps the gas limit of one sponsored transaction (the value put in
+	// the transaction, i.e. estimate x GasMultiplier). A queued row above it is
+	// failed with GasLimitTooHigh before a nonce is assigned. 0 selects
+	// DefaultMaxGas; there is no way to run uncapped.
 	MaxGas uint64
 	// Now is the clock used for receipt timeouts (default time.Now).
 	Now func() time.Time
@@ -105,6 +110,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.GasMultiplier <= 0 {
 		o.GasMultiplier = 1.2
+	}
+	if o.MaxGas == 0 {
+		o.MaxGas = DefaultMaxGas
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -370,7 +378,7 @@ func (r *Relayer) send(ctx context.Context, row store.RelayTx) error {
 		return nil
 	}
 	gas := uint64(float64(est) * r.opts.GasMultiplier)
-	if r.opts.MaxGas > 0 && gas > r.opts.MaxGas {
+	if gas > r.opts.MaxGas {
 		detail := fmt.Sprintf("gas limit %d exceeds the per-transaction ceiling %d", gas, r.opts.MaxGas)
 		r.log.Warn("gas above ceiling, failing row", "id", row.ID, "kind", row.Kind, "gas", gas, "max_gas", r.opts.MaxGas)
 		if err := r.st.FailQueued(ctx, row.ID, "GasLimitTooHigh", detail); err != nil {
