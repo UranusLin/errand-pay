@@ -68,7 +68,7 @@ All colours are OKLCH custom properties on `:root` (light) and `[data-theme="dar
 | `--fail-soft` | `oklch(0.95 0.03 28)` | `oklch(0.3 0.06 28)` | |
 | `--blocked` | `--ink` text; 45° hatch of `--rule-strong` on tracks and glyphs only | same | contract blocked a payment / paused vault |
 
-Contrast is verified with `scripts`-free arithmetic in `src/lib/__tests__/contrast.test.ts`
+Contrast is verified by computation in `src/lib/contrast.test.ts`
 (text roles ≥ 4.5:1 on `--paper` and `--sheet` in both themes; `--leash-ink` on `--leash` ≥ 4.5:1;
 `--control` ≥ 3:1 on `--sheet`, `--paper` and `--sunk`).
 
@@ -151,3 +151,34 @@ uppercase, `letter-spacing: .08em`, `--ink-2`.
 - Toasts as the only feedback; spinners without words; modals for routine actions.
 - More than one accent colour on a screen beyond the state colours.
 - Centered-everything SaaS hero with three identical feature cards and icons in circles.
+
+## Signing
+
+The wallet only ever signs, and the user must be able to check what. Rules for every owner
+operation (binding for later tasks):
+
+- **Verify before showing.** `verifyPrepared(request, prepared, vault, now)` must pass before
+  anything is shown or signed. It checks the chain, the AgentVault v1 domain of the owner's own
+  vault, the OwnerOp type, `keccak256(data) = dataHash`, nonce and deadline, the canonical encoding,
+  and every argument of the decoded calldata against the request. The wallet signer accepts only
+  its branded result. An independent `factory.vaultOf(owner)` read over the public RPC must agree
+  with the backend's vault (unreachable RPC: proceed, and say so in the summary).
+- **Summary from calldata, never from the form.** `describeOp` gives one plain sentence plus a
+  details list. Every address the user authorises (payee, withdraw destination, session key, each
+  merchant) is shown **in full, checksummed**, in mono, wrapping on small screens; never shortened.
+  Directory names are untrusted: they appear only after the full address, as a secondary note
+  ("labelled "Aevum Air" by the directory").
+- **USD is checked, not trusted.** `createTask` leads with "You are authorising up to $X (= Y tUSD8)
+  for this task". When a USD figure is shown, pass it with the rate in `display`;
+  `verifyPrepared` recomputes it with the backend's half-up rule (`usdToBase`) and refuses any
+  difference. Without a USD figure, show tUSD8 only.
+- **`createTask.merchants` must be sorted bytewise ascending** (the backend's canonical order):
+  `verifyPrepared` compares the array in order, so an unsorted request is refused as a mismatch.
+- **Errors.** A payload mismatch: "The server prepared something different from what you asked
+  for. Nothing was signed." A deadline that is off for the device: "The request's expiry looks
+  wrong for your device clock…". The backend's `deadline-expired`: "That took too long to sign.
+  Start again." Each retry starts from prepare (a new nonce).
+- **Indexer lag.** After "Confirmed on chain. Waiting for the indexer…", forms hold the submitted
+  values read-only for at most 2 minutes. The hold is released when the read shows them, when it
+  shows something else ("Changed elsewhere"), or on timeout ("Still waiting for the indexer.
+  Showing the last confirmed values — reload to check again.").

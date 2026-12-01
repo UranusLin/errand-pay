@@ -4,7 +4,8 @@
  * (keccak256(data) = dataHash, nonce, deadline), and that the calldata decodes to exactly the
  * operation and arguments the caller asked for. Pure and synchronous.
  */
-import { decodeFunctionData, keccak256, type Address, type Hex } from "viem";
+import { decodeFunctionData, encodeFunctionData, keccak256, type Address, type Hex } from "viem";
+import { AmountError, usdToBase } from "./amount";
 import { CHAIN_ID } from "./chain";
 import { toViemTypedData, type ViemTypedData } from "./typedData";
 import { VAULT_OWNER_ABI } from "./vaultAbi";
@@ -32,9 +33,21 @@ export type DecodedOp =
   | { op: "approve" | "reject"; id: bigint }
   | { op: "confirmOrder" | "disputeOrder"; orderKey: Hex };
 
+/**
+ * Display-only USD figures the user saw. When given, they are cross-checked against the decoded
+ * tUSD8 amounts with the backend's conversion (core/commerce ToBaseUnits): a mismatch is refused.
+ */
+export interface DisplayAmounts {
+  usdBudget?: string;
+  usdMaxPerPurchase?: string;
+  /** Demo rate, tUSD8 per USD (e.g. "0.01"). Required whenever a USD figure is given. */
+  rate?: string;
+}
+
 export interface PrepareRequest {
   op: string;
   params: Record<string, unknown>;
+  display?: DisplayAmounts;
 }
 
 export interface PreparedOp {
@@ -44,9 +57,29 @@ export interface PreparedOp {
   data: string;
 }
 
-export type VerifyResult =
-  | { ok: true; decoded: DecodedOp; typed: ViemTypedData; deadline: bigint }
-  | { ok: false; reason: string };
+declare const verifiedBrand: unique symbol;
+
+/**
+ * A prepare response that passed verifyPrepared. Only verifyPrepared can make one (TypeScript
+ * brand + runtime registry), and the wallet signer accepts nothing else.
+ */
+export type VerifiedPrepared = {
+  readonly decoded: DecodedOp;
+  readonly typed: ViemTypedData;
+  readonly deadline: bigint;
+  readonly display?: DisplayAmounts;
+  readonly [verifiedBrand]: true;
+};
+
+const registry = new WeakSet<object>();
+
+/** Runtime half of the brand: true only for objects created by verifyPrepared. */
+export function isVerified(v: unknown): v is VerifiedPrepared {
+  return typeof v === "object" && v !== null && registry.has(v);
+}
+
+/** `mismatch`: the server prepared something else. `clock`: the deadline is off for this device. */
+export type VerifyResult = { ok: true; verified: VerifiedPrepared } | { ok: false; kind: "mismatch" | "clock"; reason: string };
 
 const HEX = /^0x[0-9a-fA-F]*$/;
 const DEC = /^\d+$/;
@@ -65,7 +98,14 @@ const DOMAIN_TYPE = [
   { name: "verifyingContract", type: "address" },
 ];
 
-class Mismatch extends Error {}
+class Mismatch extends Error {
+  constructor(
+    message: string,
+    readonly kind: "mismatch" | "clock" = "mismatch",
+  ) {
+    super(message);
+  }
+}
 const fail = (reason: string): never => {
   throw new Mismatch(reason);
 };
@@ -104,6 +144,16 @@ function expectEq<T>(got: T, want: T, what: string) {
   if (got !== want) fail(`${what} differs from the request`);
 }
 
+function usd(value: string | undefined, rate: string | undefined, what: string): bigint | null {
+  if (value === undefined) return null;
+  if (rate === undefined) return fail(`a USD ${what} was given without a rate`);
+  try {
+    return usdToBase(value, rate);
+  } catch (e) {
+    return fail(`USD ${what} is not convertible: ${e instanceof AmountError ? e.message : "bad input"}`);
+  }
+}
+
 /** Decodes the calldata and compares every argument with the request. */
 function decodeAndMatch(req: PrepareRequest, data: Hex): DecodedOp {
   let decoded: { functionName: string; args: readonly unknown[] };
@@ -112,6 +162,12 @@ function decodeAndMatch(req: PrepareRequest, data: Hex): DecodedOp {
   } catch {
     return fail("calldata is not an allow-listed vault owner function");
   }
+  // Canonical encoding only: re-encoding the decoded call must reproduce the calldata exactly
+  // (rejects trailing bytes and non-canonical encodings).
+  const again = encodeFunctionData({ abi: VAULT_OWNER_ABI, functionName: decoded.functionName, args: decoded.args } as Parameters<
+    typeof encodeFunctionData
+  >[0]);
+  if (again.toLowerCase() !== data.toLowerCase()) fail("calldata is not canonically encoded");
   if (decoded.functionName !== req.op) fail(`calldata calls ${decoded.functionName}, not ${req.op}`);
   const p = req.params;
   const a = decoded.args;
@@ -148,6 +204,12 @@ function decodeAndMatch(req: PrepareRequest, data: Hex): DecodedOp {
       if (!Array.isArray(p.merchants)) fail("requested merchants is not an array");
       const want = (p.merchants as unknown[]).map((m, i) => address(m, `merchants[${i}]`));
       if (want.length !== t.merchants.length || want.some((m, i) => m !== lc(t.merchants[i]))) fail("merchants differ from the request");
+      // The USD the user saw must convert to exactly the tUSD8 in the calldata.
+      const d = req.display ?? {};
+      const budgetUsd = usd(d.usdBudget, d.rate, "budget");
+      if (budgetUsd !== null && budgetUsd !== t.budget) fail("the USD budget does not match the tUSD8 budget");
+      const maxUsd = usd(d.usdMaxPerPurchase, d.rate, "max per purchase");
+      if (maxUsd !== null && maxUsd !== t.maxPerPurchase) fail("the USD max per purchase does not match the tUSD8 amount");
       return { op: "createTask", ...t };
     }
     case "revokeTask":
@@ -208,14 +270,19 @@ export function verifyPrepared(req: PrepareRequest, prep: PreparedOp, vault: str
     if (String(message.deadline) !== String(prep.deadline)) fail("message deadline differs");
     const deadline = BigInt(String(prep.deadline));
     const now = BigInt(Math.floor(nowSeconds));
-    if (deadline <= now) fail("deadline has passed");
-    if (deadline > now + BigInt(MAX_DEADLINE_AHEAD_S)) fail("deadline is more than an hour ahead");
 
     // Calldata ↔ request.
     const decoded = decodeAndMatch(req, prep.data as Hex);
-    return { ok: true, decoded, typed: toViemTypedData(td), deadline };
+
+    // Clock last: a payload that differs is a mismatch whatever the time says.
+    if (deadline <= now) throw new Mismatch("deadline has passed", "clock");
+    if (deadline > now + BigInt(MAX_DEADLINE_AHEAD_S)) throw new Mismatch("deadline is more than an hour ahead", "clock");
+
+    const verified = Object.freeze({ decoded, typed: toViemTypedData(td), deadline, display: req.display }) as VerifiedPrepared;
+    registry.add(verified);
+    return { ok: true, verified };
   } catch (e) {
-    if (e instanceof Mismatch) return { ok: false, reason: e.message };
-    return { ok: false, reason: e instanceof Error ? e.message : "unverifiable" };
+    if (e instanceof Mismatch) return { ok: false, kind: e.kind, reason: e.message };
+    return { ok: false, kind: "mismatch", reason: e instanceof Error ? e.message : "unverifiable" };
   }
 }

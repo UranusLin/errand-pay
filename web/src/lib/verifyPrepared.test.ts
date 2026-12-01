@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import golden from "./__fixtures__/prepare-setPaused.json";
 import { FIXTURE_NOW_S as NOW, FIXTURE_VAULT as VAULT, calldata, preparedFor } from "./__fixtures__/prepared";
-import { verifyPrepared } from "./verifyPrepared";
+import { isVerified, verifyPrepared } from "./verifyPrepared";
 
 const PAYEE = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC";
 const TASK = `0x${"ab".repeat(32)}`;
@@ -14,7 +14,8 @@ const reason = (r: ReturnType<typeof verifyPrepared>) => (r.ok ? "ok" : r.reason
 describe("verifyPrepared", () => {
   it("accepts the golden backend response verbatim", () => {
     const r = verifyPrepared({ op: "setPaused", params: { paused: true } }, golden.response, VAULT, NOW);
-    expect(r).toMatchObject({ ok: true, decoded: { op: "setPaused", paused: true }, deadline: 2000000000n });
+    expect(r).toMatchObject({ ok: true, verified: { decoded: { op: "setPaused", paused: true }, deadline: 2000000000n } });
+    expect(r.ok && isVerified(r.verified)).toBe(true);
   });
 
   it("accepts every op the dashboard and the next task send", () => {
@@ -87,7 +88,9 @@ describe("verifyPrepared", () => {
     expect(reason(verifyPrepared(rulesReq, p, VAULT, NOW))).toBe("message nonce differs");
   });
 
-  it("stale deadline and a deadline too far ahead", () => {
+  it("stale deadline and a deadline too far ahead are a clock problem, not a mismatch", () => {
+    const r = verifyPrepared(rulesReq, preparedFor(rulesData, { deadline: String(NOW) }), VAULT, NOW);
+    expect(r).toEqual({ ok: false, kind: "clock", reason: "deadline has passed" });
     expect(reason(verifyPrepared(rulesReq, preparedFor(rulesData, { deadline: String(NOW) }), VAULT, NOW))).toBe("deadline has passed");
     expect(reason(verifyPrepared(rulesReq, preparedFor(rulesData, { deadline: String(NOW + 3601) }), VAULT, NOW))).toBe(
       "deadline is more than an hour ahead",
@@ -111,5 +114,81 @@ describe("verifyPrepared", () => {
     expect(reason(verifyPrepared(rulesReq, preparedFor(transfer as `0x${string}`), VAULT, NOW))).toBe(
       "calldata is not an allow-listed vault owner function",
     );
+  });
+});
+
+describe("verifyPrepared hardening", () => {
+  it("rejects trailing bytes after canonical calldata", () => {
+    const padded = `${rulesData}00000000` as `0x${string}`;
+    expect(reason(verifyPrepared(rulesReq, preparedFor(padded), VAULT, NOW))).toBe("calldata is not canonically encoded");
+  });
+
+  it("a hand-made object is never 'verified'", () => {
+    expect(isVerified({ decoded: {}, typed: {}, deadline: 1n })).toBe(false);
+    expect(isVerified(null)).toBe(false);
+  });
+
+  const task = (budget: bigint, maxPerPurchase: bigint) => ({
+    taskId: TASK,
+    sessionKey: PAYEE,
+    budget,
+    hotAllowance: 0n,
+    expiry: 1n,
+    merchants: [],
+    maxPerPurchase,
+    constraintsHash: HASH,
+  });
+  const taskParams = (budget: string, max: string) => ({
+    taskId: TASK,
+    sessionKey: PAYEE,
+    budget,
+    hotAllowance: "0",
+    expiry: "1",
+    merchants: [],
+    maxPerPurchase: max,
+    constraintsHash: HASH,
+  });
+
+  it("USD budget must convert to the decoded tUSD8 budget ($268.00 at 0.01 = 2.68 tUSD8)", () => {
+    const data = calldata("createTask", [task(2_680_000n, 100n)]);
+    const ok = verifyPrepared(
+      { op: "createTask", params: taskParams("2680000", "100"), display: { usdBudget: "268.00", usdMaxPerPurchase: "0.01", rate: "0.01" } },
+      preparedFor(data),
+      VAULT,
+      NOW,
+    );
+    expect(reason(ok)).toBe("ok");
+  });
+
+  it("a wrong USD figure is refused (would print $300.00 (= 2.68 tUSD8))", () => {
+    const data = calldata("createTask", [task(2_680_000n, 100n)]);
+    const r = verifyPrepared(
+      { op: "createTask", params: taskParams("2680000", "100"), display: { usdBudget: "300.00", rate: "0.01" } },
+      preparedFor(data),
+      VAULT,
+      NOW,
+    );
+    expect(r).toEqual({ ok: false, kind: "mismatch", reason: "the USD budget does not match the tUSD8 budget" });
+  });
+
+  it("a wrong USD max per purchase is refused", () => {
+    const data = calldata("createTask", [task(2_680_000n, 100n)]);
+    expect(
+      reason(
+        verifyPrepared(
+          { op: "createTask", params: taskParams("2680000", "100"), display: { usdMaxPerPurchase: "1.00", rate: "0.01" } },
+          preparedFor(data),
+          VAULT,
+          NOW,
+        ),
+      ),
+    ).toBe("the USD max per purchase does not match the tUSD8 amount");
+  });
+
+  it("a USD figure without a rate cannot be verified", () => {
+    const data = calldata("createTask", [task(2_680_000n, 100n)]);
+    expect(
+      reason(verifyPrepared({ op: "createTask", params: taskParams("2680000", "100"), display: { usdBudget: "268.00" } }, preparedFor(data), VAULT, NOW)),
+    ).toBe("a USD budget was given without a rate");
   });
 });

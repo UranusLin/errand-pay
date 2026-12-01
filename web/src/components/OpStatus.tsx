@@ -3,6 +3,7 @@
 import type { ReactNode } from "react";
 import { problemMessage } from "@/lib/api";
 import { explorerTx } from "@/lib/chain";
+import type { OpSummary } from "@/lib/describeOp";
 import type { OwnerOpState } from "@/lib/ownerOp";
 import { CopyButton, ExternalLink, StatusPill, Tick, cx, type Tone } from "./ui";
 
@@ -26,6 +27,40 @@ export function revertCopy(errorName?: string, reason?: string): string {
   if (reason) return `The contract rejected it: ${reason}`;
   if (errorName) return `The contract rejected it: ${errorName}`;
   return "The transaction failed on chain.";
+}
+
+/**
+ * What the user is about to sign, built only from the verified calldata: one sentence, then
+ * every authorised value in full (addresses complete and checksummed). Untrusted labels are
+ * secondary notes after the value. Screen readers get the same content as one plain sentence.
+ */
+export function SigningSummary({ summary }: { summary: OpSummary }) {
+  return (
+    <div data-testid="op-summary" className="basis-full rounded-sm border border-control bg-sunk p-3">
+      <p className="sr-only" data-testid="op-summary-text">
+        {summary.text}
+      </p>
+      <div aria-hidden>
+        <p className="font-medium text-ink">{summary.headline}</p>
+        {summary.lines.length ? (
+          <dl className="mt-2 grid gap-x-4 gap-y-1.5 text-sm sm:grid-cols-[max-content_minmax(0,1fr)]">
+            {summary.lines.map((l, i) => (
+              <div key={`${l.label}-${i}`} className="contents">
+                <dt className="text-xs text-ink-2 sm:pt-0.5">{l.label}</dt>
+                <dd className="min-w-0">
+                  <span className={cx("text-ink", l.kind === "address" || l.kind === "amount" || l.kind === "text" ? "num break-all" : "")}>
+                    {l.value}
+                  </span>
+                  {l.note ? <span className="block text-xs text-ink-2">{l.note}</span> : null}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        ) : null}
+        <p className="mt-2 text-xs text-ink-2">{summary.footer}</p>
+      </div>
+    </div>
+  );
 }
 
 interface Props {
@@ -52,8 +87,7 @@ export function OpStatus({ state, success, className, onRetry }: Props) {
       break;
     case "signing":
       pill = "Sign in wallet";
-      // Built from the verified calldata, not from the form.
-      text = <span data-testid="op-summary">{state.summary}</span>;
+      text = "Check your wallet. Compare it with what you are signing:";
       break;
     case "relaying":
       pill = "Relaying";
@@ -113,7 +147,8 @@ export function OpStatus({ state, success, className, onRetry }: Props) {
         {pill}
         {busy ? <Tick /> : null}
       </StatusPill>
-      <span className={cx(tone === "fail" ? "text-fail" : state.state === "signing" ? "text-ink" : "text-ink-2")}>{text}</span>
+      <span className={cx(tone === "fail" ? "text-fail" : "text-ink-2")}>{text}</span>
+      {state.state === "signing" ? <SigningSummary summary={state.summary} /> : null}
       {hash ? (
         <ExternalLink href={explorerTx(hash)} className="num text-xs text-ink-2">
           {`${hash.slice(0, 10)}…`}

@@ -12,9 +12,9 @@
  * The wallet only signs typed data; the relayer sends the transaction.
  */
 import { ApiError, NetworkError, apiFetch, errorMessage, type ApiProblem } from "./api";
-import { describeOp, type DescribeContext } from "./describeOp";
-import type { ViemTypedData } from "./typedData";
-import { verifyPrepared, type DecodedOp, type PreparedOp } from "./verifyPrepared";
+import { describeOp, type OpSummary } from "./describeOp";
+import type { VaultCheck } from "./vaultCheck";
+import { verifyPrepared, type DecodedOp, type DisplayAmounts, type PreparedOp, type VerifiedPrepared } from "./verifyPrepared";
 
 export type Hex = `0x${string}`;
 
@@ -40,7 +40,7 @@ interface TxRef {
 export type OwnerOpState =
   | { state: "idle" }
   | { state: "preparing" }
-  | { state: "signing"; summary: string; decoded: DecodedOp }
+  | { state: "signing"; summary: OpSummary; decoded: DecodedOp }
   | ({ state: "relaying" } & Partial<TxRef>)
   | ({ state: "mined" } & TxRef)
   | ({ state: "mined-not-indexed" } & TxRef)
@@ -61,10 +61,12 @@ export const BUSY_STATES: readonly OwnerOpStateName[] = ["preparing", "signing",
 export const isBusy = (s: OwnerOpState) => BUSY_STATES.includes(s.state);
 
 export const MISMATCH_MESSAGE = "The server prepared something different from what you asked for. Nothing was signed.";
+export const CLOCK_MESSAGE = "The request's expiry looks wrong for your device clock. Check your device time and try again.";
 
 export interface OwnerOpDeps {
   fetch: typeof fetch;
-  signTypedData: (td: ViemTypedData) => Promise<Hex>;
+  /** Signs only what verifyPrepared produced (branded; checked again at runtime by the signer). */
+  signTypedData: (v: VerifiedPrepared) => Promise<Hex>;
   /** Must reject (AbortError) when `signal` aborts. Use `abortableSleep`. */
   sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   uuid: () => string;
@@ -73,6 +75,10 @@ export interface OwnerOpDeps {
   onState?: (s: OwnerOpState) => void;
   /** Aborting stops all fetches and sleeps; nothing is emitted afterwards. */
   signal?: AbortSignal;
+  /** Independent vault check (factory.vaultOf(owner) over the public RPC); omitted = skipped. */
+  checkVault?: (vault: string) => Promise<VaultCheck>;
+  /** Called when a flow is aborted after the relay accepted its tx (keep confirming it elsewhere). */
+  onAbandoned?: (txId: string) => void;
 }
 
 /** A read endpoint and the predicate that says the indexer reflects the change. */
@@ -244,8 +250,10 @@ export interface OwnerOpRequest {
   confirm: Confirm;
   /** The owner's vault (from GET /vault): the typed data must be for this verifyingContract. */
   vault: string;
-  /** Display-only extras for the signing summary (e.g. a task's USD budget). */
-  describe?: Omit<DescribeContext, "deadline" | "now">;
+  /** USD figures the user saw (cross-checked against the calldata by verifyPrepared). */
+  display?: DisplayAmounts;
+  /** Untrusted directory labels for addresses (lower-case address → name). */
+  names?: Record<string, string>;
 }
 
 const IDLE: OwnerOpState = { state: "idle" };
@@ -257,6 +265,7 @@ const IDLE: OwnerOpState = { state: "idle" };
  */
 export async function runOwnerOp(req: OwnerOpRequest, deps: OwnerOpDeps): Promise<OwnerOpState> {
   const emit = emitter(deps);
+  let relayed: string | null = null;
   try {
     emit({ state: "preparing" });
     let prep: PreparedOp;
@@ -272,14 +281,27 @@ export async function runOwnerOp(req: OwnerOpRequest, deps: OwnerOpDeps): Promis
     checkAbort(deps);
 
     const nowS = Math.floor(deps.now() / 1000);
-    const v = verifyPrepared(req, prep, req.vault, nowS);
-    if (!v.ok) return emit({ state: "error", message: MISMATCH_MESSAGE, detail: v.reason });
-    const summary = describeOp(v.decoded, { ...req.describe, deadline: v.deadline, now: nowS });
+    const v = verifyPrepared({ op: req.op, params: req.params, display: req.display }, prep, req.vault, nowS);
+    if (!v.ok) return emit({ state: "error", message: v.kind === "clock" ? CLOCK_MESSAGE : MISMATCH_MESSAGE, detail: v.reason });
 
-    emit({ state: "signing", summary, decoded: v.decoded });
+    const vaultCheck = deps.checkVault ? await deps.checkVault(req.vault) : "match";
+    checkAbort(deps);
+    if (vaultCheck === "mismatch") {
+      return emit({ state: "error", message: MISMATCH_MESSAGE, detail: "the vault address differs from AgentVaultFactory.vaultOf(owner)" });
+    }
+    const { decoded, deadline } = v.verified;
+    const summary = describeOp(decoded, {
+      ...req.display,
+      names: req.names,
+      deadline,
+      now: nowS,
+      vaultUnverified: vaultCheck === "unverified",
+    });
+
+    emit({ state: "signing", summary, decoded });
     let signature: Hex;
     try {
-      signature = await deps.signTypedData(v.typed);
+      signature = await deps.signTypedData(v.verified);
     } catch (e) {
       if (isUserRejection(e)) return emit({ state: "rejected" });
       return emit({ state: "error", message: e instanceof SignError ? e.message : "The wallet could not sign this operation." });
@@ -313,10 +335,14 @@ export async function runOwnerOp(req: OwnerOpRequest, deps: OwnerOpDeps): Promis
         return emit(errorState(e));
       }
     }
+    relayed = tx.id;
     emit({ state: "relaying", txId: tx.id, txHash: tx.txHash });
     return await afterRelay(tx.id, req.confirm, deps, emit);
   } catch (e) {
-    if (isAbort(e)) return IDLE;
+    if (isAbort(e)) {
+      if (relayed) deps.onAbandoned?.(relayed);
+      return IDLE;
+    }
     throw e;
   }
 }
@@ -332,6 +358,7 @@ export async function runCreateVault(
   confirm: Confirm = { path: "/api/v1/vault", predicate: (b) => !!b && typeof b === "object" && "vault" in b },
 ): Promise<OwnerOpState> {
   const emit = emitter(deps);
+  let relayed: string | null = null;
   try {
     emit({ state: "relaying" });
     let res: CreateVaultResponse;
@@ -345,10 +372,14 @@ export async function runCreateVault(
     if (res.tx.status === "failed" || res.tx.status === "dropped") {
       return emit({ state: "failed", txId: res.tx.id, txHash: res.tx.txHash, dropped: res.tx.status === "dropped" });
     }
+    relayed = res.tx.id;
     emit({ state: "relaying", txId: res.tx.id, txHash: res.tx.txHash });
     return await afterRelay(res.tx.id, confirm, deps, emit);
   } catch (e) {
-    if (isAbort(e)) return IDLE;
+    if (isAbort(e)) {
+      if (relayed) deps.onAbandoned?.(relayed);
+      return IDLE;
+    }
     throw e;
   }
 }

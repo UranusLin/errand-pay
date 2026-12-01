@@ -6,6 +6,7 @@ import {
   formatUnits,
   parseUnits,
   tryParseUnits,
+  MAX_UINT128,
 } from "./amount";
 
 describe("parseUnits", () => {
@@ -107,5 +108,37 @@ describe("formatDual (mirrors core/commerce TestFormatDual)", () => {
     ["999.00", "1000000", "0.001001", "$999.00 → 1.00 tUSD8 (demo rate 0.001001)"],
   ])("%s at %s", (usd, base, rate, want) => {
     expect(formatDual(usd, base, rate)).toBe(want);
+  });
+});
+
+describe("usdToBase (mirrors core/commerce TestToBaseUnits_table)", async () => {
+  const { usdToBase } = await import("./amount");
+  it.each([
+    ["268.00", "0.01", 2680000n],
+    ["0.01", "0.01", 100n],
+    ["0.00", "0.01", 0n],
+    ["1", "1", 1000000n],
+    ["1.5", "2", 3000000n],
+    ["0.01", "0.000001", 0n],
+    ["0.50", "0.000001", 1n],
+    ["0.49", "0.000001", 0n],
+    ["1.51", "0.000001", 2n],
+    ["1.50", "0.000001", 2n],
+    ["1.49", "0.000001", 1n],
+    ["0.05", "0.00001", 1n],
+    ["0.04", "0.00001", 0n],
+    ["1234567.89", "0.01", 12345678900n],
+  ])("$%s at %s", (usd, rate, want) => {
+    expect(usdToBase(usd, rate)).toBe(want);
+  });
+  it.each([["0.005", "0.01"], ["-1.00", "0.01"], ["1e2", "0.01"], [" 1.00", "0.01"], ["1.00", "0"], ["1.00", "0.0000001"]])(
+    "rejects $%s at %s",
+    (usd, rate) => {
+      expect(() => usdToBase(usd, rate)).toThrow(AmountError);
+    },
+  );
+  it("rejects overflow like the backend", () => {
+    expect(usdToBase("340282366920938463463374607431768.21", "1") <= MAX_UINT128).toBe(true);
+    expect(() => usdToBase("340282366920938463463374607431768.22", "1")).toThrow(/too large/);
   });
 });

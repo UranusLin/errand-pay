@@ -1,11 +1,12 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { toFunctionSelector } from "viem";
 import { describe, expect, it } from "vitest";
 import { OWNER_OP_NAMES, VAULT_OWNER_ABI } from "./vaultAbi";
 
-// Selectors from the compiled AgentVault artifact (forge methodIdentifiers), independent of viem.
-const ARTIFACT_SELECTORS: Record<string, string> = {
+// Pinned selectors (forge methodIdentifiers at the time of writing), used when the forge output
+// is absent (the web CI job does not build contracts).
+const PINNED_SELECTORS: Record<string, string> = {
   setRules: "0x65be2e5f",
   setPayee: "0x34764f3d",
   setPaused: "0x16c38b3c",
@@ -20,9 +21,30 @@ const ARTIFACT_SELECTORS: Record<string, string> = {
   disputeOrder: "0x3e4e3792",
 };
 
+const ARTIFACT = path.join(import.meta.dirname, "..", "..", "..", "contracts", "out", "AgentVault.sol", "AgentVault.json");
+
+/** name → selector from the forge artifact when it exists, else the pinned constants. */
+function expectedSelectors(): { source: string; selectors: Record<string, string> } {
+  if (!existsSync(ARTIFACT)) {
+    console.info(`vaultAbi.test: ${ARTIFACT} not found (no forge build); using pinned selectors`);
+    return { source: "pinned", selectors: PINNED_SELECTORS };
+  }
+  const ids = (JSON.parse(readFileSync(ARTIFACT, "utf8")) as { methodIdentifiers: Record<string, string> }).methodIdentifiers;
+  const selectors: Record<string, string> = {};
+  for (const [sig, sel] of Object.entries(ids)) selectors[sig.slice(0, sig.indexOf("("))] = `0x${sel}`;
+  return { source: "artifact", selectors };
+}
+
 describe("VAULT_OWNER_ABI", () => {
-  it("selectors match the compiled contract", () => {
-    for (const f of VAULT_OWNER_ABI) expect(toFunctionSelector(f), f.name).toBe(ARTIFACT_SELECTORS[f.name]);
+  it("selectors match the compiled contract (artifact when built, pinned otherwise)", () => {
+    const { selectors } = expectedSelectors();
+    for (const f of VAULT_OWNER_ABI) expect(toFunctionSelector(f)).toBe(selectors[f.name]);
+  });
+
+  it("the pinned constants agree with the artifact when it exists", () => {
+    const { source, selectors } = expectedSelectors();
+    const want = source === "artifact" ? PINNED_SELECTORS : selectors;
+    expect(Object.fromEntries(Object.keys(PINNED_SELECTORS).map((n) => [n, selectors[n]]))).toEqual(want);
   });
 
   it("covers exactly the owner ops allow-listed in docs/api.md", () => {

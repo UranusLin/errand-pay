@@ -160,6 +160,7 @@ export function problemMessage(p: ApiProblem): string {
     case "daily-relay-cap":
       return `The demo relayer's daily transaction budget is used up. ${wait}`;
   }
+  if (problemKind(p) === "deadline-expired") return "That took too long to sign. Start again.";
   if (problemKind(p) === "bad-signer") {
     return "That signature isn't from the account you signed in with. Switch account in your wallet, or sign out and sign in again.";
   }

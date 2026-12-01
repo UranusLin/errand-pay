@@ -1,8 +1,10 @@
+import { problemMessage } from "./api";
 import { describe, expect, it, vi } from "vitest";
 import golden from "./__fixtures__/prepare-setPaused.json";
 import { FIXTURE_NOW_S, FIXTURE_VAULT, calldata, preparedFor } from "./__fixtures__/prepared";
+import { isVerified } from "./verifyPrepared";
 import { afterEach } from "vitest";
-import { MISMATCH_MESSAGE, SignError, abortableSleep, createOwnerOpRunner, isUserRejection, runCreateVault, runOwnerOp, type OwnerOpDeps, type OwnerOpState } from "./ownerOp";
+import { CLOCK_MESSAGE, MISMATCH_MESSAGE, SignError, abortableSleep, createOwnerOpRunner, isUserRejection, runCreateVault, runOwnerOp, type OwnerOpDeps, type OwnerOpState } from "./ownerOp";
 
 type Handler = (url: string, init: RequestInit) => Response | Promise<Response>;
 
@@ -69,16 +71,20 @@ describe("runOwnerOp", () => {
     expect(states.map((s) => s.state)).toEqual(["preparing", "signing", "relaying", "relaying", "relaying", "mined", "indexed"]);
     expect(states[1]).toMatchObject({
       state: "signing",
-      summary: "You are signing: pause the vault (all payments stop). Expires in 10 min. This sends nothing from your wallet.",
+      summary: {
+        headline: "You are pausing your vault: every payment stops.",
+        lines: [{ label: "Signature expires", value: "in 10 min", kind: "time" }],
+      },
     });
 
     // prepare body
     expect(JSON.parse(String(calls[0]!.init.body))).toEqual({ op: "setPaused", params: { paused: true } });
     // signed the typed data from the response, converted for viem only
     const signed = (d.signTypedData as ReturnType<typeof vi.fn>).mock.calls[0]![0];
-    expect(signed.domain).toEqual(golden.response.typedData.domain);
-    expect(signed.primaryType).toBe("OwnerOp");
-    expect(signed.message.nonce).toBe(1n);
+    expect(isVerified(signed)).toBe(true);
+    expect(signed.typed.domain).toEqual(golden.response.typedData.domain);
+    expect(signed.typed.primaryType).toBe("OwnerOp");
+    expect(signed.typed.message.nonce).toBe(1n);
     // relay body + idempotency key
     const relay = calls[1]!;
     expect(new Headers(relay.init.headers).get("idempotency-key")).toBe("key-1");
@@ -347,10 +353,10 @@ describe("verification before signing", () => {
       { op: "setRules", params: { dailyLimit: "50000000", autoApproveThreshold: "5500000", paused: false }, confirm, vault: FIXTURE_VAULT },
       d,
     );
-    expect(states.find((s) => s.state === "signing")).toMatchObject({
-      summary:
-        "You are signing: set rules: daily limit 50.00 tUSD8, auto-approve up to 5.50 tUSD8, not paused. Expires in 10 min. This sends nothing from your wallet.",
-    });
+    const signing = states.find((s) => s.state === "signing");
+    expect(signing?.state === "signing" && signing.summary.text).toBe(
+      "You are signing new rules for your vault. Daily limit: 50.00 tUSD8. Auto-approve up to: 5.50 tUSD8. Paused: No. Signature expires: in 10 min. This sends nothing from your wallet.",
+    );
   });
 });
 
@@ -455,5 +461,64 @@ describe("createOwnerOpRunner", () => {
     expect(await p).toEqual({ state: "idle" });
     expect(seen.length).toBe(n);
     vi.useRealTimers();
+  });
+});
+
+describe("round 2: clock, vault check, abandoned tx", () => {
+  it("a deadline off for the device clock gets its own message", async () => {
+    const { fetch } = backend({ "POST /api/v1/vault/ops/prepare": [prepareOk] });
+    const { d } = deps(fetch, { now: () => 2_100_000_000 * 1000 });
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
+    expect(out).toEqual({ state: "error", message: CLOCK_MESSAGE, detail: "deadline has passed" });
+    expect(d.signTypedData).not.toHaveBeenCalled();
+  });
+
+  it("vault mismatch against the factory: refused, nothing signed", async () => {
+    const { fetch } = backend({ "POST /api/v1/vault/ops/prepare": [prepareOk] });
+    const { d } = deps(fetch, { checkVault: async () => "mismatch" });
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
+    expect(out).toMatchObject({ state: "error", message: MISMATCH_MESSAGE });
+    expect(d.signTypedData).not.toHaveBeenCalled();
+  });
+
+  it("vault unverifiable (RPC down): proceeds, and the summary says so", async () => {
+    const { fetch } = backend({
+      "POST /api/v1/vault/ops/prepare": [prepareOk],
+      "POST /api/v1/vault/ops": [() => json(422, { type: "urn:errand:problem:contract-revert", title: "X", status: 422, detail: "", errorName: "X" })],
+    });
+    const { d, states } = deps(fetch, { checkVault: async () => "unverified" });
+    await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
+    expect(d.signTypedData).toHaveBeenCalledTimes(1);
+    const signing = states.find((s) => s.state === "signing");
+    expect(signing?.state === "signing" && signing.summary.lines).toContainEqual({
+      label: "Vault",
+      value: "could not independently verify the vault address",
+      kind: "text",
+    });
+  });
+
+  it("abort after the relay accepted the tx hands the id over", async () => {
+    vi.useFakeTimers();
+    const { fetch } = backend({
+      "POST /api/v1/vault/ops/prepare": [prepareOk],
+      "POST /api/v1/vault/ops": [relayOk],
+      "GET /api/v1/txs/tx1": [() => json(200, { id: "tx1", status: "sent", txHash: null })],
+    });
+    const ctrl = new AbortController();
+    const abandoned: string[] = [];
+    const { d } = deps(fetch, { sleep: abortableSleep, signal: ctrl.signal, onAbandoned: (id) => abandoned.push(id) });
+    const run = runOwnerOp({ op: "setPaused", params: { paused: true }, confirm, vault: FIXTURE_VAULT }, d);
+    await vi.advanceTimersByTimeAsync(2_000);
+    ctrl.abort();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await run).toEqual({ state: "idle" });
+    expect(abandoned).toEqual(["tx1"]);
+    vi.useRealTimers();
+  });
+
+  it("the backend's deadline-expired problem has its own copy", () => {
+    expect(problemMessage({ type: "urn:errand:problem:deadline-expired", title: "ErrDeadlineExpired", status: 400, detail: "x" })).toBe(
+      "That took too long to sign. Start again.",
+    );
   });
 });

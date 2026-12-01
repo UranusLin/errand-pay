@@ -1,61 +1,98 @@
 import { describe, expect, it } from "vitest";
-import { describeOp } from "./describeOp";
+import { describeOp, type SummaryLine } from "./describeOp";
 import type { DecodedOp } from "./verifyPrepared";
 
 const A = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC" as const;
+const A_LOWER = A.toLowerCase() as `0x${string}`;
+const B = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" as const;
 const H = `0x${"ab".repeat(32)}` as const;
 const ctx = { deadline: 1_000_600n, now: 1_000_000 };
-const tail = " Expires in 10 min. This sends nothing from your wallet.";
+const expiry: SummaryLine = { label: "Signature expires", value: "in 10 min", kind: "time" };
 
 describe("describeOp", () => {
-  const cases: [DecodedOp, string][] = [
+  const cases: [DecodedOp, string, SummaryLine[]][] = [
     [
       { op: "setRules", dailyLimit: 50_000_000n, autoApproveThreshold: 5_500_000n, paused: false },
-      "You are signing: set rules: daily limit 50.00 tUSD8, auto-approve up to 5.50 tUSD8, not paused.",
+      "You are signing new rules for your vault.",
+      [
+        { label: "Daily limit", value: "50.00 tUSD8", kind: "amount" },
+        { label: "Auto-approve up to", value: "5.50 tUSD8", kind: "amount" },
+        { label: "Paused", value: "No", kind: "text" },
+      ],
     ],
-    [{ op: "setPayee", payee: A, allowed: true }, "You are signing: allow payee 0x3C44…93BC."],
-    [{ op: "setPayee", payee: A, allowed: false }, "You are signing: remove payee 0x3C44…93BC."],
-    [{ op: "setPaused", paused: true }, "You are signing: pause the vault (all payments stop)."],
-    [{ op: "setPaused", paused: false }, "You are signing: resume the vault."],
-    [{ op: "withdraw", to: A, amount: 1_234_560_000n }, "You are signing: withdraw 1,234.56 tUSD8 to 0x3C44…93BC."],
-    [{ op: "revokeTask", taskId: H }, "You are signing: revoke task 0xababab…abab."],
-    [{ op: "closeTask", taskId: H }, "You are signing: close task 0xababab…abab."],
-    [{ op: "requestCloseChannel", channelId: H }, "You are signing: close payment channel 0xababab…abab."],
-    [{ op: "approve", id: 7n }, "You are signing: approve payment request #7."],
-    [{ op: "reject", id: 7n }, "You are signing: reject payment request #7."],
-    [{ op: "confirmOrder", orderKey: H }, "You are signing: confirm delivery of order 0xababab…abab."],
-    [{ op: "disputeOrder", orderKey: H }, "You are signing: dispute order 0xababab…abab."],
+    [{ op: "setPayee", payee: A_LOWER, allowed: true }, "You are allowing your agents to pay this address.", [{ label: "Payee", value: A, kind: "address" }]],
+    [{ op: "setPayee", payee: A, allowed: false }, "You are removing this address from your payees.", [{ label: "Payee", value: A, kind: "address" }]],
+    [{ op: "setPaused", paused: true }, "You are pausing your vault: every payment stops.", []],
+    [{ op: "setPaused", paused: false }, "You are resuming your vault.", []],
+    [
+      { op: "withdraw", to: A, amount: 1_234_560_000n },
+      "You are withdrawing 1,234.56 tUSD8 from your vault.",
+      [
+        { label: "Amount", value: "1,234.56 tUSD8", kind: "amount" },
+        { label: "To", value: A, kind: "address" },
+      ],
+    ],
+    [{ op: "revokeTask", taskId: H }, "You are revoking a task. Its session key stops working.", [{ label: "Task ID", value: H, kind: "text" }]],
+    [{ op: "closeTask", taskId: H }, "You are closing a task.", [{ label: "Task ID", value: H, kind: "text" }]],
+    [{ op: "requestCloseChannel", channelId: H }, "You are closing a payment channel.", [{ label: "Channel ID", value: H, kind: "text" }]],
+    [{ op: "approve", id: 7n }, "You are approving payment request #7.", []],
+    [{ op: "reject", id: 7n }, "You are rejecting payment request #7.", []],
+    [{ op: "confirmOrder", orderKey: H }, "You are confirming delivery of an order.", [{ label: "Order key", value: H, kind: "text" }]],
+    [{ op: "disputeOrder", orderKey: H }, "You are disputing an order.", [{ label: "Order key", value: H, kind: "text" }]],
   ];
-  it.each(cases.map(([d, want], i) => ({ name: `${i} ${d.op}`, d, want })))("$name", ({ d, want }) => {
-    expect(describeOp(d, ctx)).toBe(want + tail);
+  it.each(cases.map(([d, headline, lines], i) => ({ name: `${i} ${d.op}`, d, headline, lines })))("$name", ({ d, headline, lines }) => {
+    const s = describeOp(d, ctx);
+    expect(s.headline).toBe(headline);
+    expect(s.lines).toEqual([...lines, expiry]);
+    expect(s.footer).toBe("This sends nothing from your wallet.");
+  });
+
+  it("addresses are full and checksummed; an untrusted name comes after, as a note", () => {
+    const s = describeOp({ op: "setPayee", payee: A_LOWER, allowed: true }, { names: { [A_LOWER]: "Aevum Air" } });
+    expect(s.lines).toEqual([{ label: "Payee", value: A, kind: "address", note: 'labelled "Aevum Air" by the directory' }]);
+    expect(s.text).toBe(
+      `You are allowing your agents to pay this address. Payee: ${A} (labelled "Aevum Air" by the directory). This sends nothing from your wallet.`,
+    );
   });
 
   const task: DecodedOp = {
     op: "createTask",
     taskId: H,
-    sessionKey: A,
+    sessionKey: B,
     budget: 2_680_000n,
     hotAllowance: 500_000n,
     expiry: 1_893_456_000n,
-    merchants: [A],
+    merchants: [A, B],
     maxPerPurchase: 1_000_000n,
     constraintsHash: H,
   };
 
-  it("createTask leads with the budget, USD from context, tUSD8 from calldata", () => {
-    expect(describeOp(task, { ...ctx, usdBudget: "268.00", rate: "0.01" })).toBe(
-      "You are authorising up to $268.00 (= 2.68 tUSD8) for this task: hot allowance 0.50 tUSD8, at most 1.00 tUSD8 per purchase, 1 merchant, until 2030-01-01 00:00 UTC, session key 0x3C44…93BC." +
-        tail,
-    );
+  it("createTask leads with the budget and lists every merchant and the session key in full", () => {
+    const s = describeOp(task, { ...ctx, usdBudget: "268.00", usdMaxPerPurchase: "100.00", rate: "0.01" });
+    expect(s.headline).toBe("You are authorising up to $268.00 (= 2.68 tUSD8) for this task.");
+    expect(s.lines).toEqual([
+      { label: "Budget", value: "2.68 tUSD8", kind: "amount", note: "$268.00 at demo rate 0.01" },
+      { label: "Hot allowance", value: "0.50 tUSD8", kind: "amount" },
+      { label: "Max per purchase", value: "1.00 tUSD8", kind: "amount", note: "$100.00" },
+      { label: "Task expires", value: "2030-01-01 00:00 UTC", kind: "time" },
+      { label: "Session key", value: B, kind: "address" },
+      { label: "Merchant 1", value: A, kind: "address" },
+      { label: "Merchant 2", value: B, kind: "address" },
+      { label: "Task ID", value: H, kind: "text" },
+      { label: "Constraints hash", value: H, kind: "text" },
+      expiry,
+    ]);
   });
 
-  it("createTask without USD context", () => {
-    expect(describeOp(task, ctx)).toMatch(/^You are authorising up to 2\.68 tUSD8 for this task: /);
+  it("createTask without USD context shows tUSD8 only; no merchants means any allowed payee", () => {
+    const s = describeOp({ ...task, merchants: [] } as DecodedOp);
+    expect(s.headline).toBe("You are authorising up to 2.68 tUSD8 for this task.");
+    expect(s.lines).toContainEqual({ label: "Merchants", value: "any allowed payee", kind: "text" });
   });
 
-  it("names merchants when labels are given; omits expiry without a deadline", () => {
-    expect(describeOp({ op: "setPayee", payee: A, allowed: true }, { names: { [A.toLowerCase()]: "Aevum Air" } })).toBe(
-      "You are signing: allow payee Aevum Air (0x3C44…93BC). This sends nothing from your wallet.",
-    );
+  it("notes an unverified vault address", () => {
+    expect(describeOp({ op: "setPaused", paused: true }, { vaultUnverified: true }).lines).toEqual([
+      { label: "Vault", value: "could not independently verify the vault address", kind: "text" },
+    ]);
   });
 });

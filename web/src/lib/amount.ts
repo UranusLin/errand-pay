@@ -117,3 +117,17 @@ export function perMille(part: bigint, whole: bigint): number {
   const p = part < 0n ? 0n : part > whole ? whole : part;
   return Number((p * 1000n) / whole);
 }
+
+/**
+ * USD decimal (≤ 2 fractional digits) × demo rate (tUSD8 per USD, ≤ 6 fractional digits, > 0)
+ * → tUSD8 base units, rounded half up: exactly core/commerce ToBaseUnits
+ * (cents × rateMicros × 10^6 / (100 × 10^6), i.e. floor((2·cents·micros + 100) / 200)).
+ */
+export function usdToBase(usd: string, rate: string): bigint {
+  const cents = parseUnits(usd, 2);
+  const micros = parseUnits(rate, 6);
+  if (micros <= 0n) throw new AmountError("The rate must be positive.");
+  const out = (2n * cents * micros + 100n) / 200n;
+  if (out > MAX_UINT128) throw new AmountError("That amount is too large.");
+  return out;
+}

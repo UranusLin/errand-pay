@@ -13,6 +13,8 @@ import {
 } from "./ownerOp";
 import { useVault } from "./queries";
 import { useSessionOwner } from "./session";
+import { pendingTxs } from "./pendingTxs";
+import { checkVault } from "./vaultCheck";
 import { signTypedDataWithWallet } from "./walletSign";
 
 /**
@@ -31,7 +33,7 @@ export function useOwnerOp(refresh: readonly (readonly unknown[])[]) {
       {
         fetch: (...a) => globalThis.fetch(...a),
         // Replaced per run with the current session owner (see run()).
-        signTypedData: (td) => signTypedDataWithWallet(td, null),
+        signTypedData: (v) => signTypedDataWithWallet(v, null),
         sleep: abortableSleep,
         uuid: () => crypto.randomUUID(),
         now: () => Date.now(),
@@ -60,14 +62,27 @@ export function useOwnerOp(refresh: readonly (readonly unknown[])[]) {
       }
       return finish(
         await runner.start((deps) =>
-          runOwnerOp({ ...req, vault }, { ...deps, signTypedData: (td) => signTypedDataWithWallet(td, owner) }),
+          runOwnerOp(
+            { ...req, vault },
+            {
+              ...deps,
+              signTypedData: (v) => signTypedDataWithWallet(v, owner),
+              // vaultOf(owner) needs the owner; without a known owner the check is skipped.
+              checkVault: owner ? (v) => checkVault(owner, v) : undefined,
+              onAbandoned: (txId) => pendingTxs.add(owner ?? "session", txId),
+            },
+          ),
         ),
       );
     },
     [finish, owner, runner, vault],
   );
 
-  const createVault = useCallback(async () => finish(await runner.start((deps) => runCreateVault(deps))), [finish, runner]);
+  const createVault = useCallback(
+    async () =>
+      finish(await runner.start((deps) => runCreateVault({ ...deps, onAbandoned: (txId) => pendingTxs.add(owner ?? "session", txId) }))),
+    [finish, owner, runner],
+  );
 
   const reset = useCallback(() => {
     if (!runner.busy) setState({ state: "idle" });

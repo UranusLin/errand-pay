@@ -1,96 +1,138 @@
+import { getAddress } from "viem";
 import { formatToken, formatUnits } from "./amount";
-import { shortAddress } from "./chain";
 import type { DecodedOp } from "./verifyPrepared";
 
-/** Display-only extras. Token amounts always come from the decoded calldata, never from here. */
+/** Display-only extras. Token amounts and addresses always come from the decoded calldata. */
 export interface DescribeContext {
   /** Unix seconds when the signature expires (prepare deadline). */
   deadline?: bigint;
-  /** Current unix seconds (for "Expires in N min"). */
+  /** Current unix seconds (for "in N min"). */
   now?: number;
-  /** createTask: the budget in USD as the user entered it, e.g. "268.00", and the demo rate. */
+  /** createTask: USD figures the user entered and the demo rate. verifyPrepared has already
+   *  checked that they convert to exactly the decoded tUSD8 amounts. */
   usdBudget?: string;
+  usdMaxPerPurchase?: string;
   rate?: string;
-  /** Labels for addresses (e.g. merchant names), lower-case address → name. */
+  /** Untrusted directory labels, lower-case address → name. Shown after the full address. */
   names?: Record<string, string>;
+  /** The vault address could not be checked against the factory (RPC unreachable). */
+  vaultUnverified?: boolean;
 }
 
-const short = (h: string) => (h.length > 14 ? `${h.slice(0, 8)}…${h.slice(-4)}` : h);
+export type SummaryLineKind = "address" | "amount" | "text" | "time";
 
-function who(addr: string, ctx: DescribeContext) {
-  const name = ctx.names?.[addr.toLowerCase()];
-  return name ? `${name} (${shortAddress(addr)})` : shortAddress(addr);
+export interface SummaryLine {
+  label: string;
+  /** Full value: addresses are complete and checksummed, never shortened. */
+  value: string;
+  kind: SummaryLineKind;
+  /** Secondary, untrusted context (e.g. a directory label), shown after the value. */
+  note?: string;
 }
+
+export interface OpSummary {
+  /** One plain-language sentence. */
+  headline: string;
+  /** Label → full value, rendered monospace for addresses/amounts. */
+  lines: SummaryLine[];
+  /** Always "This sends nothing from your wallet." */
+  footer: string;
+  /** Accessible plain-text version (live region, tests). */
+  text: string;
+}
+
+export const SUMMARY_FOOTER = "This sends nothing from your wallet.";
+
+function addr(label: string, a: string, ctx: DescribeContext): SummaryLine {
+  const full = getAddress(a);
+  const name = ctx.names?.[full.toLowerCase()];
+  return name ? { label, value: full, kind: "address", note: `labelled "${name}" by the directory` } : { label, value: full, kind: "address" };
+}
+
+const amount = (label: string, v: bigint, note?: string): SummaryLine =>
+  note ? { label, value: formatToken(v), kind: "amount", note } : { label, value: formatToken(v), kind: "amount" };
 
 function groupUsd(usd: string) {
   const [w, f] = usd.split(".");
-  return `${(w ?? "").replace(/\B(?=(\d{3})+(?!\d))/g, ",")}${f !== undefined ? `.${f}` : ""}`;
+  return `$${(w ?? "").replace(/\B(?=(\d{3})+(?!\d))/g, ",")}${f !== undefined ? `.${f}` : ""}`;
 }
 
 function utc(seconds: bigint) {
-  // Display only: seconds → ISO-like UTC minute. Safe: expiry is a uint64 timestamp.
+  // Display only: a uint64 unix timestamp → "YYYY-MM-DD HH:MM UTC".
   const d = new Date(Number(seconds) * 1000);
   return Number.isNaN(d.getTime()) ? `${seconds}` : `${d.toISOString().slice(0, 16).replace("T", " ")} UTC`;
 }
 
-function expires(ctx: DescribeContext): string {
-  if (ctx.deadline === undefined || ctx.now === undefined) return "";
-  const secs = Number(ctx.deadline - BigInt(Math.floor(ctx.now)));
-  if (secs <= 0) return " The signature has expired.";
-  const min = Math.max(1, Math.round(secs / 60));
-  return ` Expires in ${min} min.`;
-}
-
-/** What the operation does, from the verified calldata. */
-export function describeAction(d: DecodedOp, ctx: DescribeContext = {}): string {
+function body(d: DecodedOp, ctx: DescribeContext): { headline: string; lines: SummaryLine[] } {
   switch (d.op) {
     case "setRules":
-      return `set rules: daily limit ${formatToken(d.dailyLimit)}, auto-approve up to ${formatToken(d.autoApproveThreshold)}, ${d.paused ? "paused" : "not paused"}`;
+      return {
+        headline: "You are signing new rules for your vault.",
+        lines: [
+          amount("Daily limit", d.dailyLimit),
+          amount("Auto-approve up to", d.autoApproveThreshold),
+          { label: "Paused", value: d.paused ? "Yes" : "No", kind: "text" },
+        ],
+      };
     case "setPayee":
-      return d.allowed ? `allow payee ${who(d.payee, ctx)}` : `remove payee ${who(d.payee, ctx)}`;
+      return {
+        headline: d.allowed ? "You are allowing your agents to pay this address." : "You are removing this address from your payees.",
+        lines: [addr("Payee", d.payee, ctx)],
+      };
     case "setPaused":
-      return d.paused ? "pause the vault (all payments stop)" : "resume the vault";
+      return { headline: d.paused ? "You are pausing your vault: every payment stops." : "You are resuming your vault.", lines: [] };
     case "withdraw":
-      return `withdraw ${formatToken(d.amount)} to ${who(d.to, ctx)}`;
+      return {
+        headline: `You are withdrawing ${formatToken(d.amount)} from your vault.`,
+        lines: [amount("Amount", d.amount), addr("To", d.to, ctx)],
+      };
     case "createTask": {
-      const m = d.merchants.length;
-      return [
-        `hot allowance ${formatToken(d.hotAllowance)}`,
-        `at most ${formatToken(d.maxPerPurchase)} per purchase`,
-        m === 0 ? "any allowed payee" : `${m} merchant${m === 1 ? "" : "s"}`,
-        `until ${utc(d.expiry)}`,
-        `session key ${shortAddress(d.sessionKey)}`,
-      ].join(", ");
+      const budget = ctx.usdBudget ? `${groupUsd(ctx.usdBudget)} (= ${formatUnits(d.budget, { group: true })} tUSD8)` : formatToken(d.budget);
+      const merchants: SummaryLine[] =
+        d.merchants.length === 0
+          ? [{ label: "Merchants", value: "any allowed payee", kind: "text" }]
+          : d.merchants.map((m, i) => addr(d.merchants.length === 1 ? "Merchant" : `Merchant ${i + 1}`, m, ctx));
+      return {
+        headline: `You are authorising up to ${budget} for this task.`,
+        lines: [
+          amount("Budget", d.budget, ctx.usdBudget ? `${groupUsd(ctx.usdBudget)} at demo rate ${ctx.rate}` : undefined),
+          amount("Hot allowance", d.hotAllowance),
+          amount("Max per purchase", d.maxPerPurchase, ctx.usdMaxPerPurchase ? `${groupUsd(ctx.usdMaxPerPurchase)}` : undefined),
+          { label: "Task expires", value: utc(d.expiry), kind: "time" },
+          addr("Session key", d.sessionKey, ctx),
+          ...merchants,
+          { label: "Task ID", value: d.taskId, kind: "text" },
+          { label: "Constraints hash", value: d.constraintsHash, kind: "text" },
+        ],
+      };
     }
     case "revokeTask":
-      return `revoke task ${short(d.taskId)}`;
+      return { headline: "You are revoking a task. Its session key stops working.", lines: [{ label: "Task ID", value: d.taskId, kind: "text" }] };
     case "closeTask":
-      return `close task ${short(d.taskId)}`;
+      return { headline: "You are closing a task.", lines: [{ label: "Task ID", value: d.taskId, kind: "text" }] };
     case "requestCloseChannel":
-      return `close payment channel ${short(d.channelId)}`;
+      return { headline: "You are closing a payment channel.", lines: [{ label: "Channel ID", value: d.channelId, kind: "text" }] };
     case "approve":
-      return `approve payment request #${d.id}`;
+      return { headline: `You are approving payment request #${d.id}.`, lines: [] };
     case "reject":
-      return `reject payment request #${d.id}`;
+      return { headline: `You are rejecting payment request #${d.id}.`, lines: [] };
     case "confirmOrder":
-      return `confirm delivery of order ${short(d.orderKey)}`;
+      return { headline: "You are confirming delivery of an order.", lines: [{ label: "Order key", value: d.orderKey, kind: "text" }] };
     case "disputeOrder":
-      return `dispute order ${short(d.orderKey)}`;
+      return { headline: "You are disputing an order.", lines: [{ label: "Order key", value: d.orderKey, kind: "text" }] };
   }
 }
 
-/**
- * The sentence shown next to the control while the wallet is asked to sign. createTask leads
- * with the budget ("You are authorising up to $X (= Y tUSD8) for this task"); everything else
- * reads "You are signing: …".
- */
-export function describeOp(d: DecodedOp, ctx: DescribeContext = {}): string {
-  const tail = `${expires(ctx)} This sends nothing from your wallet.`;
-  if (d.op === "createTask") {
-    const amount = ctx.usdBudget
-      ? `$${groupUsd(ctx.usdBudget)} (= ${formatUnits(d.budget, { group: true })} tUSD8)`
-      : formatToken(d.budget);
-    return `You are authorising up to ${amount} for this task: ${describeAction(d, ctx)}.${tail}`;
+/** What the user is about to sign, built only from the verified calldata. */
+export function describeOp(d: DecodedOp, ctx: DescribeContext = {}): OpSummary {
+  const { headline, lines } = body(d, ctx);
+  if (ctx.deadline !== undefined && ctx.now !== undefined) {
+    const secs = Number(ctx.deadline - BigInt(Math.floor(ctx.now)));
+    lines.push({ label: "Signature expires", value: secs <= 0 ? "expired" : `in ${Math.max(1, Math.round(secs / 60))} min`, kind: "time" });
   }
-  return `You are signing: ${describeAction(d, ctx)}.${tail}`;
+  if (ctx.vaultUnverified) {
+    lines.push({ label: "Vault", value: "could not independently verify the vault address", kind: "text" });
+  }
+  const text = [headline, ...lines.map((l) => `${l.label}: ${l.value}${l.note ? ` (${l.note})` : ""}.`), SUMMARY_FOOTER].join(" ");
+  return { headline, lines, footer: SUMMARY_FOOTER, text };
 }

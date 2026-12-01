@@ -33,6 +33,10 @@ const nextConfig: NextConfig = {
   distDir: process.env.ERRAND_WEB_DIST ?? ".next",
   reactStrictMode: true,
   env: {
+    // Independent vault check (factory.vaultOf over a public RPC). Defaults: Aevum and the
+    // committed factory; the e2e stack points both at its anvil chain.
+    NEXT_PUBLIC_ERRAND_RPC_URL: process.env.ERRAND_WEB_RPC_URL ?? "https://rpc-test.qday.info",
+    NEXT_PUBLIC_ERRAND_FACTORY: process.env.ERRAND_WEB_FACTORY ?? String(deployments.factory ?? ""),
     NEXT_PUBLIC_ERRAND_DEPLOYMENTS: JSON.stringify({
       chainId: deployments.chainId,
       token: deployments.token,
