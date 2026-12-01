@@ -35,10 +35,10 @@ Configuration: `ERRAND_MAX_VAULTS_PER_DAY` (default 200) and `ERRAND_MAX_RELAYS_
 
 **Idempotency:** `POST /v1/vault/ops` requires `Idempotency-Key` (1-128 visible ASCII). Keys are namespaced server-side (by owner; by vault+task for session ops), so different callers never collide. Replaying the same key and payload returns the original relay tx; the same key with a different payload is a 409.
 
-**Relay results** are `{"id","status","txHash"}` with `status` one of `queued|sent|mined|failed|dropped` (`failed` is returned as a 422 problem). Poll `GET /v1/txs/{id}`.
+**Relay results** are `{"id","status","txHash"}` with `status` one of `queued|sent|mined|failed|dropped` (`failed` is returned as a 422 problem). Owners poll `GET /v1/txs/{id}` (cookie); agents poll `GET /v1/session/txs/{id}` (no cookie, session ops only).
 
 **Rate limits** (in memory, per process; all decided before any relayer or chain call; 429 with `Retry-After`):
-- 120 requests/min per client IP (IPv6 clients are keyed by /64) across `GET /v1/auth/nonce`, `POST /v1/auth/verify`, `POST /v1/session/ops` and the owner POSTs that reach the relayer (`/v1/vault`, `/v1/vault/ops/prepare`, `/v1/vault/ops`). When the limiter map is full the least recently used entry is evicted, so new clients are never locked out.
+- 120 requests/min per client IP (IPv6 clients are keyed by /64) across `GET /v1/auth/nonce`, `POST /v1/auth/verify`, `POST /v1/session/ops`, `GET /v1/session/txs/{id}` and the owner POSTs that reach the relayer (`/v1/vault`, `/v1/vault/ops/prepare`, `/v1/vault/ops`). When the limiter map is full the least recently used entry is evicted, so new clients are never locked out.
 - Per owner: 20/min on `POST /v1/vault` and `POST /v1/vault/ops` (shared), 60/min on `POST /v1/vault/ops/prepare`.
 - 30 session ops/min per `(vault, taskId, signer)`. The signer is recovered locally from the signature (no chain call), so third parties cannot drain a task's budget with junk signed by other keys; an unrecoverable signature is a 400 and charges nothing.
 - Global daily caps from the database (non-failed `relay_txs` created in the last 24 h): `type: urn:errand:problem:daily-vault-cap` when `createVault` rows reach `ERRAND_MAX_VAULTS_PER_DAY` (checked on `POST /v1/vault`, even for an owner who already has a vault), and `urn:errand:problem:daily-relay-cap` when all rows reach `ERRAND_MAX_RELAYS_PER_DAY` (checked on `POST /v1/vault`, `POST /v1/vault/ops`, `POST /v1/session/ops`). The caps are soft: concurrent requests can overshoot by the number in flight. `Retry-After` is 3600.
@@ -163,6 +163,13 @@ Actions (all fields required, unknown fields rejected):
 | `topUpChannel` | `channelId` (bytes32), `amount` (amount) |
 | `fundHot` | `amount` (amount) |
 | `payCart` | `cart` `{taskId, intentHash, orderId (bytes32), merchant (address), amount, itemsHash (bytes32), fulfillBy, expiry (unix seconds)}`, `merchantSig` (65-byte 0x hex) |
+
+### GET /v1/session/txs/{id}
+No cookie. The outcome of a session operation, for the agent that submitted it: the random `id` returned by `POST /v1/session/ops` is the capability. Only rows created by `POST /v1/session/ops` (kind `sessionOp:*`) are visible; any other id (an owner operation, unknown, malformed) is the same 404 as `GET /v1/txs/{id}`. Counts against the per-IP limit.
+```
+200 {"id":"6f1c...","status":"mined","txHash":"0x...","kind":"sessionOp:payCart"}
+200 {"id":"6f1c...","status":"failed","txHash":"0x...","kind":"sessionOp:fundHot","errorName":"NonceUsed"}
+```
 
 ### GET /v1/stream (Server-Sent Events)
 Owner auth. Each event:

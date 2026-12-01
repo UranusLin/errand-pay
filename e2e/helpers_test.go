@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -276,6 +277,35 @@ func (c *apiClient) waitTx(id string) txResp {
 		}
 		return last.Status == "mined"
 	})
+	return last
+}
+
+// waitSessionTx polls GET /v1/session/txs/{id} with a cookie-less client (as an
+// agent would) until the tx is mined, failing on failed/dropped. A 429 from
+// the per-IP limiter is honoured by sleeping Retry-After.
+func waitSessionTx(t testing.TB, base, id string) txResp {
+	t.Helper()
+	c := newAPIClient(t, base)
+	var last txResp
+	eventually(t, 90*time.Second, "session tx "+id+" mined", func() bool {
+		r := c.get("/v1/session/txs/" + id)
+		if r.Status == http.StatusTooManyRequests {
+			secs, _ := strconv.Atoi(r.Header.Get("Retry-After"))
+			time.Sleep(time.Duration(max(secs, 1)) * time.Second)
+			return false
+		}
+		if r.Status != 200 {
+			t.Fatalf("GET /v1/session/txs/%s: %s", id, r)
+		}
+		r.decode(t, &last)
+		if last.Status == "failed" || last.Status == "dropped" {
+			t.Fatalf("session tx %s ended %s (errorName=%q)", id, last.Status, last.ErrorName)
+		}
+		return last.Status == "mined"
+	})
+	if !strings.HasPrefix(last.Kind, "sessionOp:") {
+		t.Fatalf("session tx kind = %q", last.Kind)
+	}
 	return last
 }
 

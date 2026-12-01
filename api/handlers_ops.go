@@ -2,10 +2,15 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+
+	"github.com/UranusLin/errand-pay/core/store"
 
 	"github.com/UranusLin/errand-pay/core/eip712"
 
@@ -65,6 +70,31 @@ func (s *Server) handleSessionOp(w http.ResponseWriter, r *http.Request) {
 	}
 	s.relayResult(w, r, res)
 }
+
+// handleSessionTx is GET /v1/session/txs/{id}: the outcome of a session op for
+// the agent that submitted it. There is no cookie; the random id returned by
+// POST /v1/session/ops is the capability. Only sessionOp rows are visible:
+// any other row is the same 404 as an unknown id.
+func (s *Server) handleSessionTx(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		notFoundTx(w, r)
+		return
+	}
+	tx, err := s.store.GetRelayTx(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && !strings.HasPrefix(tx.Kind, sessionOpKindPrefix)) {
+		notFoundTx(w, r)
+		return
+	}
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, relayTxView(tx))
+}
+
+// sessionOpKindPrefix marks relay rows created by POST /v1/session/ops.
+const sessionOpKindPrefix = "sessionOp:"
 
 func buildSessionRequest(vault, task, nonce, deadline, sig string, action json.RawMessage) (vaultops.SessionOpRequest, error) {
 	var req vaultops.SessionOpRequest

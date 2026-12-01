@@ -162,6 +162,7 @@ func (s *Server) routes() http.Handler {
 			r.Get("/auth/nonce", s.handleNonce)
 			r.With(s.sameOrigin).Post("/auth/verify", s.handleVerify)
 			r.Post("/session/ops", s.handleSessionOp)
+			r.Get("/session/txs/{id}", s.handleSessionTx)
 		})
 		// Owner (cookie session).
 		r.Group(func(r chi.Router) {

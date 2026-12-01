@@ -788,7 +788,11 @@ func (f *fixture) testPayCartAuto(t *testing.T) {
 	}
 	var tx txResp
 	r.decode(t, &tx)
-	f.owner1.waitTx(tx.ID) // GET /v1/txs is owner-scoped; the vault is the owner's
+	waitSessionTx(t, f.base, tx.ID) // the agent polls without a cookie
+	// An owner op's id is not visible on the session endpoint.
+	if g := newAPIClient(t, f.base).get("/v1/session/txs/" + f.txIDs["setRules"]); g.Status != 404 {
+		t.Fatalf("GET /v1/session/txs/{owner op}: %s, want 404", g)
+	}
 	if got, want := new(big.Int).Sub(f.escrowBalance(t), escBefore), big.NewInt(3e6); got.Cmp(want) != 0 {
 		t.Fatalf("escrow balance delta = %s, want %s", got, want)
 	}
@@ -839,7 +843,7 @@ func (f *fixture) testPayCartApproval(t *testing.T) {
 	}
 	var tx txResp
 	r.decode(t, &tx)
-	f.owner1.waitTx(tx.ID)
+	waitSessionTx(t, f.base, tx.ID)
 
 	var pending approvalItem
 	eventually(t, 30*time.Second, "pending approval indexed", func() bool {
@@ -918,7 +922,7 @@ func (f *fixture) testBlocked(t *testing.T) {
 				r, r.Header.Get("Content-Type"))
 		}
 		if p.TxID != "" {
-			if g := f.owner1.get("/v1/txs/" + p.TxID); g.Status == 200 {
+			if g := newAPIClient(t, f.base).get("/v1/session/txs/" + p.TxID); g.Status == 200 {
 				var tx txResp
 				g.decode(t, &tx)
 				if tx.Status == "mined" || tx.TxHash != nil {
