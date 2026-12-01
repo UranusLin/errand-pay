@@ -61,8 +61,9 @@ func TestFake_holdableDefaultsToInstantOnlyAndCopies(t *testing.T) {
 		t.Error("returned offer aliases fake state")
 	}
 	_, err := f.CreateOrder(ctx, hold("off_b", "k"))
-	if err == nil {
-		t.Error("hold on instant-only offer must fail")
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Code != FakeCodeHoldNotAvailable {
+		t.Errorf("hold on instant-only offer must fail with fake code, got %v", err)
 	}
 	if _, err := f.CreateOrder(ctx, hold("off_a", "k")); err != nil {
 		t.Error(err)
@@ -92,17 +93,29 @@ func TestFake_doubleBookingIsObservableByDefault(t *testing.T) {
 	if err != nil || o1.BookingReference != "FAKE01" || o1.TotalAmount != "100.00" || o1.Hold {
 		t.Fatalf("%+v %v", o1, err)
 	}
-	o2, _ := f.CreateOrder(ctx, inst("off_a", "100.00", "k1"))
+	o2, _ := f.CreateOrder(ctx, inst("off_a", "100.00", "k2"))
 	if o2.ID == o1.ID || o2.BookingReference != "FAKE02" || len(f.Orders()) != 2 || f.CreateCalls() != 2 {
 		t.Errorf("second order expected: %+v orders %d", o2, len(f.Orders()))
+	}
+	if got, ok := f.OrderByIdempotencyKey("k2"); !ok || got.ID != o2.ID || got.BookingReference != "FAKE02" {
+		t.Errorf("k2 lookup: %+v", got)
+	}
+	if got, ok := f.OrderByIdempotencyKey("k1"); !ok || got.ID != o1.ID {
+		t.Errorf("k1 lookup: %+v", got)
 	}
 	h, _ := f.CreateOrder(ctx, hold("off_a", "k3"))
 	if !h.Hold || h.PaymentRequiredBy == nil {
 		t.Errorf("%+v", h)
 	}
-	if got, ok := f.OrderByIdempotencyKey("k1"); !ok || got.ID != o2.ID {
+	f.mu.Lock()
+	f.orders = append(f.orders, fakeOrder{Order: Order{ID: "dup"}, key: "k1"})
+	f.mu.Unlock()
+	if got, ok := f.OrderByIdempotencyKey("k1"); !ok || got.ID != "dup" {
 		t.Errorf("lookup returns the latest: %+v", got)
 	}
+	f.mu.Lock()
+	f.orders = f.orders[:len(f.orders)-1]
+	f.mu.Unlock()
 	if _, ok := f.OrderByIdempotencyKey("zz"); ok {
 		t.Error("phantom")
 	}
@@ -155,10 +168,18 @@ func TestFake_failAfterCommit(t *testing.T) {
 	if len(f.Orders()) != 1 {
 		t.Fatal("order must exist")
 	}
-	got, ok, ferr := f.FindOrderByIdempotencyKey(ctx, "k1")
-	if ferr != nil || !ok || got.BookingReference != "FAKE01" {
-		t.Errorf("reconcile: %+v %v %v", got, ok, ferr)
+	res, ferr := f.FindOrderByIdempotencyKey(ctx, "k1")
+	if ferr != nil || !res.Found || !res.Conclusive || res.Order.BookingReference != "FAKE01" {
+		t.Errorf("reconcile: %+v %v", res, ferr)
 	}
+	if res, _ := f.FindOrderByIdempotencyKey(ctx, "none"); res.Found || !res.Conclusive {
+		t.Errorf("absent should be conclusive: %+v", res)
+	}
+	f.SetFindInconclusive(true)
+	if res, _ := f.FindOrderByIdempotencyKey(ctx, "k1"); res.Found || res.Conclusive {
+		t.Errorf("scripted unknown: %+v", res)
+	}
+	f.SetFindInconclusive(false)
 	if _, err := f.CreateOrder(ctx, inst("off_a", "100.00", "k2")); err != nil {
 		t.Errorf("only the next call fails: %v", err)
 	}
@@ -225,7 +246,7 @@ func TestFake_concurrent(t *testing.T) {
 			defer wg.Done()
 			_, _ = f.CreateOrder(context.Background(), inst("off_a", "100.00", "same"))
 			_, _ = f.SearchOffers(context.Background(), OfferQuery{Origin: "TPE", Destination: "NRT", Date: "2026-12-20"})
-			_, _, _ = f.FindOrderByIdempotencyKey(context.Background(), "same")
+			_, _ = f.FindOrderByIdempotencyKey(context.Background(), "same")
 		}()
 	}
 	wg.Wait()

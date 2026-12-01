@@ -19,10 +19,15 @@ type Client interface {
 	// *AmbiguousOrderError (IsAmbiguous): reconcile with FindOrderByIdempotencyKey
 	// instead of resending.
 	CreateOrder(ctx context.Context, r OrderRequest) (Order, error)
-	// FindOrderByIdempotencyKey looks for an order whose metadata.idempotency_key
-	// equals key among the newest 50 orders (GET /air/orders?limit=50). It cannot
-	// see older orders: a false result is "not found among recent orders".
-	FindOrderByIdempotencyKey(ctx context.Context, key string) (Order, bool, error)
+	// FindOrderByIdempotencyKey scans GET /air/orders (up to maxFindPages pages
+	// of 50, following meta.after) for an order whose metadata.idempotency_key
+	// equals key, stopping at the first match.
+	//
+	// Found=false with Conclusive=false means UNKNOWN: more pages existed than
+	// were scanned, or the listing could not be fully trusted. The caller must
+	// not create another order for this key. Only Found=false with
+	// Conclusive=true means the order definitively does not exist.
+	FindOrderByIdempotencyKey(ctx context.Context, key string) (FindResult, error)
 	// CancelOrder runs Duffel's two-step cancellation (quote, then confirm).
 	// An order that is already cancelled counts as success.
 	CancelOrder(ctx context.Context, orderID string) error
@@ -103,4 +108,11 @@ type Order struct {
 	Currency             string
 	Hold                 bool
 	PaymentRequiredBy    *time.Time // set for hold orders
+}
+
+// FindResult is the outcome of FindOrderByIdempotencyKey.
+type FindResult struct {
+	Order      Order
+	Found      bool
+	Conclusive bool // true if Found, or the whole listing was scanned without a match
 }

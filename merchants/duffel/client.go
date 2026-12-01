@@ -22,7 +22,8 @@ const (
 	defaultTimeout = 10 * time.Second
 	maxRetryWait   = 5 * time.Second
 	maxBody        = 16 << 20
-	findOrdersMax  = 50
+	findPageSize   = 50
+	maxFindPages   = 5
 )
 
 var errTooLarge = errors.New("response too large")
@@ -459,7 +460,7 @@ func (c *httpClient) CreateOrder(ctx context.Context, r OrderRequest) (Order, er
 			return Order{}, &AmbiguousOrderError{Reason: "transport failure", Err: err}
 		case errors.As(err, &de):
 			return Order{}, &AmbiguousOrderError{Reason: "unreadable success response", Err: err}
-		case errors.As(err, &ae) && ae.Status >= 500:
+		case errors.As(err, &ae) && (ae.Status >= 500 || ae.Status == http.StatusRequestTimeout):
 			return Order{}, &AmbiguousOrderError{Reason: "server error", Err: err}
 		}
 		return Order{}, err
@@ -474,23 +475,48 @@ func (c *httpClient) CreateOrder(ctx context.Context, r OrderRequest) (Order, er
 	return o, nil
 }
 
-func (c *httpClient) FindOrderByIdempotencyKey(ctx context.Context, key string) (Order, bool, error) {
+func (c *httpClient) FindOrderByIdempotencyKey(ctx context.Context, key string) (FindResult, error) {
 	if key == "" {
-		return Order{}, false, errors.New("duffel: empty idempotency key")
+		return FindResult{}, errors.New("duffel: empty idempotency key")
 	}
-	var out struct {
-		Data []wireOrder `json:"data"`
-	}
-	if err := c.do(ctx, "GET", "/air/orders?limit="+strconv.Itoa(findOrdersMax), nil, &out, callOpts{retry5xx: true}); err != nil {
-		return Order{}, false, err
-	}
-	for _, w := range out.Data {
-		if v, _ := w.Metadata["idempotency_key"].(string); v == key {
-			o, err := w.toOrder()
-			return o, err == nil, err
+	after := ""
+	seenCursors := map[string]bool{}
+	for page := 0; page < maxFindPages; page++ {
+		path := "/air/orders?limit=" + strconv.Itoa(findPageSize)
+		if after != "" {
+			path += "&after=" + url.QueryEscape(after)
 		}
+		var out struct {
+			Data []wireOrder `json:"data"`
+			Meta *struct {
+				After *string `json:"after"`
+			} `json:"meta"`
+		}
+		if err := c.do(ctx, "GET", path, nil, &out, callOpts{retry5xx: true}); err != nil {
+			return FindResult{}, err
+		}
+		for _, w := range out.Data {
+			if v, _ := w.Metadata["idempotency_key"].(string); v == key {
+				o, err := w.toOrder()
+				if err != nil {
+					return FindResult{}, err
+				}
+				return FindResult{Order: o, Found: true, Conclusive: true}, nil
+			}
+		}
+		if out.Meta == nil {
+			return FindResult{}, nil // no pagination info: cannot trust the listing
+		}
+		if out.Meta.After == nil || *out.Meta.After == "" {
+			return FindResult{Conclusive: true}, nil // listing exhausted
+		}
+		after = *out.Meta.After
+		if seenCursors[after] {
+			return FindResult{}, nil // cursor loop: untrustworthy
+		}
+		seenCursors[after] = true
 	}
-	return Order{}, false, nil
+	return FindResult{}, nil // page cap reached with more pages remaining
 }
 
 func (c *httpClient) CancelOrder(ctx context.Context, orderID string) error {

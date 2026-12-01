@@ -16,6 +16,19 @@ import (
 // NOT de-duplicate by default: a second CreateOrder for the same offer creates
 // a second order, so double booking is observable. Opt in to other behaviours
 // with HonourIdempotency and RejectDuplicateBookings.
+//
+// # Not Duffel behaviour
+//
+// These are inventions of the Fake; do not rely on them against the real API:
+//   - FakeCodeHoldNotAvailable: Duffel documents no code for holding an offer
+//     that requires instant payment.
+//   - RejectDuplicateBookings is a heuristic (same offer id, same passenger
+//     names and birth dates, order not cancelled); Duffel's duplicate_booking
+//     detection rules are not documented.
+//   - Ids are ord_fake_NN and booking references FAKENN, counted per Fake.
+//   - A hold order's PaymentRequiredBy is offer ExpiresAt plus 72 hours.
+//   - FindOrderByIdempotencyKey is conclusive and sees every order unless
+//     SetFindInconclusive(true).
 type Fake struct {
 	mu        sync.Mutex
 	offers    map[string]Offer
@@ -30,6 +43,7 @@ type Fake struct {
 	failInst        bool
 	honourIdem      bool
 	rejectDup       bool
+	findUnknown     bool
 	holdWindow      time.Duration
 }
 
@@ -41,6 +55,10 @@ type fakeOrder struct {
 }
 
 var _ Client = (*Fake)(nil)
+
+// FakeCodeHoldNotAvailable is the Fake-only error code for holding an offer
+// that is not Holdable. It is not a Duffel code.
+const FakeCodeHoldNotAvailable = "hold_not_available"
 
 // NewFake builds a Fake serving the given offers. Hand-built offers are
 // instant-only unless Holdable is set.
@@ -176,12 +194,24 @@ func (f *Fake) findLocked(key string) (Order, bool) {
 }
 
 // FindOrderByIdempotencyKey sees every order, including those created by
-// FailNextCreateAfterCommit.
-func (f *Fake) FindOrderByIdempotencyKey(_ context.Context, key string) (Order, bool, error) {
+// FailNextCreateAfterCommit. The result is conclusive unless
+// SetFindInconclusive(true) scripts the "unknown" case.
+func (f *Fake) FindOrderByIdempotencyKey(_ context.Context, key string) (FindResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.findUnknown {
+		return FindResult{}, nil
+	}
 	o, ok := f.findLocked(key)
-	return o, ok, nil
+	return FindResult{Order: o, Found: ok, Conclusive: true}, nil
+}
+
+// SetFindInconclusive makes FindOrderByIdempotencyKey answer Found=false,
+// Conclusive=false (unknown), as when the real listing was truncated.
+func (f *Fake) SetFindInconclusive(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.findUnknown = on
 }
 
 // Cancelled reports whether CancelOrder succeeded for the order.
@@ -279,8 +309,7 @@ func (f *Fake) CreateOrder(_ context.Context, r OrderRequest) (Order, error) {
 		return Order{}, err
 	}
 	if r.Hold && !o.Holdable {
-		// Fake-only code: Duffel documents no specific code for this case.
-		return Order{}, &APIError{Status: 422, Type: "invalid_state_error", Code: "hold_not_available", Title: "Hold not available", Message: "fake: offer requires instant payment"}
+		return Order{}, &APIError{Status: 422, Type: "invalid_state_error", Code: FakeCodeHoldNotAvailable, Title: "Hold not available", Message: "fake: offer requires instant payment"}
 	}
 	if !r.Hold && (r.TotalAmount != o.TotalAmount || r.Currency != o.Currency) {
 		return Order{}, &APIError{Status: 422, Type: "airline_error", Code: "price_changed", Title: "Price changed", Message: "fake: offer price is " + o.TotalAmount + " " + o.Currency}

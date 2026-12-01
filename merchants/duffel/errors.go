@@ -105,6 +105,9 @@ func IsRetryable(err error) bool {
 	if IsAmbiguous(err) {
 		return false // resending could double-book
 	}
+	if errors.Is(err, errTooLarge) {
+		return false
+	}
 	if ae := apiErr(err); ae != nil {
 		if ae.Code == "order_not_created" {
 			return false

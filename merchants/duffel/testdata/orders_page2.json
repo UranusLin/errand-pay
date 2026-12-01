@@ -1,0 +1,2 @@
+{"data":[{"id":"ord_0200","type":"hold","booking_reference":"P2A","total_amount":"20.00","total_currency":"USD","metadata":{"idempotency_key":"k-page2"},"payment_status":{"awaiting_payment":true,"payment_required_by":"2026-12-05T10:00:00Z"}}],
+"meta":{"limit":50,"before":"cur/1+x","after":null}}

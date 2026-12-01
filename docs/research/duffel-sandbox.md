@@ -132,17 +132,23 @@ UNVERIFIED. What we did:
   free-form key/value object that Duffel does not interpret,
   https://duffel.com/docs/api/v2/orders/create-order; do not store sensitive data in it). No `Idempotency-Key`
   header is sent: Duffel documents none, and Go's transport treats a POST carrying that header as safely replayable,
-  so a stale keep-alive reset could silently double-send the order (covered by a test; `GetBody` is also cleared).
+  so a stale keep-alive reset could silently double-send the order. The header alone is what makes the POST replayable
+  (verified by mutation test); `GetBody` is additionally cleared as belt and braces.
 - Consequence: nothing guarantees server-side de-duplication. The client NEVER auto-retries `POST /air/orders` after a
   5xx, timeout or connection error; it returns `*AmbiguousOrderError` (`IsAmbiguous`), and the caller must reconcile
   with `FindOrderByIdempotencyKey` before deciding anything. It only retries on 429, where Duffel rejected the request
   before processing. An unusable 2xx (no id / no booking_reference / undecodable) is also ambiguous.
-- `FindOrderByIdempotencyKey` uses `GET /air/orders?limit=50` and matches `metadata.idempotency_key` client-side.
-  Pagination (`limit` 1-200 default 50, `after` cursor, `meta.after`) is documented at
-  https://duffel.com/docs/api/overview/pagination; the page does NOT state default ordering. The List orders page
-  (https://duffel.com/docs/api/v2/orders/get-orders) could not be read, so supported filters (booking_reference?
-  awaiting_payment?) and metadata filtering are UNVERIFIED. Limitation: only the newest 50 orders are examined (assuming
-  newest-first, UNVERIFIED); an older order is reported as not found.
+- `FindOrderByIdempotencyKey` pages `GET /air/orders?limit=50[&after=<meta.after>]` (at most 5 pages = 250 orders,
+  stopping at the first match) and matches `metadata.idempotency_key` client-side. Result is
+  `FindResult{Order, Found, Conclusive}`: `Found=false, Conclusive=false` means UNKNOWN (page cap reached with more pages,
+  no `meta` in the response, or a repeated cursor) and the caller must not create another order for that key; only
+  `Found=false, Conclusive=true` (listing exhausted, `meta.after` null) means the order does not exist. Pagination
+  (`limit` 1-200 default 50, `after`, `meta.after`) is documented at https://duffel.com/docs/api/overview/pagination;
+  that page does NOT state default ordering or whether `before` pages backwards. The List orders page
+  (https://duffel.com/docs/api/v2/orders/get-orders) could not be read: supported filters (booking_reference?
+  awaiting_payment?), ordering, and whether list responses include `metadata` are UNVERIFIED (see live step 8b).
+  The conclusive-not-found answer relies on the cursor chain being a complete listing; ordering does not matter for
+  that, only for how soon a match is found.
 - Mitigating protection in the API itself: errors `duplicate_booking`, `order_creation_already_attempted` and
   `offer_request_already_booked` exist (https://duffel.com/docs/api/overview/errors), so a blind resend of the same
   offer/passengers is likely to fail rather than double-book. UNVERIFIED in practice.
@@ -226,8 +232,9 @@ an RFC1123 date if it parses as one), capped at 5 s.
 ## 9. Design consequences
 
 - Offers carry passenger ids; `Offer.PassengerIDs` exposes them. Order request must reuse those ids.
-- Instant orders need the exact `total_amount`/`currency`; `OrderRequest` has optional `TotalAmount`/`Currency`
-  (the quoted price); if empty the client calls `GetOffer` first. A moved price makes Duffel answer `price_changed`.
+- Instant orders need the exact `total_amount`/`currency`; `OrderRequest.TotalAmount` and `Currency` are REQUIRED for
+  instant orders (the quoted price; the client returns an error without sending a request if either is empty, and never
+  fetches the offer implicitly). Hold orders send no payment. A moved price makes Duffel answer `price_changed`.
 - Holds depend on `requires_instant_payment=false`, which in test mode is documented for JFK -> EWR Duffel Airways
   offers. The demo route TPE -> NRT may only produce instant-payment offers: fallback "instant fails -> hold"
   could then have nothing to fall back to.
@@ -254,9 +261,11 @@ curl -si "${H[@]}" -X POST https://api.duffel.com/air/orders -d '{"data":{"type"
 curl -si "${H[@]}" -X POST https://api.duffel.com/air/order_cancellations -d '{"data":{"order_id":"'$ORDER_ID'"}}'
 curl -si "${H[@]}" -X POST https://api.duffel.com/air/order_cancellations/$CANCEL_ID/actions/confirm
 # 8. Latency of the order create call (time it): does it exceed 10 s?  curl -w '%{time_total}\n'
-# 8b. List orders: GET /air/orders?limit=50 -- confirm ordering (newest first?), that metadata.idempotency_key
-#     of the orders created in steps 4-5 is returned, and whether a metadata/booking_reference filter exists
-#     (try ?booking_reference=XXXX). Confirms FindOrderByIdempotencyKey.
-curl -si "${H[@]}" 'https://api.duffel.com/air/orders?limit=50'
+# 8b. List orders: GET /air/orders?limit=2, then follow ?after=<meta.after> until it is null. Confirm: (i) ordering
+#     (newest first?), (ii) the `after` cursor chain walks the whole listing and ends with meta.after == null,
+#     (iii) list responses include `metadata` (so metadata.idempotency_key of orders from steps 4-5 is visible),
+#     (iv) whether a metadata/booking_reference filter exists (try ?booking_reference=XXXX).
+#     These decide whether FindOrderByIdempotencyKey's "conclusive" answers can be trusted.
+curl -si "${H[@]}" 'https://api.duffel.com/air/orders?limit=2'
 # 9. Confirm instant balance failure code if possible (insufficient_balance vs other) and ratelimit header names/limits.
 ```

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -515,27 +516,101 @@ func TestClient_responseTooLarge(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "response too large") {
 		t.Fatalf("err %v", err)
 	}
+	if IsRetryable(err) {
+		t.Error("oversized response must not be retryable")
+	}
 	_, err = c.CreateOrder(context.Background(), orderReq(true))
 	if !IsAmbiguous(err) {
 		t.Errorf("order: %v", err)
 	}
 }
 
-func TestFindOrderByIdempotencyKey(t *testing.T) {
+func TestFindOrderByIdempotencyKey_foundOnFirstPage(t *testing.T) {
 	var r rec
 	c := newTestClient(t, serve(t, &r, 200, "orders_list.json"))
-	o, ok, err := c.FindOrderByIdempotencyKey(context.Background(), "k1")
-	if err != nil || !ok || o.ID != "ord_0002" || !o.Hold || o.PaymentRequiredBy == nil {
-		t.Fatalf("%+v %v %v", o, ok, err)
+	res, err := c.FindOrderByIdempotencyKey(context.Background(), "k1")
+	if err != nil || !res.Found || !res.Conclusive || res.Order.ID != "ord_0002" || !res.Order.Hold || res.Order.PaymentRequiredBy == nil {
+		t.Fatalf("%+v %v", res, err)
 	}
 	if s := r.last(t); s.Method != "GET" || s.URL != "/air/orders?limit=50" {
 		t.Errorf("%+v", s)
 	}
-	if _, ok, err := c.FindOrderByIdempotencyKey(context.Background(), "missing"); ok || err != nil {
-		t.Errorf("missing: %v %v", ok, err)
-	}
-	if _, _, err := c.FindOrderByIdempotencyKey(context.Background(), ""); err == nil {
+	if _, err := c.FindOrderByIdempotencyKey(context.Background(), ""); err == nil {
 		t.Error("empty key must error")
+	}
+}
+
+func TestFindOrderByIdempotencyKey_matchOnSecondPage(t *testing.T) {
+	var r rec
+	c := newTestClient(t, func(w http.ResponseWriter, req *http.Request) {
+		r.add(req)
+		if req.URL.Query().Get("after") == "" {
+			_, _ = w.Write(fixture(t, "orders_page1.json"))
+			return
+		}
+		_, _ = w.Write(fixture(t, "orders_page2.json"))
+	})
+	res, err := c.FindOrderByIdempotencyKey(context.Background(), "k-page2")
+	if err != nil || !res.Found || !res.Conclusive || res.Order.ID != "ord_0200" {
+		t.Fatalf("%+v %v", res, err)
+	}
+	a := r.all()
+	if len(a) != 2 || a[1].URL != "/air/orders?limit=50&after=cur%2F1%2Bx" {
+		t.Errorf("requests %+v", a)
+	}
+}
+
+func TestFindOrderByIdempotencyKey_exhaustedListingIsConclusiveNotFound(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Query().Get("after") == "" {
+			_, _ = w.Write(fixture(t, "orders_page1.json"))
+			return
+		}
+		_, _ = w.Write(fixture(t, "orders_page2.json"))
+	})
+	res, err := c.FindOrderByIdempotencyKey(context.Background(), "nobody")
+	if err != nil || res.Found || !res.Conclusive {
+		t.Fatalf("%+v %v", res, err)
+	}
+}
+
+func TestFindOrderByIdempotencyKey_pageCapIsInconclusive(t *testing.T) {
+	var n int32
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		i := atomic.AddInt32(&n, 1)
+		_, _ = w.Write([]byte(`{"data":[],"meta":{"after":"c` + strconv.Itoa(int(i)) + `"}}`))
+	})
+	res, err := c.FindOrderByIdempotencyKey(context.Background(), "k")
+	if err != nil || res.Found || res.Conclusive || atomic.LoadInt32(&n) != maxFindPages {
+		t.Fatalf("%+v %v pages %d", res, err, n)
+	}
+}
+
+func TestFindOrderByIdempotencyKey_untrustworthyListingIsInconclusive(t *testing.T) {
+	for name, body := range map[string]string{
+		"no meta":     `{"data":[]}`,
+		"cursor loop": `{"data":[],"meta":{"after":"same"}}`,
+	} {
+		c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) })
+		res, err := c.FindOrderByIdempotencyKey(context.Background(), "k")
+		if err != nil || res.Found || res.Conclusive {
+			t.Errorf("%s: %+v %v", name, res, err)
+		}
+	}
+}
+
+func TestFindOrderByIdempotencyKey_errorIsNotAnAnswer(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(500) })
+	res, err := c.FindOrderByIdempotencyKey(context.Background(), "k")
+	if err == nil || res.Conclusive {
+		t.Fatalf("%+v %v", res, err)
+	}
+}
+
+func TestCreateOrder_408IsAmbiguous(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(408) })
+	if _, err := c.CreateOrder(context.Background(), orderReq(true)); !IsAmbiguous(err) {
+		t.Errorf("%v", err)
 	}
 }
 
