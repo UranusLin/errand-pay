@@ -2,7 +2,7 @@
 
 JSON over HTTP. Amounts are **decimal strings** (token units, 6 decimals; at most 40 characters, `0..2^128-1`; nonces up to `2^256-1`). Addresses are 0x hex and checksummed in responses. `bytes32` values are `0x` + 64 hex. Byte strings (`data`, signatures) are `0x` hex.
 
-Configuration: `ERRAND_MAX_VAULTS_PER_DAY` (default 200) and `ERRAND_MAX_RELAYS_PER_DAY` (default 5000) cap sponsored transactions, `ERRAND_PUBLIC_ORIGIN` (SIWE domain/URI, CORS and CSRF origin), `ERRAND_SESSION_SECRET` (cookie HMAC), `ERRAND_RELAYER_PK` (required by `errand serve`), `ERRAND_TRUST_PROXY` (default `false`: the client IP is the connection's remote address; when `true` the rightmost `X-Forwarded-For` entry is used, only set it behind a proxy that appends it).
+Configuration: see the `ERRAND_*` list in the README. The ones that shape this API: `ERRAND_MAX_VAULTS_PER_DAY` (default 200) and `ERRAND_MAX_RELAYS_PER_DAY` (default 5000) cap sponsored transactions, `ERRAND_PUBLIC_ORIGIN` (SIWE domain/URI, CORS and CSRF origin), `ERRAND_SESSION_SECRET` (cookie HMAC), `ERRAND_TRUST_PROXY` (default `false`: the client IP is the connection's remote address; when `true` the rightmost `X-Forwarded-For` entry is used, only set it behind a proxy that appends it).
 
 ## Conventions
 
@@ -18,14 +18,15 @@ Configuration: `ERRAND_MAX_VAULTS_PER_DAY` (default 200) and `ERRAND_MAX_RELAYS_
 
 | Status | Meaning |
 |---|---|
-| 400 | malformed input, unknown op, missing `Idempotency-Key`, bad amount, `vault`/`owner` in an owner body, `ErrDeadline*`, `ErrUnknownVault`, `ErrTaskMismatch`, bad signature encoding |
-| 401 | no or invalid session cookie; rejected SIWE message |
+| 400 | malformed input, unknown op, missing `Idempotency-Key`, bad amount, `vault`/`owner` in an owner body, `ErrDeadline*`, `ErrUnknownVault`, `ErrTaskMismatch`, `ErrTooManyMerchants` (`createTask` with more than 64 merchants), bad signature encoding |
+| 401 | no or invalid session cookie (including `POST /v1/auth/logout` without one); rejected SIWE message |
 | 403 | `ErrBadSigner`, `ErrSelectorNotAllowed`, `ErrNestedRelay`, foreign `Origin` on a POST |
-| 404 | unknown resource, **another owner's tx**, owner has no indexed vault (single-resource reads) |
+| 404 | unknown resource, **another owner's tx**, owner has no indexed vault (single-resource reads), `ErrTaskNotFound` (session op for a task the vault does not have) |
 | 409 | `ErrVaultNotDeployed`, `ErrIdempotencyConflict` (same key, different payload) |
 | 413 | body over 64 KiB |
 | 422 | the contract simulation reverted (`errorName` set) |
 | 429 | rate limited (`Retry-After` seconds); `type` says which limit: `rate-limited-ip`, `rate-limited-owner`, `rate-limited-task`, `daily-vault-cap`, `daily-relay-cap` |
+| 503 | `urn:errand:problem:unavailable`: the chain RPC is unreachable (`GET /healthz`) or the request was interrupted (server shutting down, client gone); retry |
 
 **Owner auth** is a cookie `errand_session` (HttpOnly, SameSite=Lax, Path=`/`, Secure for https origins, 12 h): `base64url(owner|expiry) "." base64url(HMAC-SHA256)`. It is stateless: `POST /v1/auth/logout` clears it in the browser but a copied cookie stays valid until it expires. State-changing owner `POST`s also require the `Origin` header, when present, to equal `ERRAND_PUBLIC_ORIGIN`. CORS allows only that origin, with credentials (`GET, POST, OPTIONS`; headers `Content-Type, Idempotency-Key, Last-Event-ID`).
 
@@ -33,15 +34,17 @@ Configuration: `ERRAND_MAX_VAULTS_PER_DAY` (default 200) and `ERRAND_MAX_RELAYS_
 
 **Owner without an indexed vault:** single-resource reads (`GET /v1/vault`, `GET /v1/tasks/{taskId}`, `GET /v1/stream`) return 404 `urn:errand:problem:vault-not-found` with a hint to `POST /v1/vault`; list endpoints (`/v1/tasks`, `/v1/approvals`, `/v1/orders`, `/v1/payees`, `/v1/events`) return `200 {"items":[]}`.
 
-**Idempotency:** `POST /v1/vault/ops` requires `Idempotency-Key` (1-128 visible ASCII). Keys are namespaced server-side (by owner; by vault+task for session ops), so different callers never collide. Replaying the same key and payload returns the original relay tx; the same key with a different payload is a 409.
+**Idempotency:** `POST /v1/vault/ops` requires `Idempotency-Key` (1-128 visible ASCII). Keys are namespaced server-side (by owner; by vault+task for session ops), so different callers never collide. Replaying the same key and payload returns the original relay tx; the same key with a different payload is a 409. Independently of keys, a payload identical to one that is still `queued` or `sent` returns that in-flight relay tx instead of a new one (a second broadcast could only revert and burn gas); once it is terminal, the same payload is relayed again as a new tx (and normally fails its simulation, e.g. `NonceUsed`, as a 422).
 
 **Relay results** are `{"id","status","txHash"}` with `status` one of `queued|sent|mined|failed|dropped` (`failed` is returned as a 422 problem). Owners poll `GET /v1/txs/{id}` (cookie); agents poll `GET /v1/session/txs/{id}` (no cookie, session ops only).
 
+**Read lag:** a relay tx reports `mined` as soon as its receipt exists. The read endpoints (`/v1/vault`, `/v1/tasks`, `/v1/approvals`, `/v1/orders`, `/v1/payees`, `/v1/events`, `/v1/stream`) come from the indexer's projection, which trails the head by `ERRAND_CONFIRMATIONS` blocks (default 2) plus up to one `ERRAND_POLL_INTERVAL` (default 2 s). Right after `mined`, poll the read endpoint (or wait for the SSE event) instead of assuming it is already updated.
+
 **Rate limits** (in memory, per process; all decided before any relayer or chain call; 429 with `Retry-After`; each limit has its own stable problem `type`, so clients can tell them apart without parsing `detail`):
-- `urn:errand:problem:rate-limited-ip`: 120 requests/min per client IP (IPv6 clients are keyed by /64) across `GET /v1/auth/nonce`, `POST /v1/auth/verify`, `POST /v1/session/ops`, `GET /v1/session/txs/{id}` and the owner POSTs that reach the relayer (`/v1/vault`, `/v1/vault/ops/prepare`, `/v1/vault/ops`). When the limiter map is full the least recently used entry is evicted, so new clients are never locked out.
+- `urn:errand:problem:rate-limited-ip`: 120 requests/min per client IP (IPv6 clients are keyed by /64) across `GET /v1/auth/nonce`, `POST /v1/auth/verify`, `POST /v1/session/ops`, `GET /v1/session/txs/{id}` and the owner POSTs that reach the relayer (`/v1/vault`, `/v1/vault/ops/prepare`, `/v1/vault/ops`). When the limiter map is full, the least recently touched entry of a sample of 16 (not a true LRU) is evicted, so new clients are never locked out.
 - `urn:errand:problem:rate-limited-owner`: per owner, 20/min on `POST /v1/vault` and `POST /v1/vault/ops` (shared), 60/min on `POST /v1/vault/ops/prepare`.
-- `urn:errand:problem:rate-limited-task`: 30 session ops/min per `(vault, taskId, signer)`. The signer is recovered locally from the signature (no chain call), so third parties cannot drain a task's budget with junk signed by other keys; an unrecoverable signature is a 400 and charges nothing.
-- Global daily caps from the database (non-failed `relay_txs` created in the last 24 h): `type: urn:errand:problem:daily-vault-cap` when `createVault` rows reach `ERRAND_MAX_VAULTS_PER_DAY` (checked on `POST /v1/vault`, even for an owner who already has a vault), and `urn:errand:problem:daily-relay-cap` when all rows reach `ERRAND_MAX_RELAYS_PER_DAY` (checked on `POST /v1/vault`, `POST /v1/vault/ops`, `POST /v1/session/ops`). The caps are soft: concurrent requests can overshoot by the number in flight. `Retry-After` is 3600.
+- `urn:errand:problem:rate-limited-task`: 30 session ops/min per `(vault, taskId, signer)`. The signer is recovered locally from the signature (no chain call), so third parties cannot drain a task's budget with junk signed by other keys; an unrecoverable signature is a 400 and charges nothing, and so is an op whose `deadline` has passed (400 `deadline-expired`), so replaying an agent's old signed ops cannot drain its bucket.
+- Global daily caps from the database (`relay_txs` created in the last 24 h that spend sponsored gas: every row that got a nonce, including on-chain reverts, plus every row not yet failed; simulation failures are free and not counted): `type: urn:errand:problem:daily-vault-cap` when `createVault` rows reach `ERRAND_MAX_VAULTS_PER_DAY` (checked on `POST /v1/vault` unless the owner's vault already exists), and `urn:errand:problem:daily-relay-cap` when all rows reach `ERRAND_MAX_RELAYS_PER_DAY` (checked on `POST /v1/vault` for an owner without a vault, `POST /v1/vault/ops`, `POST /v1/session/ops`). The caps are soft: concurrent requests can overshoot by the number in flight. `Retry-After` is 3600.
 
 ## Endpoints
 
@@ -66,7 +69,7 @@ POST {"message":"app.example.com wants you to sign in with your Ethereum account
 Any rejection (wrong domain/origin/chain, expired or reused nonce, bad signature) is 401.
 
 ### POST /v1/auth/logout
-`204`, clears the cookie.
+`204`, clears the cookie. Requires the session cookie: without one (or with an invalid one) it is 401.
 
 ### POST /v1/vault
 Deploys the caller's vault if needed (no body; `{}` is accepted).
@@ -74,6 +77,7 @@ Deploys the caller's vault if needed (no body; `{}` is accepted).
 200 {"vault":"0x...","tx":{"id":"6f1c...","status":"queued","txHash":null}}
 200 {"vault":"0x...","tx":null}        // already deployed
 ```
+An already deployed vault returns at once and is not subject to the daily caps. If a previous deployment attempt for this owner was `dropped` or `failed`, the call submits a new one; while one is in flight (or mined) it is returned as is.
 
 ### GET /v1/vault
 ```
@@ -125,6 +129,7 @@ Only transactions of the caller's vault; anything else (including a malformed id
 ```
 200 {"items":[{"taskId":"0x..","sessionKey":"0x..","budget":"100","spent":"5","expiry":1893456000,"intentHash":"0x..","status":"open"}]}
 ```
+`status` is `open`, `revoked` or `closed`, as recorded on chain: a task past its `expiry` still reports `open` until it is closed or revoked (compare `expiry` with the current time). `spent` is the gross amount committed by the task (paid carts including ones awaiting approval, channel deposits and top-ups, hot funding). It only falls when a pending approval is rejected or expires; it does not fall when an escrow refund or a channel settlement returns money to the vault.
 
 ### GET /v1/approvals?status=pending|approved|rejected|expired
 ```
