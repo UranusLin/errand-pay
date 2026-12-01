@@ -65,7 +65,7 @@ func (i FlightItem) Validate() error {
 		return err
 	}
 	if !offerIDRE.MatchString(i.OfferID) || len(i.OfferID) > 128 {
-		return fmt.Errorf("offerId %q: must be 1..128 characters of A-Z a-z 0-9 _ - : and .", i.OfferID)
+		return fmt.Errorf("offerId %q: must be 1..128 characters of letters, digits, underscore, hyphen, colon or dot", i.OfferID)
 	}
 	if !carrierRE.MatchString(i.Carrier) {
 		return fmt.Errorf("carrier %q: must be 2-3 characters of A-Z 0-9", i.Carrier)
