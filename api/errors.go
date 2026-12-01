@@ -153,7 +153,15 @@ func (s *Server) relayResult(w http.ResponseWriter, r *http.Request, res relayer
 	writeJSON(w, http.StatusOK, newTxView(res))
 }
 
-func tooManyRequests(w http.ResponseWriter, r *http.Request, retryAfterSeconds int, detail string) {
+// Problem types of the three in-memory rate limiters (stable; clients may
+// switch on them).
+const (
+	slugLimitedIP    = "rate-limited-ip"    // per client IP
+	slugLimitedOwner = "rate-limited-owner" // per signed-in owner
+	slugLimitedTask  = "rate-limited-task"  // per (vault, task, session signer)
+)
+
+func tooManyRequests(w http.ResponseWriter, r *http.Request, slug string, retryAfterSeconds int, detail string) {
 	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds))
-	problem(w, r, http.StatusTooManyRequests, "rate-limited", "Too Many Requests", detail)
+	problem(w, r, http.StatusTooManyRequests, slug, "Too Many Requests", detail)
 }

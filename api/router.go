@@ -235,7 +235,7 @@ func (s *Server) ownerLimit(l *limiter) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if ok, wait := l.allow(strings.ToLower(ownerOf(r).Hex())); !ok {
-				tooManyRequests(w, r, retrySeconds(wait), "too many requests for this owner; slow down")
+				tooManyRequests(w, r, slugLimitedOwner, retrySeconds(wait), "too many requests for this owner; slow down")
 				return
 			}
 			next.ServeHTTP(w, r)

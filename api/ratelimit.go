@@ -127,7 +127,7 @@ func ipKey(ip string) string {
 func (s *Server) ipLimit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if ok, wait := s.ipLim.allow(ipKey(clientIP(r, s.cfg.TrustProxy))); !ok {
-			tooManyRequests(w, r, retrySeconds(wait), "too many requests from this address")
+			tooManyRequests(w, r, slugLimitedIP, retrySeconds(wait), "too many requests from this address")
 			return
 		}
 		next.ServeHTTP(w, r)

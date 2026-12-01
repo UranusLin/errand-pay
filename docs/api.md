@@ -25,7 +25,7 @@ Configuration: `ERRAND_MAX_VAULTS_PER_DAY` (default 200) and `ERRAND_MAX_RELAYS_
 | 409 | `ErrVaultNotDeployed`, `ErrIdempotencyConflict` (same key, different payload) |
 | 413 | body over 64 KiB |
 | 422 | the contract simulation reverted (`errorName` set) |
-| 429 | rate limited (`Retry-After` seconds) |
+| 429 | rate limited (`Retry-After` seconds); `type` says which limit: `rate-limited-ip`, `rate-limited-owner`, `rate-limited-task`, `daily-vault-cap`, `daily-relay-cap` |
 
 **Owner auth** is a cookie `errand_session` (HttpOnly, SameSite=Lax, Path=`/`, Secure for https origins, 12 h): `base64url(owner|expiry) "." base64url(HMAC-SHA256)`. It is stateless: `POST /v1/auth/logout` clears it in the browser but a copied cookie stays valid until it expires. State-changing owner `POST`s also require the `Origin` header, when present, to equal `ERRAND_PUBLIC_ORIGIN`. CORS allows only that origin, with credentials (`GET, POST, OPTIONS`; headers `Content-Type, Idempotency-Key, Last-Event-ID`).
 
@@ -37,10 +37,10 @@ Configuration: `ERRAND_MAX_VAULTS_PER_DAY` (default 200) and `ERRAND_MAX_RELAYS_
 
 **Relay results** are `{"id","status","txHash"}` with `status` one of `queued|sent|mined|failed|dropped` (`failed` is returned as a 422 problem). Owners poll `GET /v1/txs/{id}` (cookie); agents poll `GET /v1/session/txs/{id}` (no cookie, session ops only).
 
-**Rate limits** (in memory, per process; all decided before any relayer or chain call; 429 with `Retry-After`):
-- 120 requests/min per client IP (IPv6 clients are keyed by /64) across `GET /v1/auth/nonce`, `POST /v1/auth/verify`, `POST /v1/session/ops`, `GET /v1/session/txs/{id}` and the owner POSTs that reach the relayer (`/v1/vault`, `/v1/vault/ops/prepare`, `/v1/vault/ops`). When the limiter map is full the least recently used entry is evicted, so new clients are never locked out.
-- Per owner: 20/min on `POST /v1/vault` and `POST /v1/vault/ops` (shared), 60/min on `POST /v1/vault/ops/prepare`.
-- 30 session ops/min per `(vault, taskId, signer)`. The signer is recovered locally from the signature (no chain call), so third parties cannot drain a task's budget with junk signed by other keys; an unrecoverable signature is a 400 and charges nothing.
+**Rate limits** (in memory, per process; all decided before any relayer or chain call; 429 with `Retry-After`; each limit has its own stable problem `type`, so clients can tell them apart without parsing `detail`):
+- `urn:errand:problem:rate-limited-ip`: 120 requests/min per client IP (IPv6 clients are keyed by /64) across `GET /v1/auth/nonce`, `POST /v1/auth/verify`, `POST /v1/session/ops`, `GET /v1/session/txs/{id}` and the owner POSTs that reach the relayer (`/v1/vault`, `/v1/vault/ops/prepare`, `/v1/vault/ops`). When the limiter map is full the least recently used entry is evicted, so new clients are never locked out.
+- `urn:errand:problem:rate-limited-owner`: per owner, 20/min on `POST /v1/vault` and `POST /v1/vault/ops` (shared), 60/min on `POST /v1/vault/ops/prepare`.
+- `urn:errand:problem:rate-limited-task`: 30 session ops/min per `(vault, taskId, signer)`. The signer is recovered locally from the signature (no chain call), so third parties cannot drain a task's budget with junk signed by other keys; an unrecoverable signature is a 400 and charges nothing.
 - Global daily caps from the database (non-failed `relay_txs` created in the last 24 h): `type: urn:errand:problem:daily-vault-cap` when `createVault` rows reach `ERRAND_MAX_VAULTS_PER_DAY` (checked on `POST /v1/vault`, even for an owner who already has a vault), and `urn:errand:problem:daily-relay-cap` when all rows reach `ERRAND_MAX_RELAYS_PER_DAY` (checked on `POST /v1/vault`, `POST /v1/vault/ops`, `POST /v1/session/ops`). The caps are soft: concurrent requests can overshoot by the number in flight. `Retry-After` is 3600.
 
 ## Endpoints

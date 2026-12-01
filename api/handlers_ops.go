@@ -57,7 +57,7 @@ func (s *Server) handleSessionOp(w http.ResponseWriter, r *http.Request) {
 	}
 	bucket := strings.ToLower(req.Vault.Hex()) + "|" + req.TaskID.Hex() + "|" + signer.Hex()
 	if ok, wait := s.taskLim.allow(bucket); !ok {
-		tooManyRequests(w, r, retrySeconds(wait), "too many session operations for this task; slow down")
+		tooManyRequests(w, r, slugLimitedTask, retrySeconds(wait), "too many session operations for this task; slow down")
 		return
 	}
 	if !s.dailyCap(w, r, "", s.maxRelays, "daily-relay-cap") {

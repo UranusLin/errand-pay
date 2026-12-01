@@ -1278,10 +1278,9 @@ func prepareRaw(t *testing.T, c *apiClient, op string, params any) prepareResp {
 	return p
 }
 
-const (
-	ownerLimitDetail = "too many requests for this owner; slow down"
-	rateLimitedType  = "urn:errand:problem:rate-limited"
-)
+// ownerLimitedType is the problem type of the per-owner limiter (the per-IP
+// and per-task limiters have their own types).
+const ownerLimitedType = "urn:errand:problem:rate-limited-owner"
 
 // testOwnerRateLimit: owner POSTs that reach the relayer are limited per owner
 // (bucket of 20, refill 1 per 3 s, shared by POST /v1/vault and POST
@@ -1330,7 +1329,7 @@ func (f *fixture) testOwnerRateLimit(t *testing.T) {
 				firstIdx, elapsedAtFirst = i, time.Since(start)
 			}
 			n429++
-			if p.Type != rateLimitedType || p.Detail != ownerLimitDetail || r.Header.Get("Retry-After") == "" {
+			if p.Type != ownerLimitedType || r.Header.Get("Retry-After") == "" {
 				t.Fatalf("attempt %d: 429 is not the OWNER limit with Retry-After: %s (Retry-After %q)", i, r, r.Header.Get("Retry-After"))
 			}
 			continue
@@ -1366,7 +1365,7 @@ func (f *fixture) testOwnerRateLimit(t *testing.T) {
 	}
 	var pb problemResp
 	_ = json.Unmarshal(limited.Body, &pb)
-	if limited.Status != 429 || pb.Detail != ownerLimitDetail {
+	if limited.Status != 429 || pb.Type != ownerLimitedType {
 		t.Fatalf("fresh valid op over the owner limit: %s, want 429 owner limit", limited)
 	}
 	if got := f.relayerNonce(t); got != nonceBefore {
