@@ -261,25 +261,39 @@ func (r *Relayer) Wait(ctx context.Context, id uuid.UUID) (Result, error) {
 	}
 }
 
-// Run is the single sender loop. On start it raises next_nonce to the node's
-// pending nonce, then repeatedly watches `sent` rows (including ones left by a
-// previous process) and sends `queued` ones. It returns nil when ctx ends.
-func (r *Relayer) Run(ctx context.Context) error {
+// Bind ties the nonce state in the database to this relayer's account (see
+// store.BindRelayer). Run calls it; `errand serve` also calls it before the
+// HTTP API accepts requests, so a key change is judged on the rows left by the
+// previous process only. Calling it again with the same key is harmless.
+func (r *Relayer) Bind(ctx context.Context) error {
 	pending, err := r.c.Eth.PendingNonceAt(ctx, r.addr)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
 		return fmt.Errorf("pending nonce: %w", err)
 	}
-	next, err := r.st.RaiseNextNonce(ctx, pending)
+	bound, err := r.st.BindRelayer(ctx, r.addr, pending)
 	if err != nil {
+		return fmt.Errorf("init relayer state: %w", err)
+	}
+	if bound.Previous != nil && *bound.Previous != r.addr {
+		r.log.Warn("relayer key changed; next_nonce reset to the new account's pending nonce",
+			"previous", bound.Previous.Hex(), "next_nonce", bound.NextNonce)
+	}
+	r.log.Info("relayer state bound", "next_nonce", bound.NextNonce, "node_pending_nonce", pending)
+	return nil
+}
+
+// Run is the single sender loop. On start it binds relayer_state to this
+// account (store.BindRelayer: raises next_nonce to the node's pending nonce,
+// resets it after a key change, and fails if the key changed while rows of the
+// old account are outstanding), then repeatedly watches `sent` rows (including ones left by a
+// previous process) and sends `queued` ones. It returns nil when ctx ends.
+func (r *Relayer) Run(ctx context.Context) error {
+	if err := r.Bind(ctx); err != nil {
 		if ctx.Err() != nil {
 			return nil
 		}
-		return fmt.Errorf("init next_nonce: %w", err)
+		return err
 	}
-	r.log.Info("relayer started", "next_nonce", next, "node_pending_nonce", pending)
 
 	timer := time.NewTimer(0)
 	defer timer.Stop()

@@ -231,7 +231,8 @@ func (s *Store) FailQueued(ctx context.Context, id uuid.UUID, name, detail strin
 }
 
 // SignAndMarkSent assigns the next nonce to the queued row id and moves it to
-// sent, atomically. The single relayer_state row is locked FOR UPDATE for the
+// sent, atomically, recording relayer_state.address as the row's sender. The
+// single relayer_state row is locked FOR UPDATE for the
 // duration, so concurrent callers (and restarts) can never hand out a nonce
 // twice. sign is called inside the transaction with the assigned nonce; if it
 // fails nothing is changed and no nonce is consumed. The caller must broadcast
@@ -244,8 +245,11 @@ func (s *Store) SignAndMarkSent(ctx context.Context, id uuid.UUID, now time.Time
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var next int64
-	if err := tx.QueryRow(ctx, `SELECT next_nonce FROM relayer_state WHERE id = 1 FOR UPDATE`).Scan(&next); err != nil {
+	var (
+		next   int64
+		sender []byte
+	)
+	if err := tx.QueryRow(ctx, `SELECT next_nonce, address FROM relayer_state WHERE id = 1 FOR UPDATE`).Scan(&next, &sender); err != nil {
 		return RelayTx{}, 0, fmt.Errorf("lock relayer_state: %w", err)
 	}
 	var status string
@@ -261,8 +265,8 @@ func (s *Store) SignAndMarkSent(ctx context.Context, id uuid.UUID, now time.Time
 		return RelayTx{}, 0, err
 	}
 	row := tx.QueryRow(ctx, `UPDATE relay_txs SET nonce = $2, tx_hash = $3, raw_tx = $4, hashes = ARRAY[$3::bytea],
-			status = 'sent', sent_at = $5, updated_at = now()
-		WHERE id = $1 RETURNING `+relayCols, id, next, signed.Hash.Bytes(), signed.Raw, now)
+			status = 'sent', sent_at = $5, sender = $6, updated_at = now()
+		WHERE id = $1 RETURNING `+relayCols, id, next, signed.Hash.Bytes(), signed.Raw, now, sender)
 	out, err := scanRelayTx(row)
 	if err != nil {
 		return RelayTx{}, 0, err
@@ -339,6 +343,67 @@ func (s *Store) MarkTerminal(ctx context.Context, id uuid.UUID, status, name, de
 	_, err := s.pool.Exec(ctx, `UPDATE relay_txs SET status = $2, error_name = $3, error_detail = $4, updated_at = now()
 		WHERE id = $1 AND status = 'sent'`, id, status, name, detail)
 	return err
+}
+
+// ErrRelayerKeyChanged is returned (wrapped) by BindRelayer when the relayer
+// account differs from the stored one while transactions are outstanding.
+var ErrRelayerKeyChanged = errors.New("store: relayer key changed")
+
+// RelayerBinding is the outcome of BindRelayer.
+type RelayerBinding struct {
+	NextNonce uint64
+	// Previous is the account stored before this call (nil on first start).
+	// When it differs from the bound address, next_nonce was reset.
+	Previous *common.Address
+}
+
+// BindRelayer ties relayer_state to addr, the account about to send, given
+// that account's pending nonce on the node. Under the relayer_state row lock:
+//   - no stored account: store addr, next_nonce = max(next_nonce, pending);
+//   - same account: next_nonce = max(next_nonce, pending);
+//   - another account: refuse (ErrRelayerKeyChanged) while any row is queued or
+//     sent, since those belong to the old account's nonce sequence; otherwise
+//     store addr and reset next_nonce to pending.
+func (s *Store) BindRelayer(ctx context.Context, addr common.Address, pending uint64) (RelayerBinding, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return RelayerBinding{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var (
+		next   int64
+		stored []byte
+	)
+	if err := tx.QueryRow(ctx, `SELECT next_nonce, address FROM relayer_state WHERE id = 1 FOR UPDATE`).Scan(&next, &stored); err != nil {
+		return RelayerBinding{}, fmt.Errorf("lock relayer_state: %w", err)
+	}
+	var out RelayerBinding
+	newNext := max(next, int64(pending))
+	if stored != nil {
+		prev := common.BytesToAddress(stored)
+		out.Previous = &prev
+		if prev != addr {
+			var outstanding int
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM relay_txs WHERE status IN ('queued', 'sent')`).Scan(&outstanding); err != nil {
+				return RelayerBinding{}, err
+			}
+			if outstanding > 0 {
+				return RelayerBinding{}, fmt.Errorf("%w from %s to %s while %d transactions are outstanding (queued or sent); "+
+					"restart with the previous ERRAND_RELAYER_PK until they are mined, failed or dropped", ErrRelayerKeyChanged,
+					prev.Hex(), addr.Hex(), outstanding)
+			}
+			newNext = int64(pending)
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE relayer_state SET next_nonce = $1, address = $2 WHERE id = 1`, newNext, addr.Bytes()); err != nil {
+		return RelayerBinding{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return RelayerBinding{}, err
+	}
+	out.NextNonce = uint64(newNext)
+	return out, nil
 }
 
 // RaiseNextNonce sets next_nonce = max(current, n) and returns the result.

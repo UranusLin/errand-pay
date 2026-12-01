@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
 
+	"github.com/UranusLin/errand-pay/core/store"
 	"github.com/UranusLin/errand-pay/core/store/storetest"
 )
 
@@ -93,5 +95,26 @@ func TestServe_configErrorsFailFast(t *testing.T) {
 	var buf bytes.Buffer
 	if got := run([]string{"serve"}, &buf); got != 1 || !strings.Contains(buf.String(), "ERRAND_DATABASE_URL") {
 		t.Fatalf("exit %d, stderr %q", got, buf.String())
+	}
+}
+
+func TestServe_secondInstanceOnSameDatabaseIsRefused(t *testing.T) {
+	dsn := storetest.SchemaDSN(t)
+	held, err := store.AcquireInstanceLock(context.Background(), dsn, store.InstanceLockKey)
+	if err != nil {
+		t.Fatalf("hold lock: %v", err)
+	}
+	defer held.Release()
+	serveEnv(t, strings.Repeat("11", 32))
+	t.Setenv("ERRAND_DATABASE_URL", dsn)
+	var buf bytes.Buffer
+	if got := run([]string{"serve"}, &buf); got != 1 {
+		t.Fatalf("exit code = %d, want 1; stderr %q", got, buf.String())
+	}
+	if !strings.Contains(buf.String(), "another errand serve instance is using this database") {
+		t.Fatalf("stderr %q", buf.String())
+	}
+	if strings.Contains(buf.String(), "errand:errand@") {
+		t.Fatalf("stderr leaks the database URL: %q", buf.String())
 	}
 }

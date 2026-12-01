@@ -750,3 +750,87 @@ func TestSubmit_inFlightPayloadUnderAnotherKeyReturnsExistingRow(t *testing.T) {
 		t.Fatalf("again = %+v, want mined", res)
 	}
 }
+
+// fundedKey returns a new key with 100 ETH on the anvil chain.
+func (e *env) fundedKey(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	k, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fund := "0x" + new(big.Int).Mul(big.NewInt(100), big.NewInt(1e18)).Text(16)
+	if err := e.eth.Client().Call(nil, "anvil_setBalance", crypto.PubkeyToAddress(k.PublicKey), fund); err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func TestRun_rotatedKeyStartsAtItsOwnNonce(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	a := e.newRelayer(relayer.Options{})
+	stopA := run(t, a)
+	for _, k := range []string{"a1", "a2"} {
+		sub, err := a.Submit(ctx, e.request(k))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := wait(t, a, sub.ID); res.Status != "mined" {
+			t.Fatalf("%s = %+v", k, res)
+		}
+	}
+	stopA()
+	if n, _ := e.st.NextNonce(ctx); n != 2 {
+		t.Fatalf("next_nonce after a = %d, want 2", n)
+	}
+
+	// New key, nothing outstanding: it must start at its own pending nonce (0)
+	// and actually mine, not inherit the old account's 2.
+	b := relayer.New(e.client, e.st, e.fundedKey(t), relayer.Options{PollInterval: 20 * time.Millisecond})
+	if err := b.Bind(ctx); err != nil { // as `errand serve` does before accepting requests
+		t.Fatal(err)
+	}
+	run(t, b)
+	sub, err := b.Submit(ctx, e.request("b1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := wait(t, b, sub.ID); res.Status != "mined" {
+		t.Fatalf("b1 = %+v, want mined", res)
+	}
+	row, _ := e.st.GetRelayTx(ctx, sub.ID)
+	if row.Nonce == nil || *row.Nonce != 0 {
+		t.Fatalf("b1 nonce = %v, want 0", row.Nonce)
+	}
+	var stored []byte
+	if err := e.st.Pool().QueryRow(ctx, `SELECT address FROM relayer_state`).Scan(&stored); err != nil ||
+		common.BytesToAddress(stored) != b.Address() {
+		t.Fatalf("relayer_state.address = %x, %v; want %s", stored, err, b.Address())
+	}
+}
+
+func TestRun_keyChangeWithOutstandingRowsIsFatal(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	a := e.newRelayer(relayer.Options{})
+	stopA := run(t, a)
+	eventually(t, "relayer a bound", func() bool {
+		var addr []byte
+		_ = e.st.Pool().QueryRow(ctx, `SELECT address FROM relayer_state`).Scan(&addr)
+		return addr != nil
+	})
+	stopA()
+	if _, err := a.Submit(ctx, e.request("left-behind")); err != nil {
+		t.Fatal(err)
+	}
+	b := relayer.New(e.client, e.st, e.fundedKey(t), relayer.Options{PollInterval: 20 * time.Millisecond})
+	runCtx, cancel := context.WithTimeout(ctx, testWait)
+	defer cancel()
+	err := b.Run(runCtx)
+	if !errors.Is(err, store.ErrRelayerKeyChanged) || !strings.Contains(err.Error(), "1 transactions are outstanding") {
+		t.Fatalf("Run = %v; want a key-changed error naming the outstanding count", err)
+	}
+	if n, _ := e.st.NextNonce(ctx); n != 0 {
+		t.Fatalf("next_nonce = %d, want unchanged 0", n)
+	}
+}

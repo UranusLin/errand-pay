@@ -61,6 +61,17 @@ func serve(stderr io.Writer) int {
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// One serve per database: the relayer owns the nonce sequence, and limits
+	// and SSE fan-out are in memory. Held on a dedicated connection until exit.
+	lock, err := store.AcquireInstanceLock(sigCtx, cfg.DatabaseURL, store.InstanceLockKey)
+	if errors.Is(err, store.ErrInstanceLocked) {
+		return fail(errors.New("another errand serve instance is using this database"))
+	}
+	if err != nil {
+		return fail(err)
+	}
+	defer lock.Release()
+
 	c, err := chain.Dial(sigCtx, cfg)
 	if err != nil {
 		return fail(err)
@@ -82,6 +93,12 @@ func serve(stderr io.Writer) int {
 		Chain: api.ChainReader{C: c}, Events: ix, Logger: log,
 	})
 	if err != nil {
+		return fail(err)
+	}
+
+	// Bind the nonce state to this key before the API can queue anything, so a
+	// key change is judged only on rows left by the previous process.
+	if err := rl.Bind(sigCtx); err != nil {
 		return fail(err)
 	}
 

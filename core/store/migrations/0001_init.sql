@@ -1,3 +1,4 @@
+-- FROZEN after first deployment — add new migrations instead.
 -- +goose Up
 CREATE TABLE relay_txs (
     id              uuid        PRIMARY KEY,
@@ -5,7 +6,9 @@ CREATE TABLE relay_txs (
     vault           bytea       NOT NULL CHECK (length(vault) = 20),
     to_addr         bytea       NOT NULL CHECK (length(to_addr) = 20),
     data            bytea       NOT NULL,
-    nonce           bigint      UNIQUE,
+    nonce           bigint,
+    -- Relayer account that signed at nonce (relayer_state.address at signing).
+    sender          bytea       CHECK (sender IS NULL OR length(sender) = 20),
     tx_hash         bytea       CHECK (tx_hash IS NULL OR length(tx_hash) = 32),
     status          text        NOT NULL CHECK (status IN ('queued', 'sent', 'mined', 'failed', 'dropped')),
     error_name      text        NOT NULL DEFAULT '',
@@ -28,6 +31,9 @@ CREATE TABLE relay_txs (
     updated_at      timestamptz NOT NULL DEFAULT now()
 );
 
+-- A nonce is unique per relayer account (a rotated key restarts its own
+-- sequence); NULLS NOT DISTINCT keeps rows signed before any binding unique too.
+CREATE UNIQUE INDEX relay_txs_sender_nonce_idx ON relay_txs (sender, nonce) NULLS NOT DISTINCT WHERE nonce IS NOT NULL;
 CREATE INDEX relay_txs_status_created_idx ON relay_txs (status, created_at);
 -- Daily sponsored-gas caps count rows by creation time.
 CREATE INDEX relay_txs_created_idx ON relay_txs (created_at);
@@ -37,7 +43,9 @@ CREATE UNIQUE INDEX relay_txs_inflight_payload_idx ON relay_txs (payload_hash) W
 
 CREATE TABLE relayer_state (
     id         integer PRIMARY KEY CHECK (id = 1),
-    next_nonce bigint  NOT NULL CHECK (next_nonce >= 0)
+    next_nonce bigint  NOT NULL CHECK (next_nonce >= 0),
+    -- The relayer account next_nonce belongs to; NULL until the first start.
+    address    bytea   CHECK (address IS NULL OR length(address) = 20)
 );
 
 INSERT INTO relayer_state (id, next_nonce) VALUES (1, 0);
