@@ -1,1 +1,1 @@
-{"data":{"id":"ore_0001","order_id":"ord_0001","refund_amount":"90.80","refund_currency":"USD","refund_to":"original_form_of_payment","expires_at":"2026-12-02T11:00:00Z","confirmed_at":null}}
+{"data":{"id":"ore_0001","order_id":"ord_0001","refund_amount":"125.00","refund_currency":"USD","refund_to":"balance","airline_credits":[],"expires_at":"2026-12-02T11:00:00.123456Z","confirmed_at":null}}

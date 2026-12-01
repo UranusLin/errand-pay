@@ -3,6 +3,7 @@ package duffel
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -32,7 +33,7 @@ func TestFake_searchFilters(t *testing.T) {
 	f := NewFake(fakeOffers())
 	ctx := context.Background()
 	got, _ := f.SearchOffers(ctx, OfferQuery{Origin: "TPE", Destination: "NRT", Date: "2026-12-20", Cabin: "economy", Adults: 1})
-	if len(got) != 1 || got[0].ID != "off_a" {
+	if len(got) != 1 || !strings.HasPrefix(got[0].ID, "off_a.") {
 		t.Errorf("%+v", got)
 	}
 	if got, _ = f.SearchOffers(ctx, OfferQuery{Origin: "TPE", Destination: "NRT", Date: "2026-12-21"}); len(got) != 0 {
@@ -62,7 +63,7 @@ func TestFake_holdableDefaultsToInstantOnlyAndCopies(t *testing.T) {
 	}
 	_, err := f.CreateOrder(ctx, hold("off_b", "k"))
 	var ae *APIError
-	if !errors.As(err, &ae) || ae.Code != FakeCodeHoldNotAvailable {
+	if !errors.As(err, &ae) || ae.Code != CodeNotValidWithSelectedOffer {
 		t.Errorf("hold on instant-only offer must fail with fake code, got %v", err)
 	}
 	if _, err := f.CreateOrder(ctx, hold("off_a", "k")); err != nil {
@@ -86,8 +87,9 @@ func TestFake_getOfferScripts(t *testing.T) {
 	}
 }
 
-func TestFake_doubleBookingIsObservableByDefault(t *testing.T) {
+func TestFake_doubleBookingIsObservableWhenAllowed(t *testing.T) {
 	f := NewFake(fakeOffers())
+	f.AllowDoubleBooking(true)
 	ctx := context.Background()
 	o1, err := f.CreateOrder(ctx, inst("off_a", "100.00", "k1"))
 	if err != nil || o1.BookingReference != "FAKE01" || o1.TotalAmount != "100.00" || o1.Hold {
@@ -128,6 +130,7 @@ func TestFake_doubleBookingIsObservableByDefault(t *testing.T) {
 
 func TestFake_honourIdempotency(t *testing.T) {
 	f := NewFake(fakeOffers())
+	f.AllowDoubleBooking(true)
 	f.HonourIdempotency(true)
 	ctx := context.Background()
 	o1, _ := f.CreateOrder(ctx, inst("off_a", "100.00", "k1"))
@@ -139,6 +142,7 @@ func TestFake_honourIdempotency(t *testing.T) {
 
 func TestFake_rejectDuplicateBookings(t *testing.T) {
 	f := NewFake(fakeOffers())
+	f.AllowDoubleBooking(true)
 	f.RejectDuplicateBookings()
 	ctx := context.Background()
 	if _, err := f.CreateOrder(ctx, inst("off_a", "100.00", "k1")); err != nil {
@@ -158,6 +162,7 @@ func TestFake_rejectDuplicateBookings(t *testing.T) {
 
 func TestFake_failAfterCommit(t *testing.T) {
 	f := NewFake(fakeOffers())
+	f.AllowDoubleBooking(true)
 	ctx := context.Background()
 	boom := errors.New("timeout")
 	f.FailNextCreateAfterCommit(boom)
@@ -187,10 +192,16 @@ func TestFake_failAfterCommit(t *testing.T) {
 
 func TestFake_priceChangedAndValidation(t *testing.T) {
 	f := NewFake(fakeOffers())
+	f.AllowDoubleBooking(true)
 	ctx := context.Background()
 	f.SetPrice("off_a", "111.00")
 	if _, err := f.CreateOrder(ctx, inst("off_a", "100.00", "k")); !IsPriceChanged(err) {
-		t.Errorf("want price_changed, got %v", err)
+		t.Errorf("want amount mismatch, got %v", err)
+	}
+	cur := inst("off_a", "111.00", "k")
+	cur.Currency = "EUR"
+	if _, err := f.CreateOrder(ctx, cur); !IsCurrencyMismatch(err) || IsPriceChanged(err) {
+		t.Errorf("want currency mismatch, got %v", err)
 	}
 	if _, err := f.CreateOrder(ctx, inst("off_a", "111.00", "k")); err != nil {
 		t.Errorf("current price accepted: %v", err)
@@ -205,6 +216,7 @@ func TestFake_priceChangedAndValidation(t *testing.T) {
 
 func TestFake_scriptedFailures(t *testing.T) {
 	f := NewFake(fakeOffers())
+	f.AllowDoubleBooking(true)
 	ctx := context.Background()
 	f.FailInstantOnly()
 	if _, err := f.CreateOrder(ctx, inst("off_a", "100.00", "a")); !IsPaymentUnavailable(err) {
@@ -238,6 +250,7 @@ func TestFake_scriptedFailures(t *testing.T) {
 
 func TestFake_concurrent(t *testing.T) {
 	f := NewFake(fakeOffers())
+	f.AllowDoubleBooking(true)
 	f.HonourIdempotency(true)
 	var wg sync.WaitGroup
 	for i := 0; i < 50; i++ {

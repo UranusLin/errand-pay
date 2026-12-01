@@ -1,0 +1,1 @@
+{"meta":{"status":422,"request_id":"FZhold1"},"errors":[{"type":"validation_error","code":"not_valid_with_selected_offer","title":"Invalid type for selected offer","message":"Field 'type' is not valid for the selected offer","documentation_url":"https://duffel.com/docs/api/overview/errors","source":{"field":"type","pointer":"/type"}}]}

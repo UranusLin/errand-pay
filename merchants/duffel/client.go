@@ -19,8 +19,7 @@ const (
 	defaultBaseURL = "https://api.duffel.com"
 	apiVersion     = "v2"
 	testPrefix     = "duffel_test_"
-	defaultTimeout = 10 * time.Second
-	maxRetryWait   = 5 * time.Second
+	maxRetryAfter  = 10 * time.Minute // sanity clamp on a server-supplied wait
 	maxBody        = 16 << 20
 	findPageSize   = 50
 	maxFindPages   = 5
@@ -38,11 +37,42 @@ var errTooLarge = errors.New("response too large")
 // body is replayable; the order POST sends no such header (the safeguard) and
 // also clears GetBody (belt and braces).
 type httpClient struct {
-	token   string
-	base    string
-	hc      *http.Client
-	timeout time.Duration
-	sleep   func(context.Context, time.Duration) error
+	token string
+	base  string
+	hc    *http.Client
+	opts  Options
+	sleep func(context.Context, time.Duration) error
+}
+
+// Options overrides per-call timeouts and the retry wait; zero values mean the
+// defaults. Defaults come from live sandbox timings: searches take up to ~3 s,
+// successful orders 0.6-1.5 s, but a failing real-airline order ~8 s.
+type Options struct {
+	SearchTimeout      time.Duration // default 20 s
+	GetOfferTimeout    time.Duration // default 10 s
+	CreateOrderTimeout time.Duration // default 45 s
+	ListTimeout        time.Duration // default 15 s (GET /air/orders)
+	CancelTimeout      time.Duration // default 15 s (each cancellation step)
+	// MaxRetryWait is the longest 429/Retry-After wait the client will sleep
+	// before its single retry (default 5 s). A longer requested wait (Duffel's
+	// ratelimit-reset can be up to 60 s away) is not slept: the 429 is returned
+	// with APIError.RetryAfter set so the caller can schedule.
+	MaxRetryWait time.Duration
+}
+
+func (o Options) withDefaults() Options {
+	def := func(v *time.Duration, d time.Duration) {
+		if *v <= 0 {
+			*v = d
+		}
+	}
+	def(&o.SearchTimeout, 20*time.Second)
+	def(&o.GetOfferTimeout, 10*time.Second)
+	def(&o.CreateOrderTimeout, 45*time.Second)
+	def(&o.ListTimeout, 15*time.Second)
+	def(&o.CancelTimeout, 15*time.Second)
+	def(&o.MaxRetryWait, 5*time.Second)
+	return o
 }
 
 // New returns a client. The token must be a Duffel test token; live tokens are
@@ -51,6 +81,11 @@ type httpClient struct {
 // redirect policy replaced (redirects are never followed, so the bearer token
 // cannot be forwarded elsewhere).
 func New(token, baseURL string, hc *http.Client) (Client, error) {
+	return NewWithOptions(token, baseURL, hc, Options{})
+}
+
+// NewWithOptions is New with per-call timeout overrides.
+func NewWithOptions(token, baseURL string, hc *http.Client, opts Options) (Client, error) {
 	if !strings.HasPrefix(token, testPrefix) {
 		return nil, errors.New("duffel: token must be a test-mode token (prefix " + testPrefix + ")")
 	}
@@ -62,7 +97,7 @@ func New(token, baseURL string, hc *http.Client) (Client, error) {
 		cp = *hc
 	}
 	cp.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &httpClient{token: token, base: strings.TrimRight(baseURL, "/"), hc: &cp, timeout: defaultTimeout, sleep: sleepCtx}, nil
+	return &httpClient{token: token, base: strings.TrimRight(baseURL, "/"), hc: &cp, opts: opts.withDefaults(), sleep: sleepCtx}, nil
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
@@ -77,6 +112,7 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 }
 
 type callOpts struct {
+	timeout  time.Duration
 	retry5xx bool
 	noReplay bool // order POST: never let the transport replay
 }
@@ -115,9 +151,14 @@ func (c *httpClient) do(ctx context.Context, method, path string, in, out any, o
 			}
 			return nil
 		}
-		lastErr = parseAPIError(status, body)
-		if attempt == 0 && (status == 429 || (status >= 500 && o.retry5xx)) {
-			if err := c.sleep(ctx, retryDelay(hdr)); err != nil {
+		ae := parseAPIError(status, body)
+		lastErr = ae
+		wait := retryAfter(hdr)
+		if status == 429 {
+			ae.RetryAfter = wait
+		}
+		if attempt == 0 && (status == 429 || (status >= 500 && o.retry5xx)) && wait <= c.opts.MaxRetryWait {
+			if err := c.sleep(ctx, wait); err != nil {
 				return err
 			}
 			continue
@@ -139,7 +180,7 @@ func (e *decodeError) Unwrap() error { return e.err }
 
 // once performs a single HTTP exchange.
 func (c *httpClient) once(ctx context.Context, method, path string, payload []byte, o callOpts) (int, http.Header, []byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	ctx, cancel := context.WithTimeout(ctx, o.timeout)
 	defer cancel()
 	var rd io.Reader
 	if payload != nil {
@@ -178,11 +219,10 @@ func (c *httpClient) once(ctx context.Context, method, path string, payload []by
 	return resp.StatusCode, resp.Header, b, nil
 }
 
-// retryDelay reads Retry-After then Ratelimit-Reset (seconds or HTTP-date),
-// defaulting to 1 s and capped at maxRetryWait. Compared in seconds first so
-// huge, Inf or NaN values cannot overflow a Duration.
-func retryDelay(h http.Header) time.Duration {
-	capSec := maxRetryWait.Seconds()
+// retryAfter reads Retry-After then Ratelimit-Reset (seconds or HTTP-date;
+// Duffel sends an HTTP-date), defaulting to 1 s and clamped to [0, 10 min].
+// Compared in seconds first so huge, Inf or NaN values cannot overflow a Duration.
+func retryAfter(h http.Header) time.Duration {
 	sec := 1.0
 	for _, k := range []string{"Retry-After", "Ratelimit-Reset"} {
 		v := strings.TrimSpace(h.Get(k))
@@ -204,8 +244,8 @@ func retryDelay(h http.Header) time.Duration {
 	if sec < 0 {
 		sec = 0
 	}
-	if sec > capSec {
-		sec = capSec
+	if m := maxRetryAfter.Seconds(); sec > m {
+		sec = m
 	}
 	return time.Duration(sec * float64(time.Second))
 }
@@ -217,6 +257,9 @@ func parseAPIError(status int, body []byte) *APIError {
 		} `json:"meta"`
 		Errors []struct {
 			Type, Code, Title, Message string
+			// source is an object {field, pointer} for validation errors and a
+			// plain string (e.g. "travelport") for airline errors.
+			Source json.RawMessage `json:"source"`
 		} `json:"errors"`
 	}
 	ae := &APIError{Status: status}
@@ -225,6 +268,12 @@ func parseAPIError(status int, body []byte) *APIError {
 		if len(env.Errors) > 0 {
 			e := env.Errors[0]
 			ae.Type, ae.Code, ae.Title, ae.Message = e.Type, e.Code, e.Title, e.Message
+			var src struct {
+				Pointer string `json:"pointer"`
+			}
+			if json.Unmarshal(e.Source, &src) == nil {
+				ae.Pointer = src.Pointer
+			}
 		}
 	}
 	return ae
@@ -233,12 +282,14 @@ func parseAPIError(status int, body []byte) *APIError {
 // ---- wire types ----
 
 type wireOffer struct {
-	ID            string `json:"id"`
-	TotalAmount   string `json:"total_amount"`
-	TotalCurrency string `json:"total_currency"`
-	ExpiresAt     string `json:"expires_at"`
-	Owner         struct {
+	ID             string `json:"id"`
+	TotalAmount    string `json:"total_amount"`
+	TotalCurrency  string `json:"total_currency"`
+	ExpiresAt      string `json:"expires_at"`
+	OfferRequestID string `json:"offer_request_id"`
+	Owner          struct {
 		Name string `json:"name"`
+		IATA string `json:"iata_code"`
 	} `json:"owner"`
 	PaymentRequirements struct {
 		RequiresInstantPayment *bool `json:"requires_instant_payment"`
@@ -303,7 +354,7 @@ func (w wireOffer) toOffer(fallbackCabin string) (Offer, error) {
 	}
 	instant := w.PaymentRequirements.RequiresInstantPayment == nil || *w.PaymentRequirements.RequiresInstantPayment
 	o := Offer{
-		ID: w.ID, TotalAmount: w.TotalAmount, Currency: w.TotalCurrency, ExpiresAt: exp, Owner: w.Owner.Name,
+		ID: w.ID, TotalAmount: w.TotalAmount, Currency: w.TotalCurrency, ExpiresAt: exp, Owner: w.Owner.Name, OwnerIATA: w.Owner.IATA, OfferRequestID: w.OfferRequestID,
 		// A missing field is treated as "instant payment required": the safe default.
 		RequiresInstantPayment: instant, Holdable: !instant,
 	}
@@ -349,6 +400,7 @@ type wireOrder struct {
 	TotalAmount      string         `json:"total_amount"`
 	TotalCurrency    string         `json:"total_currency"`
 	Metadata         map[string]any `json:"metadata"`
+	CancelledAt      *string        `json:"cancelled_at"`
 	PaymentStatus    struct {
 		PaymentRequiredBy *string `json:"payment_required_by"`
 	} `json:"payment_status"`
@@ -362,6 +414,13 @@ func (d wireOrder) toOrder() (Order, error) {
 			return Order{}, fmt.Errorf("duffel: order %s payment_required_by: %w", d.ID, err)
 		}
 		o.PaymentRequiredBy = &t
+	}
+	if d.CancelledAt != nil {
+		t, err := parseInstant(*d.CancelledAt)
+		if err != nil {
+			return Order{}, fmt.Errorf("duffel: order %s cancelled_at: %w", d.ID, err)
+		}
+		o.CancelledAt = &t
 	}
 	return o, nil
 }
@@ -386,14 +445,18 @@ func (c *httpClient) SearchOffers(ctx context.Context, q OfferQuery) ([]Offer, e
 	}
 	var out struct {
 		Data struct {
+			ID     string      `json:"id"`
 			Offers []wireOffer `json:"offers"`
 		} `json:"data"`
 	}
-	if err := c.do(ctx, "POST", "/air/offer_requests?return_offers=true", in, &out, callOpts{retry5xx: true}); err != nil {
+	if err := c.do(ctx, "POST", "/air/offer_requests?return_offers=true", in, &out, callOpts{timeout: c.opts.SearchTimeout, retry5xx: true}); err != nil {
 		return nil, err
 	}
 	offers := make([]Offer, 0, len(out.Data.Offers))
 	for _, w := range out.Data.Offers {
+		if w.OfferRequestID == "" {
+			w.OfferRequestID = out.Data.ID
+		}
 		o, err := w.toOffer(q.Cabin)
 		if err != nil {
 			return nil, err
@@ -407,7 +470,7 @@ func (c *httpClient) GetOffer(ctx context.Context, offerID string) (Offer, error
 	var out struct {
 		Data wireOffer `json:"data"`
 	}
-	if err := c.do(ctx, "GET", "/air/offers/"+url.PathEscape(offerID), nil, &out, callOpts{retry5xx: true}); err != nil {
+	if err := c.do(ctx, "GET", "/air/offers/"+url.PathEscape(offerID), nil, &out, callOpts{timeout: c.opts.GetOfferTimeout, retry5xx: true}); err != nil {
 		return Offer{}, err
 	}
 	return out.Data.toOffer("")
@@ -451,7 +514,7 @@ func (c *httpClient) CreateOrder(ctx context.Context, r OrderRequest) (Order, er
 	var out struct {
 		Data wireOrder `json:"data"`
 	}
-	err := c.do(ctx, "POST", "/air/orders", in, &out, callOpts{noReplay: true})
+	err := c.do(ctx, "POST", "/air/orders", in, &out, callOpts{timeout: c.opts.CreateOrderTimeout, noReplay: true})
 	if err != nil {
 		var te *TransportError
 		var de *decodeError
@@ -461,6 +524,8 @@ func (c *httpClient) CreateOrder(ctx context.Context, r OrderRequest) (Order, er
 			return Order{}, &AmbiguousOrderError{Reason: "transport failure", Err: err}
 		case errors.As(err, &de):
 			return Order{}, &AmbiguousOrderError{Reason: "unreadable success response", Err: err}
+		case isDefinitiveAirlineFailure(err):
+			return Order{}, err // observed: no order exists after this
 		case errors.As(err, &ae) && (ae.Status >= 500 || ae.Status == http.StatusRequestTimeout):
 			return Order{}, &AmbiguousOrderError{Reason: "server error", Err: err}
 		}
@@ -491,7 +556,7 @@ func (c *httpClient) FindOrderByIdempotencyKey(ctx context.Context, key string) 
 			Data []wireOrder                `json:"data"`
 			Meta map[string]json.RawMessage `json:"meta"`
 		}
-		if err := c.do(ctx, "GET", path, nil, &out, callOpts{retry5xx: true}); err != nil {
+		if err := c.do(ctx, "GET", path, nil, &out, callOpts{timeout: c.opts.ListTimeout, retry5xx: true}); err != nil {
 			return FindResult{}, err
 		}
 		for _, w := range out.Data {
@@ -529,7 +594,7 @@ func (c *httpClient) CancelOrder(ctx context.Context, orderID string) error {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	err := c.do(ctx, "POST", "/air/order_cancellations", map[string]string{"order_id": orderID}, &quote, callOpts{retry5xx: true})
+	err := c.do(ctx, "POST", "/air/order_cancellations", map[string]string{"order_id": orderID}, &quote, callOpts{timeout: c.opts.CancelTimeout, retry5xx: true})
 	if err != nil {
 		if hasCode(err, "already_cancelled") {
 			return nil
@@ -539,7 +604,7 @@ func (c *httpClient) CancelOrder(ctx context.Context, orderID string) error {
 	if quote.Data.ID == "" {
 		return errors.New("duffel: cancellation quote has no id")
 	}
-	err = c.do(ctx, "POST", "/air/order_cancellations/"+url.PathEscape(quote.Data.ID)+"/actions/confirm", nil, nil, callOpts{retry5xx: true})
+	err = c.do(ctx, "POST", "/air/order_cancellations/"+url.PathEscape(quote.Data.ID)+"/actions/confirm", nil, nil, callOpts{timeout: c.opts.CancelTimeout, retry5xx: true})
 	if hasCode(err, "already_cancelled") {
 		return nil
 	}

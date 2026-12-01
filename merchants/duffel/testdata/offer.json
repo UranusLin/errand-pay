@@ -1,4 +1,4 @@
-{"data":{"id":"off_0001","total_amount":"125.00","total_currency":"USD","expires_at":"2026-12-02T10:30:00.545Z",
+{"data":{"id":"off_0001","total_amount":"125.00","total_currency":"USD","expires_at":"2026-12-02T10:30:00.545123Z",
 "owner":{"id":"arl_0001","iata_code":"ZZ","name":"Duffel Airways"},
 "payment_requirements":{"requires_instant_payment":true,"price_guarantee_expires_at":null,"payment_required_by":null},
 "passengers":[{"id":"pas_0001","type":"adult"}],

@@ -12,28 +12,43 @@ import (
 // Fake is a deterministic in-memory Client for other packages' tests. It is
 // safe for concurrent use.
 //
-// Like the real Duffel API (which documents no server-side idempotency) it does
-// NOT de-duplicate by default: a second CreateOrder for the same offer creates
-// a second order, so double booking is observable. Opt in to other behaviours
-// with HonourIdempotency and RejectDuplicateBookings.
+// It mirrors the live sandbox where that was observed (2026-12-02): Duffel
+// allows ONE order per offer request, so a second CreateOrder for an offer
+// from the same search fails with 422 validation_error
+// offer_request_already_booked (IsAlreadyBooked). SearchOffers mints a fresh
+// offer request id and fresh offer ids on every call; offers handed to NewFake
+// and fetched without a search belong to one implicit request, "orq_fake_00".
+// A failed attempt (scripted failure, instant payment unavailable, price
+// mismatch) does not use up the request; a committed order, including one
+// whose call returned an ambiguous error, does. AllowDoubleBooking(true)
+// switches the rule off so tests can prove an "at most one order" invariant by
+// counting. Duffel documents no idempotency, so HonourIdempotency is off.
 //
 // # Not Duffel behaviour
 //
 // These are inventions of the Fake; do not rely on them against the real API:
-//   - FakeCodeHoldNotAvailable: Duffel documents no code for holding an offer
-//     that requires instant payment.
 //   - RejectDuplicateBookings is a heuristic (same offer id, same passenger
 //     names and birth dates, order not cancelled); Duffel's duplicate_booking
 //     detection rules are not documented.
-//   - Ids are ord_fake_NN and booking references FAKENN, counted per Fake.
-//   - A hold order's PaymentRequiredBy is offer ExpiresAt plus 72 hours.
+//   - HonourIdempotency and AllowDoubleBooking are test switches.
+//   - Ids: orders ord_fake_NN, booking references FAKENN, minted offers
+//     <id>.sN, offer requests orq_fake_NN, all counted per Fake.
+//   - A hold order's PaymentRequiredBy is offer ExpiresAt plus 72 hours;
+//     cancelled_at is a fixed instant.
+//   - An expired offer answers 422 offer_expired (documented, never observed
+//     live); an unknown offer 404 not_found (observed).
 //   - FindOrderByIdempotencyKey is conclusive and sees every order unless
 //     SetFindInconclusive(true).
 type Fake struct {
 	mu        sync.Mutex
-	offers    map[string]Offer
-	order     []string // offer ids in insertion order
-	expired   map[string]bool
+	offers    map[string]Offer // templates and minted offers by id
+	order     []string         // template ids in insertion order
+	baseOf    map[string]string
+	price     map[string]string // scripted price by template id
+	expired   map[string]bool   // by template id
+	booked    map[string]bool   // offer request ids with an order
+	searches  int
+	allowDbl  bool
 	orders    []fakeOrder
 	cancelled map[string]bool
 	calls     []OrderRequest
@@ -51,21 +66,32 @@ type fakeOrder struct {
 	Order
 	key     string
 	offerID string
+	reqID   string
 	paxSig  string
 }
 
+const fakeNow = "2026-12-01T00:00:00Z"
+
 var _ Client = (*Fake)(nil)
 
-// FakeCodeHoldNotAvailable is the Fake-only error code for holding an offer
-// that is not Holdable. It is not a Duffel code.
-const FakeCodeHoldNotAvailable = "hold_not_available"
+// FakeCodeHoldNotAvailable is the code for holding an offer that is not
+// Holdable.
+//
+// Deprecated: the real code was observed live; use CodeNotValidWithSelectedOffer.
+const FakeCodeHoldNotAvailable = CodeNotValidWithSelectedOffer
 
 // NewFake builds a Fake serving the given offers. Hand-built offers are
 // instant-only unless Holdable is set.
 func NewFake(offers []Offer) *Fake {
-	f := &Fake{offers: map[string]Offer{}, expired: map[string]bool{}, cancelled: map[string]bool{}, holdWindow: 72 * time.Hour}
+	f := &Fake{
+		offers: map[string]Offer{}, baseOf: map[string]string{}, price: map[string]string{}, expired: map[string]bool{},
+		booked: map[string]bool{}, cancelled: map[string]bool{}, holdWindow: 72 * time.Hour,
+	}
 	for _, o := range offers {
 		o.RequiresInstantPayment = !o.Holdable
+		if o.OfferRequestID == "" {
+			o.OfferRequestID = "orq_fake_00"
+		}
 		f.offers[o.ID] = cloneOffer(o)
 		f.order = append(f.order, o.ID)
 	}
@@ -86,22 +112,37 @@ func cloneOrder(o Order) Order {
 	return o
 }
 
-// SetPrice scripts GetOffer/CreateOrder to see a changed price. Callers that
-// pass the old TotalAmount then get a price_changed error.
+func (f *Fake) base(id string) string {
+	if b, ok := f.baseOf[id]; ok {
+		return b
+	}
+	return id
+}
+
+// SetPrice scripts GetOffer/CreateOrder to see a changed price for the offer
+// and every offer later minted from it. Callers that pass the old TotalAmount
+// then get an amount-mismatch error (IsPriceChanged).
 func (f *Fake) SetPrice(offerID, amount string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if o, ok := f.offers[offerID]; ok {
-		o.TotalAmount = amount
-		f.offers[offerID] = o
+	if _, ok := f.offers[offerID]; ok {
+		f.price[f.base(offerID)] = amount
 	}
 }
 
-// Expire makes the offer answer as expired.
+// Expire makes the offer (and its minted copies) answer as expired.
 func (f *Fake) Expire(offerID string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.expired[offerID] = true
+	f.expired[f.base(offerID)] = true
+}
+
+// AllowDoubleBooking switches off the one-order-per-offer-request rule so a
+// test can simulate a double booking and count it via Orders().
+func (f *Fake) AllowDoubleBooking(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.allowDbl = on
 }
 
 // FailNextCreate makes the next CreateOrder return err once; no order is created.
@@ -221,10 +262,13 @@ func (f *Fake) Cancelled(orderID string) bool {
 	return f.cancelled[orderID]
 }
 
-// SearchOffers filters the scripted offers by route, date and cabin.
+// SearchOffers filters the scripted offers by route, date and cabin and mints
+// them as a new offer request with fresh offer ids.
 func (f *Fake) SearchOffers(_ context.Context, q OfferQuery) ([]Offer, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.searches++
+	req := fmt.Sprintf("orq_fake_%02d", f.searches)
 	var out []Offer
 	for _, id := range f.order {
 		o := f.offers[id]
@@ -241,9 +285,22 @@ func (f *Fake) SearchOffers(_ context.Context, q OfferQuery) ([]Offer, error) {
 		if q.Cabin != "" && o.Cabin != q.Cabin {
 			continue
 		}
-		out = append(out, cloneOffer(o))
+		m := cloneOffer(o)
+		m.ID = fmt.Sprintf("%s.s%d", id, f.searches)
+		m.OfferRequestID = req
+		f.offers[m.ID] = m
+		f.baseOf[m.ID] = id
+		out = append(out, f.priced(m))
 	}
 	return out, nil
+}
+
+// priced applies a scripted price.
+func (f *Fake) priced(o Offer) Offer {
+	if p, ok := f.price[f.base(o.ID)]; ok {
+		o.TotalAmount = p
+	}
+	return cloneOffer(o)
 }
 
 func sliceDate(s Slice) string {
@@ -261,10 +318,10 @@ func (f *Fake) lookup(id string) (Offer, error) {
 	if !ok {
 		return Offer{}, &APIError{Status: 404, Type: "invalid_request_error", Code: "not_found", Title: "Not found", Message: "offer " + id}
 	}
-	if f.expired[id] {
+	if f.expired[f.base(id)] {
 		return Offer{}, &APIError{Status: 422, Type: "invalid_state_error", Code: "offer_expired", Title: "Offer expired", Message: "offer " + id}
 	}
-	return cloneOffer(o), nil
+	return f.priced(o), nil
 }
 
 // GetOffer returns the offer with any scripted price, or an expired/not-found error.
@@ -309,15 +366,23 @@ func (f *Fake) CreateOrder(_ context.Context, r OrderRequest) (Order, error) {
 		return Order{}, err
 	}
 	if r.Hold && !o.Holdable {
-		return Order{}, &APIError{Status: 422, Type: "invalid_state_error", Code: FakeCodeHoldNotAvailable, Title: "Hold not available", Message: "fake: offer requires instant payment"}
+		return Order{}, &APIError{Status: 422, Type: "validation_error", Code: CodeNotValidWithSelectedOffer, Title: "Invalid type for selected offer", Message: "Field 'type' is not valid for the selected offer", Pointer: "/type"}
 	}
-	if !r.Hold && (r.TotalAmount != o.TotalAmount || r.Currency != o.Currency) {
-		return Order{}, &APIError{Status: 422, Type: "airline_error", Code: "price_changed", Title: "Price changed", Message: "fake: offer price is " + o.TotalAmount + " " + o.Currency}
+	if !r.Hold {
+		if r.Currency != o.Currency {
+			return Order{}, &APIError{Status: 422, Type: "validation_error", Code: "no_match", Title: "Value doesn't match our records", Message: "Field 'currency' didn't match " + o.Currency, Pointer: "/payments/0/currency"}
+		}
+		if r.TotalAmount != o.TotalAmount {
+			return Order{}, &APIError{Status: 422, Type: "validation_error", Code: "payment_amount_does_not_match_order_amount", Title: "Invalid payment amount", Message: "fake: offer price is " + o.TotalAmount + " " + o.Currency, Pointer: "/payments"}
+		}
+	}
+	if !f.allowDbl && f.booked[o.OfferRequestID] {
+		return Order{}, &APIError{Status: 422, Type: "validation_error", Code: CodeAlreadyBooked, Title: "Offer request already booked", Message: "Can't book multiple offers from the same offer request, please perform a new search", Pointer: "/selected_offers"}
 	}
 	sig := paxSignature(r.Passengers)
 	if f.rejectDup {
 		for _, e := range f.orders {
-			if e.offerID == r.OfferID && e.paxSig == sig && !f.cancelled[e.ID] {
+			if e.offerID == r.OfferID && e.paxSig == sig && e.CancelledAt == nil {
 				return Order{}, &APIError{Status: 422, Type: "airline_error", Code: "duplicate_booking", Title: "Duplicate booking", Message: "fake: same offer and passengers already booked"}
 			}
 		}
@@ -328,7 +393,8 @@ func (f *Fake) CreateOrder(_ context.Context, r OrderRequest) (Order, error) {
 		t := o.ExpiresAt.Add(f.holdWindow)
 		ord.PaymentRequiredBy = &t
 	}
-	f.orders = append(f.orders, fakeOrder{Order: ord, key: r.IdempotencyKey, offerID: r.OfferID, paxSig: sig})
+	f.orders = append(f.orders, fakeOrder{Order: ord, key: r.IdempotencyKey, offerID: r.OfferID, reqID: o.OfferRequestID, paxSig: sig})
+	f.booked[o.OfferRequestID] = true
 	if f.failAfterCommit != nil {
 		err := f.failAfterCommit
 		f.failAfterCommit = nil
@@ -341,8 +407,12 @@ func (f *Fake) CreateOrder(_ context.Context, r OrderRequest) (Order, error) {
 func (f *Fake) CancelOrder(_ context.Context, orderID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for _, o := range f.orders {
-		if o.ID == orderID {
+	for i := range f.orders {
+		if f.orders[i].ID == orderID {
+			if f.orders[i].CancelledAt == nil {
+				t, _ := time.Parse(time.RFC3339, fakeNow)
+				f.orders[i].CancelledAt = &t
+			}
 			f.cancelled[orderID] = true
 			return nil
 		}

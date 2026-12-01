@@ -156,7 +156,7 @@ func TestGetOffer_readsCabinFromSegmentPassengers(t *testing.T) {
 }
 
 func TestGetOffer_badTimeIsError(t *testing.T) {
-	for _, repl := range [][2]string{{`"expires_at":"2026-12-02T10:30:00.545Z"`, `"expires_at":"soon"`}, {`"departing_at":"2026-12-20T08:00:00"`, `"departing_at":"banana"`}} {
+	for _, repl := range [][2]string{{`"expires_at":"2026-12-02T10:30:00.545123Z"`, `"expires_at":"soon"`}, {`"departing_at":"2026-12-20T08:00:00"`, `"departing_at":"banana"`}} {
 		bad := strings.Replace(string(fixture(t, "offer.json")), repl[0], repl[1], 1)
 		c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(bad)) })
 		if o, err := c.GetOffer(context.Background(), "x"); err == nil {
@@ -331,13 +331,12 @@ func TestPredicates(t *testing.T) {
 	}
 }
 
-func TestClient_retryOn429HonoursRetryAfter(t *testing.T) {
+func TestClient_retryOn429WithinCap(t *testing.T) {
 	var n int32
 	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
 		if atomic.AddInt32(&n, 1) == 1 {
-			w.Header().Set("Retry-After", "30")
+			w.Header().Set("Retry-After", "2")
 			w.WriteHeader(429)
-			_, _ = w.Write([]byte(`{"errors":[{"type":"rate_limit_error","code":"rate_limit_exceeded","title":"t","message":"m"}]}`))
 			return
 		}
 		_, _ = w.Write(fixture(t, "offer.json"))
@@ -347,34 +346,52 @@ func TestClient_retryOn429HonoursRetryAfter(t *testing.T) {
 	if _, err := c.GetOffer(context.Background(), "off_0001"); err != nil {
 		t.Fatal(err)
 	}
-	if atomic.LoadInt32(&n) != 2 || time.Duration(slept.Load()) != 5*time.Second {
-		t.Errorf("calls %d slept %v (want cap 5s)", n, time.Duration(slept.Load()))
+	if atomic.LoadInt32(&n) != 2 || time.Duration(slept.Load()) != 2*time.Second {
+		t.Errorf("calls %d slept %v", n, time.Duration(slept.Load()))
 	}
 }
 
-func TestRetryDelay(t *testing.T) {
+func TestClient_429BeyondCapIsSurfacedNotRetried(t *testing.T) {
+	var n int32
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&n, 1)
+		w.Header().Set("Ratelimit-Reset", time.Now().Add(40*time.Second).UTC().Format(http.TimeFormat))
+		w.WriteHeader(429)
+		_, _ = w.Write([]byte(`{"errors":[{"type":"rate_limit_error","code":"rate_limit_exceeded","title":"t","message":"m"}]}`))
+	})
+	c.sleep = func(context.Context, time.Duration) error { t.Error("must not sleep past the cap"); return nil }
+	_, err := c.SearchOffers(context.Background(), OfferQuery{Origin: "TPE", Destination: "NRT", Date: "2026-12-20"})
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Status != 429 || atomic.LoadInt32(&n) != 1 {
+		t.Fatalf("err %v n %d", err, n)
+	}
+	if ae.RetryAfter < 30*time.Second || ae.RetryAfter > 41*time.Second || !IsRetryable(err) {
+		t.Errorf("RetryAfter %v", ae.RetryAfter)
+	}
+}
+
+func TestRetryAfter(t *testing.T) {
 	h := func(k, v string) http.Header { return http.Header{k: {v}} }
 	soon := time.Now().Add(3 * time.Second).UTC().Format(http.TimeFormat)
 	past := time.Now().Add(-time.Hour).UTC().Format(http.TimeFormat)
 	for _, tc := range []struct {
-		name string
-		hdr  http.Header
-		min  time.Duration
-		max  time.Duration
+		name     string
+		hdr      http.Header
+		min, max time.Duration
 	}{
 		{"none", http.Header{}, time.Second, time.Second},
 		{"seconds", h("Retry-After", "2"), 2 * time.Second, 2 * time.Second},
 		{"fraction", h("Retry-After", "0.5"), 500 * time.Millisecond, 500 * time.Millisecond},
 		{"negative", h("Retry-After", "-4"), 0, 0},
-		{"huge", h("Retry-After", "1e300"), 5 * time.Second, 5 * time.Second},
+		{"huge", h("Retry-After", "1e300"), maxRetryAfter, maxRetryAfter},
 		{"inf", h("Retry-After", "Inf"), time.Second, time.Second},
 		{"nan", h("Retry-After", "NaN"), time.Second, time.Second},
-		{"http-date", h("Retry-After", soon), time.Second, 5 * time.Second},
+		{"http-date", h("Retry-After", soon), time.Second, 4 * time.Second},
 		{"past date", h("Retry-After", past), 0, 0},
-		{"far date", h("Retry-After", time.Now().Add(24*time.Hour).UTC().Format(http.TimeFormat)), 5 * time.Second, 5 * time.Second},
-		{"ratelimit-reset", h("Ratelimit-Reset", "3"), 3 * time.Second, 3 * time.Second},
+		{"far date", h("Retry-After", time.Now().Add(24*time.Hour).UTC().Format(http.TimeFormat)), maxRetryAfter, maxRetryAfter},
+		{"ratelimit-reset date", h("Ratelimit-Reset", soon), time.Second, 4 * time.Second},
 	} {
-		if d := retryDelay(tc.hdr); d < tc.min || d > tc.max {
+		if d := retryAfter(tc.hdr); d < tc.min || d > tc.max {
 			t.Errorf("%s: %v not in [%v,%v]", tc.name, d, tc.min, tc.max)
 		}
 	}
@@ -431,7 +448,7 @@ func TestClient_timeoutOnCreateOrderIsAmbiguousAndSent_once(t *testing.T) {
 		}
 	})
 	t.Cleanup(func() { close(release) })
-	c.timeout = 50 * time.Millisecond
+	c.opts.CreateOrderTimeout = 50 * time.Millisecond
 	start := time.Now()
 	_, err := c.CreateOrder(context.Background(), orderReq(true))
 	if !IsAmbiguous(err) || !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 2*time.Second || atomic.LoadInt32(&n) != 1 {
@@ -614,6 +631,19 @@ func TestCreateOrder_408IsAmbiguous(t *testing.T) {
 	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(408) })
 	if _, err := c.CreateOrder(context.Background(), orderReq(true)); !IsAmbiguous(err) {
 		t.Errorf("%v", err)
+	}
+}
+
+func TestFindOrderByIdempotencyKey_exposesCancelled(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(fixture(t, "orders_cancelled.json")) })
+	res, err := c.FindOrderByIdempotencyKey(context.Background(), "kc")
+	if err != nil || !res.Found || res.Order.CancelledAt == nil || !res.Order.Cancelled() ||
+		!res.Order.CancelledAt.Equal(time.Date(2026, 12, 2, 5, 0, 0, 0, time.UTC)) {
+		t.Fatalf("%+v %v", res, err)
+	}
+	live, _ := c.FindOrderByIdempotencyKey(context.Background(), "klive")
+	if !live.Found || live.Order.Cancelled() {
+		t.Errorf("live order marked cancelled: %+v", live)
 	}
 }
 

@@ -95,7 +95,7 @@ Source: https://duffel.com/docs/api/v2/orders/create-order (order schema).
 Order creation can take up to ~120 s on Duffel's side (third-party Elixir client README,
 https://hex.pm/packages/duffel/0.1.0/files). CORRECTED 2026-12-02: against Duffel Airways (ZZ) in test mode,
 `POST /air/orders` took 0.63-1.48 s (5 orders). Orders for real-airline offers (EVA, Starlux) failed with
-502 `airline_internal` after 7.7-7.9 s. So 10 s is enough for ZZ but only barely for a failing real-airline order.
+502 `airline_internal` after 7.7-7.9 s. Per-call timeouts therefore are: search 20 s, get offer 10 s, create order 45 s, list/cancel 15 s (`Options`).
 
 ### 4.2 hold
 
@@ -212,12 +212,13 @@ Types: `authentication_error`, `airline_error`, `invalid_state_error`, `rate_lim
 `rate_limit_exceeded` (429): retry after `ratelimit-reset`. Search: `airline_internal` (502/504), `airline_unknown` (502).
 
 Our predicates (derived from this list):
-- `IsOfferExpired`: codes `offer_expired`, `offer_no_longer_available`; also HTTP 404 `not_found` on `GET /air/offers/{id}`
-  (CORRECTED 2026-12-02: an unknown offer id returns 404 `invalid_request_error`/`not_found`, which `IsOfferExpired` does NOT match; the
+- `IsOfferExpired`: codes `offer_expired`, `offer_no_longer_available` only; `IsOfferGone` adds HTTP 404 `not_found` on `GET /air/offers/{id}`
+  (an unknown offer id returns 404 `invalid_request_error`/`not_found`, which `IsOfferExpired` does NOT match; the
   code for a truly expired offer could not be observed (30 min expiry), so it stays UNVERIFIED and per the documented list).
 - `IsPaymentUnavailable` (instant balance payment impossible, caller may retry as hold): `insufficient_balance`,
   `payment_declined`. Not included: `payment_amount_does_not_match_*` and `price_changed` (re-quote, not a payment-method problem).
-- `IsRetryable`: HTTP 429, any 5xx, and transport errors (timeouts); never `order_not_created`.
+- `IsRetryable`: HTTP 429, any 5xx, and transport errors (timeouts); never `order_not_created`, an ambiguous order outcome, or a definitive 502 `airline_internal`.
+- `IsAlreadyBooked` (`offer_request_already_booked`), `IsAirlineError` (`airline_internal`, `airline_unknown`), `IsCurrencyMismatch` (`no_match` at `/payments/0/currency`), `IsPriceChanged` (observed: `payment_amount_does_not_match_order_amount`; documented only: `price_changed`).
 
 ## 7. Rate limits
 
@@ -225,7 +226,7 @@ Only documented fact: 429 `rate_limit_exceeded`, "retry after the time specified
 (https://duffel.com/docs/api/overview/errors). VERIFIED 2026-12-02: normal responses carry lower-case `ratelimit-limit`, `ratelimit-remaining`, `ratelimit-reset`
 (30/min on `POST /air/offer_requests`, 120/min on other endpoints; reset is an HTTP-date on the next minute boundary, e.g.
 `Tue, 01 Dec 2026 20:49:00 GMT`). No `Retry-After` was seen (a 429 was never triggered). The client honours `Retry-After` first, else `ratelimit-reset` (read as seconds-until-reset, or
-an RFC1123 date if it parses as one), capped at 5 s.
+an RFC1123 date if it parses as one). The client sleeps and retries once only if the wait is <= `Options.MaxRetryWait` (5 s); a longer wait (up to ~60 s on the next minute boundary) is returned as the 429 with `APIError.RetryAfter` set.
 
 ## 8. Test mode
 

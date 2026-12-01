@@ -1,0 +1,1 @@
+{"meta":{"status":422,"request_id":"FZcur1"},"errors":[{"type":"validation_error","code":"no_match","title":"Value doesn't match our records","message":"Field 'currency' didn't match USD","documentation_url":"https://duffel.com/docs/api/overview/errors","source":{"field":"currency","pointer":"/payments/0/currency"}}]}

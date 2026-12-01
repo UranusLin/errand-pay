@@ -14,14 +14,22 @@ type Client interface {
 	SearchOffers(ctx context.Context, q OfferQuery) ([]Offer, error)
 	// GetOffer calls GET /air/offers/{id} (fresh price and expiry).
 	GetOffer(ctx context.Context, offerID string) (Offer, error)
-	// CreateOrder calls POST /air/orders. Only a 429 is retried (Duffel rejected
+	// CreateOrder calls POST /air/orders. Duffel allows only ONE order per offer
+	// request: a second attempt from the same search fails with 422
+	// offer_request_already_booked (IsAlreadyBooked). That makes a blind resend
+	// safe against double booking, but the error does NOT say whether the first
+	// attempt succeeded, so after it reconcile with FindOrderByIdempotencyKey;
+	// every genuinely new order needs a fresh search (a new offer request). A
+	// 502 airline_internal (IsAirlineError) is a definitive failure observed to
+	// create no order. Only a 429 is retried (Duffel rejected
 	// the request unprocessed); a 5xx, 408, transport error, timeout or unusable
 	// 2xx body is never retried and is returned as an *AmbiguousOrderError
 	// (IsAmbiguous, order may exist): reconcile with FindOrderByIdempotencyKey
 	// instead of resending. Instant orders require TotalAmount and Currency.
 	CreateOrder(ctx context.Context, r OrderRequest) (Order, error)
-	// FindOrderByIdempotencyKey scans GET /air/orders (up to maxFindPages pages
-	// of 50, following meta.after) for an order whose metadata.idempotency_key
+	// FindOrderByIdempotencyKey scans GET /air/orders (newest first, up to
+	// maxFindPages pages of 50, following meta.after, which is an explicit null
+	// on the last page; Duffel has no metadata filter) for an order whose metadata.idempotency_key
 	// equals key, stopping at the first match.
 	//
 	// Found=false with Conclusive=false means UNKNOWN: more pages existed than
@@ -44,11 +52,19 @@ type OfferQuery struct {
 
 // Offer is one purchasable itinerary.
 type Offer struct {
-	ID                     string
-	TotalAmount            string // decimal string, e.g. "123.40"
-	Currency               string
-	ExpiresAt              time.Time
-	Owner                  string // airline name, e.g. "Duffel Airways"
+	ID          string
+	TotalAmount string // decimal string, e.g. "123.40"
+	Currency    string
+	ExpiresAt   time.Time
+	Owner       string // airline name, e.g. "Duffel Airways"
+	// OwnerIATA is owner.iata_code. In test mode ONLY "ZZ" (Duffel Airways) can
+	// actually be booked; real-airline offers (EVA, Starlux, ...) are listed
+	// but order creation fails with 502 airline_internal (observed live).
+	OwnerIATA string
+	// OfferRequestID identifies the search that produced the offer. Duffel
+	// allows ONE order per offer request. Set by SearchOffers (the offer
+	// request id); GetOffer fills it only if Duffel includes offer_request_id.
+	OfferRequestID         string
 	Cabin                  string
 	Slices                 []Slice
 	PassengerIDs           []string // ids to reuse in the order's passengers
@@ -113,7 +129,14 @@ type Order struct {
 	Currency             string
 	Hold                 bool
 	PaymentRequiredBy    *time.Time // set for hold orders
+	// CancelledAt is set when the order is cancelled (order.cancelled_at).
+	// Cancelled orders stay in Duffel's order list, so a caller adopting an
+	// order found by FindOrderByIdempotencyKey must check Cancelled().
+	CancelledAt *time.Time
 }
+
+// Cancelled reports whether the order has been cancelled.
+func (o Order) Cancelled() bool { return o.CancelledAt != nil }
 
 // FindResult is the outcome of FindOrderByIdempotencyKey.
 type FindResult struct {
@@ -121,5 +144,7 @@ type FindResult struct {
 	Found bool
 	// Conclusive is true if Found, or the whole listing was scanned without a
 	// match. Found=false with Conclusive=false means UNKNOWN: do not re-book.
+	// A found order may be cancelled (Order.Cancelled()): cancelled orders stay
+	// listed and must not be treated as a live booking.
 	Conclusive bool
 }

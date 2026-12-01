@@ -1,0 +1,1 @@
+{"meta":{"status":502,"request_id":"FZairline1"},"errors":[{"type":"airline_error","code":"airline_internal","title":"Internal Airline Error","message":"The airline responded with an internal error","documentation_url":"https://duffel.com/docs/api/overview/errors","source":"travelport"}]}
