@@ -2,7 +2,7 @@
 
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useReducer, useState } from "react";
-import { initSync, syncReducer } from "@/lib/formSync";
+import { NOTICE_COPY, initSync, syncReducer } from "@/lib/formSync";
 import { formatUnits } from "@/lib/amount";
 import { VAULT_KEY, type Vault } from "@/lib/queries";
 import { checkRules } from "@/lib/rules";
@@ -94,12 +94,17 @@ export function RulesForm({ vault }: { vault: Vault }) {
     dispatch({ type: "server", value: server });
   }
 
-  // While confirmed-on-chain values wait for the indexer, refresh the vault read more often.
+  // While confirmed-on-chain values wait for the indexer, refresh the vault read every 2 s and
+  // let the reducer time the hold out; both stop as soon as the hold ends.
+  const holding = sync.awaiting !== null;
   useEffect(() => {
-    if (!sync.awaiting) return;
-    const t = setInterval(() => void qc.invalidateQueries({ queryKey: VAULT_KEY }), 2000);
+    if (!holding) return;
+    const t = setInterval(() => {
+      dispatch({ type: "tick", now: Date.now() });
+      void qc.invalidateQueries({ queryKey: VAULT_KEY });
+    }, 2000);
     return () => clearInterval(t);
-  }, [sync.awaiting, qc]);
+  }, [holding, qc]);
 
   const form = sync.draft;
   const awaiting = sync.awaiting !== null;
@@ -112,6 +117,7 @@ export function RulesForm({ vault }: { vault: Vault }) {
     if (!sync.editing) dispatch({ type: "edit", draft: form });
     if (!check.ok || unchanged || awaiting) return;
     const submitted = form;
+    const snapshot = server;
     const dailyLimit = check.dailyLimit.toString();
     const autoApproveThreshold = check.autoApproveThreshold.toString();
     const out = await op.run({
@@ -134,6 +140,8 @@ export function RulesForm({ vault }: { vault: Vault }) {
       outcome: out.state === "indexed" || out.state === "mined-not-indexed" ? out.state : "other",
       submitted,
       server: now,
+      snapshot,
+      now: Date.now(),
     });
   };
 
@@ -193,7 +201,7 @@ export function RulesForm({ vault }: { vault: Vault }) {
               type="button"
               className="text-sm font-medium text-ink-2 underline underline-offset-4 hover:text-ink"
               onClick={() => {
-                dispatch({ type: "discard", server });
+                dispatch({ type: "discard" });
                 op.reset();
               }}
             >
@@ -208,6 +216,11 @@ export function RulesForm({ vault }: { vault: Vault }) {
                 : "You sign once; the relayer submits it."}
           </span>
         </div>
+        {sync.notice ? (
+          <p className="mt-3 text-sm text-pending" data-testid="rules-notice" aria-live="polite">
+            {NOTICE_COPY[sync.notice]}
+          </p>
+        ) : null}
         <OpStatus state={op.state} success="Rules saved and indexed." onRetry={() => void submit()} />
       </form>
     </Card>

@@ -2,7 +2,7 @@
 
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useState } from "react";
-import { payeeRows, prunePending } from "@/lib/formSync";
+import { NOTICE_COPY, payeeRows, payeeStatus, prunePending, type PendingPayee, type SyncNotice } from "@/lib/formSync";
 import { explorerAddress, shortAddress } from "@/lib/chain";
 import type { KnownMerchant } from "@/lib/merchants";
 import { MERCHANTS_KEY, PAYEES_KEY, useKnownMerchants, usePayees, type Payee } from "@/lib/queries";
@@ -31,7 +31,7 @@ function useSetPayee(onChain: OnChain, names?: Record<string, string>) {
       op: "setPayee",
       params: { payee, allowed },
       confirm: { path: "/api/v1/payees", predicate: payeePredicate(payee, allowed) },
-      describe: { names },
+      names,
     });
     if (out.state === "mined-not-indexed") onChain(payee, allowed);
     return out;
@@ -210,20 +210,39 @@ export function Payees() {
   const names = new Map((merchants.data ?? []).map((m) => [m.merchant.toLowerCase(), m.name]));
   const allowed = (payees.data ?? []).filter((p) => p.allowed);
 
-  // Changes confirmed on chain but not yet indexed (lower-case address → allowed).
-  const [pending, setPending] = useState<Record<string, boolean>>({});
-  const [seenData, setSeenData] = useState(payees.data);
-  if (seenData !== payees.data) {
-    setSeenData(payees.data);
-    if (payees.data && Object.keys(pending).length) setPending(prunePending(payees.data, pending));
-  }
+  // Changes confirmed on chain but not yet indexed (lower-case address → wanted state, the
+  // status before the change, and when). Released when indexed, changed elsewhere, or after 2 min.
+  const [pending, setPending] = useState<Record<string, PendingPayee>>({});
+  const [notice, setNotice] = useState<SyncNotice>(null);
+  const prune = (now: number) => {
+    if (!payees.data || Object.keys(pending).length === 0) return;
+    const r = prunePending(payees.data, pending, now);
+    if (Object.keys(r.pending).length !== Object.keys(pending).length) setPending(r.pending);
+    if (r.notice) setNotice(r.notice);
+  };
+  // "now" only changes in the 2 s interval and in event handlers (never read during render).
+  const [now, setNow] = useState(0);
   const hasPending = Object.keys(pending).length > 0;
   useEffect(() => {
     if (!hasPending) return;
-    const t = setInterval(() => void qc.invalidateQueries({ queryKey: PAYEES_KEY }), 2000);
+    const t = setInterval(() => {
+      setNow(Date.now());
+      void qc.invalidateQueries({ queryKey: PAYEES_KEY });
+    }, 2000);
     return () => clearInterval(t);
   }, [hasPending, qc]);
-  const onChain: OnChain = (payee, want) => setPending((p) => ({ ...p, [payee.toLowerCase()]: want }));
+  const [seen, setSeen] = useState({ data: payees.data, now });
+  if (seen.data !== payees.data || seen.now !== now) {
+    setSeen({ data: payees.data, now });
+    prune(now);
+  }
+  const onChain: OnChain = (payee, want) => {
+    const snapshot = payeeStatus(payees.data ?? [], payee);
+    const at = Date.now();
+    setNotice(null);
+    setNow(at);
+    setPending((p) => ({ ...p, [payee.toLowerCase()]: { want, snapshot, since: at } }));
+  };
   const rows = payeeRows(payees.data ?? [], pending);
 
   return (
@@ -250,6 +269,11 @@ export function Payees() {
           ))}
         </ul>
       )}
+      {notice ? (
+        <p className="mt-3 text-sm text-pending" data-testid="payees-notice" aria-live="polite">
+          {NOTICE_COPY[notice]}
+        </p>
+      ) : null}
       <AddPayee existing={rows.map((r) => r.payee)} onChain={onChain} />
     </Card>
   );

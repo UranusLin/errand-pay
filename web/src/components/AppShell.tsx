@@ -8,6 +8,7 @@ import { shortAddress } from "@/lib/chain";
 import { useVault } from "@/lib/queries";
 import { useSession, useSessionOwner, useSignOut } from "@/lib/session";
 import { signerMismatch } from "@/lib/signer";
+import { PendingTxsIndicator } from "./PendingTxs";
 import { ThemeToggle } from "./ThemeToggle";
 import { ConnectButton, NetworkBadge, SignInPanel } from "./wallet";
 import { Wordmark } from "./Wordmark";
@@ -138,6 +139,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             <span className="hidden sm:inline">
               <VaultPill />
             </span>
+
           </div>
           <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
             <span className="hidden sm:contents">
@@ -173,9 +175,12 @@ export function AppShell({ children }: { children: ReactNode }) {
               </Link>
             );
           })}
-          <span className="ml-auto flex shrink-0 items-center gap-1.5 pb-3 sm:hidden">
-            <NetworkBadge />
-            <VaultPill />
+          <span className="ml-auto flex shrink-0 items-center gap-1.5 pb-3">
+            <PendingTxsIndicator />
+            <span className="contents sm:hidden">
+              <NetworkBadge />
+              <VaultPill />
+            </span>
           </span>
         </nav>
       </header>
