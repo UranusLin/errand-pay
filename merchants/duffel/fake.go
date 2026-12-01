@@ -268,10 +268,22 @@ func (f *Fake) findLocked(key string) (Order, bool) {
 	if key == "" {
 		return Order{}, false
 	}
+	// Newest live match first; a cancelled match only if no live one exists
+	// (mirrors the real client's preference for a live order).
+	fallback := -1
 	for i := len(f.orders) - 1; i >= 0; i-- {
-		if f.orders[i].key == key {
+		if f.orders[i].key != key {
+			continue
+		}
+		if !cloneOrder(f.orders[i].Order).Cancelled() {
 			return cloneOrder(f.orders[i].Order), true
 		}
+		if fallback < 0 {
+			fallback = i
+		}
+	}
+	if fallback >= 0 {
+		return cloneOrder(f.orders[fallback].Order), true
 	}
 	return Order{}, false
 }

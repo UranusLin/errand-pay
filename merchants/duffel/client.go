@@ -577,6 +577,15 @@ func (c *httpClient) FindOrderByIdempotencyKey(ctx context.Context, key string) 
 	}
 	after := ""
 	seenCursors := map[string]bool{}
+	// A cancelled match does not end the scan: a live order with the same key
+	// may be listed further on. The first cancelled match is kept as fallback.
+	var cancelled *Order
+	unknown := func() (FindResult, error) {
+		if cancelled != nil {
+			return FindResult{Order: *cancelled, Found: true}, nil // no live match seen; more may exist
+		}
+		return FindResult{}, nil
+	}
 	for page := 0; page < maxFindPages; page++ {
 		path := "/air/orders?limit=" + strconv.Itoa(findPageSize)
 		if after != "" {
@@ -595,27 +604,35 @@ func (c *httpClient) FindOrderByIdempotencyKey(ctx context.Context, key string) 
 				if err != nil {
 					return FindResult{}, err
 				}
-				return FindResult{Order: o, Found: true, Conclusive: true}, nil
+				if !o.Cancelled() {
+					return FindResult{Order: o, Found: true, Conclusive: true}, nil
+				}
+				if cancelled == nil {
+					cancelled = &o
+				}
 			}
 		}
 		// Only an explicit "after": null means the listing is exhausted; a
 		// missing meta or a missing/odd "after" cannot be trusted.
 		raw, hasAfter := out.Meta["after"]
 		if !hasAfter {
-			return FindResult{}, nil
+			return unknown()
 		}
 		if string(raw) == "null" {
+			if cancelled != nil {
+				return FindResult{Order: *cancelled, Found: true, Conclusive: true}, nil
+			}
 			return FindResult{Conclusive: true}, nil
 		}
 		if err := json.Unmarshal(raw, &after); err != nil || after == "" {
-			return FindResult{}, nil
+			return unknown()
 		}
 		if seenCursors[after] {
-			return FindResult{}, nil // cursor loop: untrustworthy
+			return unknown() // cursor loop: untrustworthy
 		}
 		seenCursors[after] = true
 	}
-	return FindResult{}, nil // page cap reached with more pages remaining
+	return unknown() // page cap reached with more pages remaining
 }
 
 func (c *httpClient) CancelOrder(ctx context.Context, orderID string) error {

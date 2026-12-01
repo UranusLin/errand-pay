@@ -289,3 +289,28 @@ func TestFake_afterCommitWithReturnsErrorAsGiven(t *testing.T) {
 		t.Error("empty/unknown key")
 	}
 }
+
+func TestFake_findPrefersLiveOrder(t *testing.T) {
+	f := NewFake(fakeOffers())
+	f.AllowDoubleBooking(true)
+	ctx := context.Background()
+	a, err := f.CreateOrder(ctx, inst("off_a", "100.00", "k"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := f.CreateOrder(ctx, inst("off_c", "90.00", "k"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.CancelOrder(ctx, b.ID); err != nil { // the newest one is cancelled
+		t.Fatal(err)
+	}
+	res, _ := f.FindOrderByIdempotencyKey(ctx, "k")
+	if !res.Found || res.Order.ID != a.ID || res.Order.Cancelled() {
+		t.Fatalf("%+v", res)
+	}
+	_ = f.CancelOrder(ctx, a.ID)
+	if res, _ = f.FindOrderByIdempotencyKey(ctx, "k"); !res.Found || !res.Order.Cancelled() || !res.Conclusive {
+		t.Fatalf("all cancelled: %+v", res)
+	}
+}

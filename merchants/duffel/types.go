@@ -148,9 +148,12 @@ func (o Order) Cancelled() bool { return o.CancelledAt != nil }
 type FindResult struct {
 	Order Order
 	Found bool
-	// Conclusive is true if Found, or the whole listing was scanned without a
-	// match. Found=false with Conclusive=false means UNKNOWN: do not re-book.
-	// A found order may be cancelled (Order.Cancelled()): cancelled orders stay
-	// listed and must not be treated as a live booking.
+	// Conclusive is true if a LIVE match was found, or the whole listing was
+	// scanned. Found=false with Conclusive=false means UNKNOWN: do not re-book.
+	// A live match is preferred: a cancelled match does not stop the scan, and
+	// Order is cancelled (Order.Cancelled()) only if no live match was seen.
+	// Found with a cancelled Order and Conclusive=false means "no live match in
+	// the scanned pages, more pages exist": UNKNOWN whether a live one exists.
+	// Cancelled orders stay listed and must not be treated as a live booking.
 	Conclusive bool
 }

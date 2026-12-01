@@ -861,3 +861,43 @@ func TestCancelOrder_alreadyCancelledIsSuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFindOrderByIdempotencyKey_prefersLiveOverCancelled(t *testing.T) {
+	cancelled := `{"id":"ord_c","type":"instant","booking_reference":"CNC","total_amount":"1.00","total_currency":"USD","metadata":{"idempotency_key":"k"},"cancelled_at":"2026-12-02T05:00:00Z","payment_status":{"awaiting_payment":false}}`
+	live := `{"id":"ord_l","type":"instant","booking_reference":"LIV","total_amount":"1.00","total_currency":"USD","metadata":{"idempotency_key":"k"},"cancelled_at":null,"payment_status":{"awaiting_payment":false}}`
+	c := newTestClient(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Query().Get("after") == "" {
+			_, _ = w.Write([]byte(`{"data":[` + cancelled + `],"meta":{"after":"p2"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[` + live + `],"meta":{"after":null}}`))
+	})
+	res, err := c.FindOrderByIdempotencyKey(context.Background(), "k")
+	if err != nil || !res.Found || !res.Conclusive || res.Order.ID != "ord_l" || res.Order.Cancelled() {
+		t.Fatalf("%+v %v", res, err)
+	}
+
+	// Only a cancelled match and the page cap reached: found, but not conclusive.
+	var n int32
+	c = newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		i := atomic.AddInt32(&n, 1)
+		data := ""
+		if i == 1 {
+			data = cancelled
+		}
+		_, _ = w.Write([]byte(`{"data":[` + data + `],"meta":{"after":"c` + strconv.Itoa(int(i)) + `"}}`))
+	})
+	res, err = c.FindOrderByIdempotencyKey(context.Background(), "k")
+	if err != nil || !res.Found || res.Conclusive || !res.Order.Cancelled() {
+		t.Fatalf("capped: %+v %v", res, err)
+	}
+
+	// Only a cancelled match and the listing exhausted: conclusive, cancelled.
+	c = newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[` + cancelled + `],"meta":{"after":null}}`))
+	})
+	res, err = c.FindOrderByIdempotencyKey(context.Background(), "k")
+	if err != nil || !res.Found || !res.Conclusive || !res.Order.Cancelled() {
+		t.Fatalf("exhausted: %+v %v", res, err)
+	}
+}
