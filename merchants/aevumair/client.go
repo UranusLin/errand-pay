@@ -53,12 +53,11 @@ type SearchRequest struct {
 	MaxStops    int    `json:"maxStops"`
 }
 
-// SearchResponse lists at most 10 offers, cheapest first. Skipped counts
-// Duffel offers that could not be expressed as a valid FlightItem (or were not
-// priced in USD).
+// SearchResponse lists at most 10 offers, cheapest first; Skipped counts the
+// Duffel offers not sold, by reason.
 type SearchResponse struct {
 	Offers  []OfferView `json:"offers"`
-	Skipped int         `json:"skipped"`
+	Skipped Skipped     `json:"skipped"`
 }
 
 // QuoteRequest is POST /air/quote.
@@ -126,6 +125,7 @@ type OrderView struct {
 	FulfilTx         *common.Hash `json:"fulfilTx,omitempty"`
 	ReleaseTx        *common.Hash `json:"releaseTx,omitempty"`
 	CancelTx         *common.Hash `json:"cancelTx,omitempty"`
+	DuffelOfferID    string       `json:"duffelOfferId,omitempty"` // offer booked / being booked (differs from the quote's after a re-search)
 }
 
 // Problem is an RFC 9457 problem document; Client methods return it as error.

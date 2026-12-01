@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -44,6 +45,7 @@ type Config struct {
 	PollInterval    time.Duration     // AIR_POLL_INTERVAL
 	ReconcileGiveUp time.Duration     // AIR_RECONCILE_GIVE_UP
 	ReconcileDelay  time.Duration     // AIR_RECONCILE_DELAY: wait after an unknown create outcome before looking it up
+	BookableOwners  []string          // AIR_BOOKABLE_OWNERS: owner IATA codes sold (default ZZ, Duffel Airways); set but empty = no filter
 	TxTimeout       time.Duration     // AIR_TX_TIMEOUT (receipt wait)
 	Passenger       Passenger         // AIR_DEMO_PASSENGER_*
 }
@@ -51,11 +53,12 @@ type Config struct {
 const duffelTestPrefix = "duffel_test_"
 
 // LoadConfig reads the configuration from the environment.
-func LoadConfig() (Config, error) { return LoadConfigFrom(os.Getenv) }
+func LoadConfig() (Config, error) { return LoadConfigFrom(os.LookupEnv) }
 
-// LoadConfigFrom reads the configuration through getenv. Every problem is
+// LoadConfigFrom reads the configuration through lookup (os.LookupEnv). Every problem is
 // reported in one joined error; no error ever contains a secret value.
-func LoadConfigFrom(getenv func(string) string) (Config, error) {
+func LoadConfigFrom(lookup func(string) (string, bool)) (Config, error) {
+	getenv := func(k string) string { v, _ := lookup(k); return v }
 	var errs []error
 	str := func(name, def string) string {
 		if v := strings.TrimSpace(getenv(name)); v != "" {
@@ -112,6 +115,24 @@ func LoadConfigFrom(getenv func(string) string) (Config, error) {
 			Email:      str("AIR_DEMO_PASSENGER_EMAIL", "ada.aevum@example.com"),
 			Phone:      str("AIR_DEMO_PASSENGER_PHONE", "+15555550123"),
 		},
+	}
+
+	// Only Duffel Airways (ZZ) books in test mode; real airlines fail with
+	// airline_internal. Unset -> ZZ; set to "" -> no filter (future live mode).
+	owners, set := lookup("AIR_BOOKABLE_OWNERS")
+	if !set {
+		owners = "ZZ"
+	}
+	for _, o := range strings.Split(owners, ",") {
+		o = strings.ToUpper(strings.TrimSpace(o))
+		if o == "" {
+			continue
+		}
+		if !ownerRE.MatchString(o) {
+			errs = append(errs, errors.New("AIR_BOOKABLE_OWNERS must be a comma list of 2-character IATA airline codes"))
+			break
+		}
+		c.BookableOwners = append(c.BookableOwners, o)
 	}
 
 	switch v := strings.TrimSpace(getenv("AIR_FAKE_DUFFEL")); v {
@@ -171,6 +192,21 @@ func LoadConfigFrom(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("invalid configuration: %w", err)
 	}
 	return c, nil
+}
+
+var ownerRE = regexp.MustCompile(`^[A-Z0-9]{2}$`)
+
+// bookable reports whether an offer owner is sold (empty list: everything).
+func (c Config) bookable(ownerIATA string) bool {
+	if len(c.BookableOwners) == 0 {
+		return true
+	}
+	for _, o := range c.BookableOwners {
+		if o == ownerIATA {
+			return true
+		}
+	}
+	return false
 }
 
 // canonicalRate validates a demo rate and returns it without trailing

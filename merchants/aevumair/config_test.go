@@ -13,8 +13,8 @@ import (
 // Anvil's public dev key #2 (no real funds anywhere; see core/chain/chaintest).
 const testMerchantKeyHex = "5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a"
 
-func envMap(m map[string]string) func(string) string {
-	return func(k string) string { return m[k] }
+func envMap(m map[string]string) func(string) (string, bool) {
+	return func(k string) (string, bool) { v, ok := m[k]; return v, ok }
 }
 
 func baseEnv() map[string]string {
@@ -46,6 +46,7 @@ func TestConfig_defaults(t *testing.T) {
 		{"giveUp", c.ReconcileGiveUp, 20 * time.Minute},
 		{"txTimeout", c.TxTimeout, 90 * time.Second},
 		{"reconcileDelay", c.ReconcileDelay, 150 * time.Second},
+		{"owners", strings.Join(c.BookableOwners, ","), "ZZ"},
 		{"rpc", c.RPCURL, "https://rpc-test.qday.info"},
 		{"deployments", c.DeploymentsPath, "contracts/script/deployments/44005.json"},
 		{"fake", c.FakeDuffel, false},
@@ -149,5 +150,22 @@ func TestConfig_stringRedactsSecrets(t *testing.T) {
 		if strings.Contains(s, "abc123secret") || strings.Contains(strings.ToLower(s), testMerchantKeyHex[:16]) || strings.Contains(s, new(big.Int).SetBytes(crypto.FromECDSA(c.MerchantKey)).String()) {
 			t.Fatalf("config formatting leaks a secret: %s", s)
 		}
+	}
+}
+
+func TestConfig_bookableOwners(t *testing.T) {
+	e := baseEnv()
+	e["AIR_BOOKABLE_OWNERS"] = ""
+	c, err := LoadConfigFrom(envMap(e))
+	if err != nil || len(c.BookableOwners) != 0 || !c.bookable("BR") {
+		t.Fatalf("empty = no filter: %v %v", c.BookableOwners, err)
+	}
+	e["AIR_BOOKABLE_OWNERS"] = " zz, br "
+	if c, err = LoadConfigFrom(envMap(e)); err != nil || strings.Join(c.BookableOwners, ",") != "ZZ,BR" || c.bookable("JL") || !c.bookable("BR") {
+		t.Fatalf("list: %v %v", c.BookableOwners, err)
+	}
+	e["AIR_BOOKABLE_OWNERS"] = "ZZZ"
+	if _, err := LoadConfigFrom(envMap(e)); err == nil || !strings.Contains(err.Error(), "AIR_BOOKABLE_OWNERS") {
+		t.Fatalf("bad code accepted: %v", err)
 	}
 }

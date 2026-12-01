@@ -206,6 +206,10 @@ type orderRow struct {
 	CreateCalls   int
 	LookupClear   bool
 	LastCreateAt  *time.Time
+	OfferID       string   // offer the next/last CreateOrder uses ("" = the quoted offer)
+	Rebook        string   // '', pending, done
+	PassengerIDs  []string // of OfferID when it differs from the quote's
+	VerifyCancel  string
 	Mode          string
 	Hold          bool
 	DuffelOrderID string
@@ -223,7 +227,8 @@ type orderRow struct {
 	Refunded      bool
 }
 
-const orderCols = `order_key, order_id, quote_id, buyer, amount::text, fulfill_by, status, create_calls, lookup_clear, last_create_at, mode, hold,
+const orderCols = `order_key, order_id, quote_id, buyer, amount::text, fulfill_by, status, create_calls, lookup_clear, last_create_at,
+	coalesce(offer_id, ''), rebook, passenger_ids, verify_cancel, mode, hold,
 	coalesce(duffel_order_id, ''), coalesce(booking_reference, ''), duffel_cancel, unresolved, failure, attempts, next_attempt_at,
 	booking_since, fulfil_tx, coalesce(fulfilled_at, 0), release_tx, cancel_tx, escrow_refunded`
 
@@ -243,7 +248,7 @@ func scanOrder(row pgx.Row) (orderRow, error) {
 		amount               string
 		fulfillBy, fulfilled int64
 	)
-	err := row.Scan(&key, &oid, &o.QuoteID, &buyer, &amount, &fulfillBy, &o.Status, &o.CreateCalls, &o.LookupClear, &o.LastCreateAt, &o.Mode, &o.Hold,
+	err := row.Scan(&key, &oid, &o.QuoteID, &buyer, &amount, &fulfillBy, &o.Status, &o.CreateCalls, &o.LookupClear, &o.LastCreateAt, &o.OfferID, &o.Rebook, &o.PassengerIDs, &o.VerifyCancel, &o.Mode, &o.Hold,
 		&o.DuffelOrderID, &o.BookingRef, &o.DuffelCancel, &o.Unresolved, &o.Failure, &o.Attempts, &o.NextAttemptAt,
 		&o.BookingSince, &ftx, &fulfilled, &rtx, &ctxh, &o.Refunded)
 	if errors.Is(err, pgx.ErrNoRows) {

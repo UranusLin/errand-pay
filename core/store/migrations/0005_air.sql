@@ -56,6 +56,17 @@ CREATE TABLE air_orders (
     lookup_clear      boolean     NOT NULL DEFAULT false,
     last_create_at    timestamptz,
     mode              text        NOT NULL DEFAULT 'instant' CHECK (mode IN ('instant', 'hold')),
+    -- Duffel offer the next/last CreateOrder uses; after a re-search it is the
+    -- fresh equivalent offer, so when booked it is the offer actually booked.
+    offer_id          text,
+    -- One re-search per order after offer_request_already_booked / expiry.
+    rebook            text        NOT NULL DEFAULT '' CHECK (rebook IN ('', 'pending', 'done')),
+    -- Passenger ids of offer_id when it differs from the quoted offer.
+    passenger_ids     jsonb,
+    -- Set after a create failure that is clean only if no order of ours exists
+    -- (airline_error): the next lookup decides; conclusive not-found ->
+    -- cancelling with this reason.
+    verify_cancel     text        NOT NULL DEFAULT '',
     hold              boolean     NOT NULL DEFAULT false,
     duffel_order_id   text,
     booking_reference text,

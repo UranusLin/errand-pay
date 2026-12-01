@@ -420,3 +420,14 @@ func (e *unitEnv) converge(key common.Hash, want string) {
 	v := e.view(key)
 	e.t.Fatalf("row did not reach %s: state=%s failure=%q", want, v.State, v.Failure)
 }
+
+// liveOrders are the Fake's orders that were not cancelled.
+func (e *unitEnv) liveOrders() []duffel.Order {
+	var out []duffel.Order
+	for _, o := range e.fd.Orders() {
+		if !e.fd.Cancelled(o.ID) {
+			out = append(out, o)
+		}
+	}
+	return out
+}

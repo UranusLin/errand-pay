@@ -183,7 +183,7 @@ func TestHTTP_infoSearchHealth(t *testing.T) {
 		t.Fatalf("search %d %s", h.status, h.body)
 	}
 	o := sr.Offers[0]
-	if o.OfferID != "off_tpe_1" || o.PriceUSD != "268.00" || o.Amount != "2680000" || o.Item.Hash() == (common.Hash{}) || o.Display != "$268.00 → 2.68 tUSD8 (demo rate 1:100)" {
+	if !strings.HasPrefix(o.OfferID, "off_tpe_1.s") || o.PriceUSD != "268.00" || o.Amount != "2680000" || o.Item.Hash() == (common.Hash{}) || o.Display != "$268.00 → 2.68 tUSD8 (demo rate 1:100)" {
 		t.Fatalf("offer %+v", o)
 	}
 	var hz Health
@@ -294,4 +294,21 @@ func httpServer(t *testing.T, s *Service) string {
 	srv := httptest.NewServer(s.Handler())
 	t.Cleanup(srv.Close)
 	return srv.URL
+}
+
+func TestHTTP_onlyBookableOwnersAreSold(t *testing.T) {
+	realAir := unitOffer("off_eva_1", "180.00", true)
+	realAir.OwnerIATA = "BR"
+	e := newUnit(t, unitOffer("off_tpe_1", "268.00", true), realAir)
+	u := e.server().URL
+	h := do(t, "POST", u+"/air/search", searchBody(nil))
+	var sr SearchResponse
+	if err := json.Unmarshal(h.body, &sr); err != nil || len(sr.Offers) != 1 || sr.Skipped.NotBookable != 1 ||
+		!bytes.Contains(h.body, []byte(`"skipped":{"notBookable":1,"invalid":0,"nonUsd":0}`)) {
+		t.Fatalf("search %s", h.body)
+	}
+	h = do(t, "POST", u+"/air/quote", quoteBody("off_eva_1", e.vault))
+	if h.status != 422 || h.problem(t).Type != "urn:aevumair:problem:offer-not-bookable" {
+		t.Fatalf("quote %d %s", h.status, h.body)
+	}
 }

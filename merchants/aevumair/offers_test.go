@@ -47,7 +47,7 @@ func TestMarkdownPrice_table(t *testing.T) {
 func testOffer(id string) duffel.Offer {
 	return duffel.Offer{
 		ID: id, TotalAmount: "268.00", Currency: "USD", ExpiresAt: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC),
-		Owner: "Test Air", Cabin: "economy", PassengerIDs: []string{"pas_1"},
+		Owner: "Duffel Airways", OwnerIATA: "ZZ", Cabin: "economy", PassengerIDs: []string{"pas_1"},
 		Slices: []duffel.Slice{{
 			Origin: "TPE", Destination: "NRT", LocalDepartAt: "2026-12-20T08:30:00", LocalArriveAt: "2026-12-20T12:45:00",
 			Carrier: "ZZ", FlightNumber: "ZZ802", Stops: 0,
@@ -141,14 +141,17 @@ func TestMapOffers_cheapestFirstMaxTenAndSkipped(t *testing.T) {
 	broken := testOffer("off_broken")
 	broken.Slices[0].Carrier = "??"
 	offers = append(offers, broken)
+	realAir := testOffer("off_eva")
+	realAir.OwnerIATA = "BR" // real airline: fails with airline_internal in test mode
+	offers = append(offers, realAir)
 	other := testOffer("off_twoadults")
 	other.PassengerIDs = []string{"a", "b"}
 	offers = append(offers, other)
 
 	c := commerce.Constraints{Kind: "flight", Origin: "TPE", Destination: "NRT", Date: "2026-12-20", Cabin: "economy", Adults: 1, MaxStops: 0}
-	views, skipped := mapOffers(offers, c, "0.01", "0")
-	if skipped != 2 {
-		t.Fatalf("skipped = %d, want 2 (EUR, broken carrier)", skipped)
+	views, skipped := mapOffers(offers, c, "0.01", "0", func(o string) bool { return o == "ZZ" })
+	if skipped != (Skipped{NotBookable: 1, Invalid: 1, NonUSD: 1}) {
+		t.Fatalf("skipped = %+v", skipped)
 	}
 	if len(views) != 10 {
 		t.Fatalf("len = %d, want 10", len(views))
@@ -173,9 +176,9 @@ func TestMapOffers_filtersStopsAndCabin(t *testing.T) {
 	c := testOffer("off_business")
 	c.Cabin = "business"
 	cons := commerce.Constraints{Kind: "flight", Origin: "TPE", Destination: "NRT", Date: "2026-12-20", Cabin: "economy", Adults: 1, MaxStops: 0}
-	views, skipped := mapOffers([]duffel.Offer{a, b, c}, cons, "0.01", "0")
-	if skipped != 0 || len(views) != 1 || views[0].OfferID != "off_direct" {
-		t.Fatalf("views=%v skipped=%d", views, skipped)
+	views, skipped := mapOffers([]duffel.Offer{a, b, c}, cons, "0.01", "0", func(o string) bool { return o == "ZZ" })
+	if skipped != (Skipped{}) || len(views) != 1 || views[0].OfferID != "off_direct" {
+		t.Fatalf("views=%v skipped=%+v", views, skipped)
 	}
 }
 

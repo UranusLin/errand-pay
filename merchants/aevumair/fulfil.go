@@ -2,6 +2,7 @@ package aevumair
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -186,7 +187,8 @@ func (s *Service) startBooking(ctx context.Context, r orderRow) (bool, error) {
 		return false, s.toCancelling(ctx, r, stFunded, "funded too close to the fulfilment deadline to book; refunding", false)
 	}
 	if err := s.store.update(ctx, r.OrderKey, stFunded,
-		`status = 'booking', booking_since = $4, mode = 'instant', create_calls = 0, lookup_clear = false, attempts = 0, next_attempt_at = $4`,
+		`status = 'booking', booking_since = $4, mode = 'instant', create_calls = 0, lookup_clear = false, attempts = 0, next_attempt_at = $4,
+		 offer_id = (SELECT duffel_offer_id FROM air_quotes WHERE merchant = air_orders.merchant AND quote_id = air_orders.quote_id)`,
 		s.now()); err != nil {
 		return false, err
 	}
@@ -223,8 +225,9 @@ func (s *Service) book(ctx context.Context, r orderRow, fresh bool) error {
 	// earlier unknown outcome) is always looked up first. After a create call
 	// whose outcome is unknown, wait AIR_RECONCILE_DELAY first: a listing taken
 	// right away could miss an order Duffel is still committing and read as a
-	// conclusive not-found.
-	if !fresh && r.CreateCalls > 0 && !r.LookupClear && r.LastCreateAt != nil {
+	// conclusive not-found. (Not after offer_request_already_booked: that
+	// answer was definite for the call just made.)
+	if !fresh && r.CreateCalls > 0 && !r.LookupClear && r.Rebook != "pending" && r.LastCreateAt != nil {
 		if due := r.LastCreateAt.Add(s.cfg.ReconcileDelay); s.now().Before(due) {
 			return s.store.update(ctx, r.OrderKey, stBooking, `next_attempt_at = $4`, due)
 		}
@@ -232,10 +235,17 @@ func (s *Service) book(ctx context.Context, r orderRow, fresh bool) error {
 	if !fresh {
 		res, ferr := s.duffel.FindOrderByIdempotencyKey(ctx, key)
 		switch {
-		case ferr == nil && res.Found:
+		case ferr == nil && res.Found && !res.Order.Cancelled():
 			s.log.Info("adopting existing Duffel order", "orderKey", r.OrderKey.Hex())
 			return s.adopt(ctx, r, res.Order)
-		case ferr == nil && res.Conclusive:
+		case ferr == nil && (res.Conclusive || res.Found):
+			// Definitely no live order of ours (a cancelled one does not count).
+			switch {
+			case r.VerifyCancel != "":
+				return s.toCancelling(ctx, r, stBooking, r.VerifyCancel+"; no order exists; refunding", false)
+			case r.Rebook == "pending":
+				return s.rebook(ctx, r, q)
+			}
 			if err := s.store.update(ctx, r.OrderKey, stBooking, `lookup_clear = true`); err != nil {
 				return err
 			}
@@ -256,10 +266,7 @@ func (s *Service) book(ctx context.Context, r orderRow, fresh bool) error {
 				s.now().Add(backoff(r.Attempts)), reason); err != nil {
 				return err
 			}
-			if ferr != nil {
-				return ferr
-			}
-			return nil
+			return ferr
 		}
 	}
 
@@ -269,6 +276,10 @@ func (s *Service) book(ctx context.Context, r orderRow, fresh bool) error {
 			r.CreateCalls != 0 && !r.LookupClear)
 	}
 
+	offerID, pax := q.OfferID, q.PassengerIDs
+	if r.OfferID != "" && r.OfferID != q.OfferID {
+		offerID, pax = r.OfferID, r.PassengerIDs
+	}
 	for range 2 { // the instant attempt, then at most one hold attempt
 		if err := s.store.authoriseCreate(ctx, r.OrderKey); err != nil {
 			if errors.Is(err, errConflict) {
@@ -280,10 +291,10 @@ func (s *Service) book(ctx context.Context, r orderRow, fresh bool) error {
 			return err
 		}
 		hold := r.Mode == "hold"
-		req := duffel.OrderRequest{OfferID: q.OfferID, Passengers: s.passengers(q.PassengerIDs), Hold: hold, IdempotencyKey: key}
+		req := duffel.OrderRequest{OfferID: offerID, Passengers: s.passengers(pax), Hold: hold, IdempotencyKey: key}
 		if !hold {
 			// Pay Duffel exactly its own price stored at quote time; a moved
-			// price is a clean failure (price_changed), never a silent re-price.
+			// price is a clean failure, never a silent re-price.
 			req.TotalAmount, req.Currency = q.DuffelTotal, q.DuffelCurrency
 		}
 		ord, err := s.duffel.CreateOrder(ctx, req)
@@ -295,18 +306,35 @@ func (s *Service) book(ctx context.Context, r orderRow, fresh bool) error {
 		}
 
 		var ae *duffel.APIError
+		isAPI := errors.As(err, &ae)
 		switch {
-		case duffel.IsAmbiguous(err) || !errors.As(err, &ae) || ae.Status >= 500 || ae.Code == "duplicate_booking":
+		case duffel.IsAirlineError(err):
+			// airline_internal (the client may also mark it ambiguous): never
+			// cancel or resend on the error itself. After AIR_RECONCILE_DELAY one
+			// lookup decides: our order found -> adopt; conclusive not-found ->
+			// cancelling (re-creating would only fail at the airline again);
+			// inconclusive -> retry, then stuck.
+			return s.store.update(ctx, r.OrderKey, stBooking, `verify_cancel = $4, next_attempt_at = $5, failure = $6`,
+				"booking failed: "+describeDuffel(err), s.now(), "airline error; checking that no order exists")
+		case duffel.IsAmbiguous(err) || !isAPI || ae.Status >= 500 || ae.Code == "duplicate_booking":
 			// The order may exist: never create again without a conclusive
 			// not-found; the next pass looks it up.
 			_ = s.store.update(ctx, r.OrderKey, stBooking, `next_attempt_at = $4, failure = $5`,
 				s.now().Add(s.cfg.ReconcileDelay), "Duffel outcome unknown; reconciling")
 			return fmt.Errorf("booking outcome unknown: %w", err)
+		case duffel.IsAlreadyBooked(err) || duffel.IsOfferGone(err):
+			// The offer request was consumed (maybe by our own earlier
+			// attempt) or the offer is gone: look up first, then re-search once.
+			if r.Rebook == "done" {
+				return s.toCancelling(ctx, r, stBooking, "booking failed after re-search: "+describeDuffel(err)+"; refunding", false)
+			}
+			return s.store.update(ctx, r.OrderKey, stBooking, `rebook = 'pending', next_attempt_at = $4, failure = $5`,
+				s.now(), describeDuffel(err)+"; checking for our order, then re-searching")
 		case ae.Status == 429:
 			// A definite rejection: nothing was created, so a later attempt is allowed.
 			return s.store.update(ctx, r.OrderKey, stBooking,
 				`lookup_clear = true, attempts = attempts + 1, next_attempt_at = $4, failure = $5`,
-				s.now().Add(backoff(r.Attempts)), "Duffel rate limited; retrying")
+				s.now().Add(max(backoff(r.Attempts), ae.RetryAfter)), "Duffel rate limited; retrying")
 		case duffel.IsPaymentUnavailable(err) && !hold:
 			s.log.Info("instant payment unavailable, trying a hold order", "orderKey", r.OrderKey.Hex())
 			if err := s.store.update(ctx, r.OrderKey, stBooking, `mode = 'hold', lookup_clear = true`); err != nil {
@@ -322,6 +350,46 @@ func (s *Service) book(ctx context.Context, r orderRow, fresh bool) error {
 		}
 	}
 	return nil
+}
+
+// rebook runs the one re-search after offer_request_already_booked or a gone
+// offer (each offer request books once): same route, date, cabin and adults,
+// a bookable owner, and exactly the stored flight number, local departure and
+// Duffel price. A match is booked from its fresh offer request; anything else
+// is a clean failure (refund).
+func (s *Service) rebook(ctx context.Context, r orderRow, q quoteRow) error {
+	it := q.Item
+	offers, err := s.duffel.SearchOffers(ctx, duffel.OfferQuery{
+		Origin: it.Origin, Destination: it.Destination, Date: it.Date, Cabin: it.Cabin, Adults: it.Adults,
+	})
+	if err != nil {
+		_ = s.store.update(ctx, r.OrderKey, stBooking, `attempts = attempts + 1, next_attempt_at = $4`, s.now().Add(backoff(r.Attempts)))
+		return fmt.Errorf("re-search: %w", err)
+	}
+	for _, o := range offers {
+		if o.ID == q.OfferID || o.ID == r.OfferID || !s.cfg.bookable(o.OwnerIATA) || len(o.Slices) != 1 ||
+			o.TotalAmount != q.DuffelTotal || o.Currency != q.DuffelCurrency || len(o.PassengerIDs) != len(q.PassengerIDs) {
+			continue
+		}
+		sl := o.Slices[0]
+		dep, _, derr := itemTime(sl.DepartAt, sl.LocalDepartAt)
+		if derr != nil || sl.FlightNumber != it.FlightNumber || dep != it.DepartAt {
+			continue
+		}
+		pax, err := json.Marshal(o.PassengerIDs)
+		if err != nil {
+			return err
+		}
+		if err := s.store.update(ctx, r.OrderKey, stBooking,
+			`offer_id = $4, passenger_ids = $5, rebook = 'done', lookup_clear = true, next_attempt_at = $6`,
+			o.ID, pax, s.now()); err != nil {
+			return err
+		}
+		s.log.Info("re-searched an equivalent offer", "orderKey", r.OrderKey.Hex(), "offer", o.ID)
+		return nil
+	}
+	return s.toCancelling(ctx, r, stBooking,
+		"offer no longer bookable and no identical offer (flight, departure, price) found on re-search; refunding", false)
 }
 
 func describeDuffel(err error) string {

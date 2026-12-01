@@ -39,7 +39,7 @@ func NewFakeCatalogue(start time.Time) *duffel.Fake {
 			offers = append(offers, duffel.Offer{
 				ID:          fmt.Sprintf("off_fake_%s%s_%s_%d", f.origin, f.dest, day, i),
 				TotalAmount: f.price, Currency: "USD", ExpiresAt: start.AddDate(1, 0, 0),
-				Owner: "Aevum Test Airline", Cabin: "economy", PassengerIDs: []string{"pas_fake_1"}, Holdable: f.holdable,
+				Owner: "Duffel Airways", OwnerIATA: "ZZ", Cabin: "economy", PassengerIDs: []string{"pas_fake_1"}, Holdable: f.holdable,
 				Slices: []duffel.Slice{{
 					Origin: f.origin, Destination: f.dest, LocalDepartAt: day + "T" + f.depart, LocalArriveAt: day + "T" + f.arrive,
 					Carrier: f.carrier, FlightNumber: f.number, Stops: f.stops,

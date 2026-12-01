@@ -181,6 +181,7 @@ var problemTitles = map[string]string{
 	"offer-not-found":    "Offer not found",
 	"offer-expired":      "Offer expired",
 	"offer-unusable":     "Offer cannot be sold",
+	"offer-not-bookable": "Offer not bookable",
 	"unknown-vault":      "Unknown vault",
 	"too-many-quotes":    "Too many live quotes",
 	"rate-limited":       "Too many requests",

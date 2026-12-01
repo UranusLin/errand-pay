@@ -334,7 +334,7 @@ func TestFulfil_bookingFailureRefundsBuyer(t *testing.T) {
 	if got := e.balance(e.vault); got.Cmp(before) >= 0 {
 		t.Fatal("payment did not leave the vault")
 	}
-	e.fd.FailNextCreate(&duffel.APIError{Status: 422, Type: "invalid_state_error", Code: "offer_no_longer_available"})
+	e.fd.FailNextCreate(&duffel.APIError{Status: 422, Type: "invalid_state_error", Code: "invalid_phone_number"})
 	e.converge(key, stCancelled)
 	if got := e.balance(e.vault); got.Cmp(before) != 0 {
 		t.Fatalf("vault balance %s, want %s", got, before)

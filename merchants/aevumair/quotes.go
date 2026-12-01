@@ -75,7 +75,7 @@ func (s *Service) search(ctx context.Context, req SearchRequest) (SearchResponse
 		s.log.Warn("duffel search failed", "err", err)
 		return SearchResponse{}, upstream("flight search", err)
 	}
-	views, skipped := mapOffers(offers, c, s.cfg.Rate, s.cfg.Markdown)
+	views, skipped := mapOffers(offers, c, s.cfg.Rate, s.cfg.Markdown, s.cfg.bookable)
 	if views == nil {
 		views = []OfferView{}
 	}
@@ -133,6 +133,12 @@ func (s *Service) quote(ctx context.Context, req QuoteRequest) (QuoteResponse, e
 		}
 		s.log.Warn("duffel get offer failed", "err", err)
 		return QuoteResponse{}, upstream("flight offers", err)
+	}
+	if !s.cfg.bookable(offer.OwnerIATA) {
+		return QuoteResponse{}, &apiError{
+			http.StatusUnprocessableEntity, "offer-not-bookable",
+			"this airline cannot be booked by this merchant (AIR_BOOKABLE_OWNERS)", nil,
+		}
 	}
 	now := s.now()
 	if !offer.ExpiresAt.IsZero() && offer.ExpiresAt.Before(now.Add(time.Minute)) {
@@ -212,7 +218,7 @@ func (s *Service) orderView(ctx context.Context, key common.Hash) (OrderView, er
 	}
 	v := OrderView{
 		OrderKey: key, State: r.Status, Status: r.Status, BookingReference: r.BookingRef, Hold: r.Hold, Failure: r.Failure,
-		FulfilTx: r.FulfilTx, ReleaseTx: r.ReleaseTx, CancelTx: r.CancelTx,
+		FulfilTx: r.FulfilTx, ReleaseTx: r.ReleaseTx, CancelTx: r.CancelTx, DuffelOfferID: r.OfferID,
 	}
 	if r.QuoteID != nil {
 		v.QuoteID = *r.QuoteID

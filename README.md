@@ -63,13 +63,14 @@ Local dev database: `task db:up`, then `ERRAND_DATABASE_URL=postgres://errand:er
 
 ### Merchant service
 
-`cmd/aevumair` (`merchants/aevumair`) is a fictional flight merchant. `task air:serve` runs **Aevum Air** on `:8090`; `task air:shady` runs **ShadyFly** from the same binary (`:8091`, 15% markdown, key from `SHADY_MERCHANT_PK`). It searches the Duffel sandbox (test mode only), signs carts for a buyer's vault, watches the Escrow for paid carts, books the flight, calls `markFulfilled(orderKey, keccak256(bookingReference))`, and releases the funds after the dispute window. A booking failure cancels the escrow order (the buyer is refunded). Both merchants share the Errand database (all `air_*` rows are keyed by merchant address; one process per merchant key). Flight times in carts are the local time at the airport, labelled `Z`. Only USD offers are sold; price = Duffel total x (1 - markdown), in tUSD8 at `DEMO_USD_RATE`.
+`cmd/aevumair` (`merchants/aevumair`) is a fictional flight merchant. `task air:serve` runs **Aevum Air** on `:8090`; `task air:shady` runs **ShadyFly** from the same binary (`:8091`, 15% markdown, key from `SHADY_MERCHANT_PK`). It searches the Duffel sandbox (test mode only), signs carts for a buyer's vault, watches the Escrow for paid carts, books the flight, calls `markFulfilled(orderKey, keccak256(bookingReference))`, and releases the funds after the dispute window. A booking failure cancels the escrow order (the buyer is refunded). Both merchants share the Errand database (all `air_*` rows are keyed by merchant address; one process per merchant key). Flight times in carts are the local time at the airport, labelled `Z`. Only bookable-owner, USD offers are sold; each Duffel offer request books once, so a booking that hits `offer_request_already_booked` or a gone offer re-searches once and books only an identical offer (flight number, departure, price). Price = Duffel total x (1 - markdown), in tUSD8 at `DEMO_USD_RATE`.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `AIR_MERCHANT_PK` | required | merchant key (hex); signs carts and escrow transactions, needs gas; never logged |
 | `DUFFEL_TEST_TOKEN` | required unless fake | Duffel token; must start with `duffel_test_` (live tokens refused); never logged |
 | `AIR_FAKE_DUFFEL` | `0` | `1` = built-in fake catalogue (TPE->NRT, JFK->EWR, next 366 days), logged as FAKE at startup |
+| `AIR_BOOKABLE_OWNERS` | `ZZ` | owner IATA codes sold; in Duffel test mode only Duffel Airways (`ZZ`) can be booked, real airlines fail with `airline_internal`; set but empty = no filter |
 | `AIR_NAME` | `Aevum Air` | brand shown by `GET /air/info` |
 | `AIR_HTTP_ADDR` | `:8090` | listen address |
 | `AIR_DATABASE_URL` | `ERRAND_DATABASE_URL` | Postgres URL (shared migrations) |

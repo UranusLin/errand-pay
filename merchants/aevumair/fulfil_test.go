@@ -122,8 +122,9 @@ func TestUnit_mismatchesAreRefundedWithoutBooking(t *testing.T) {
 
 func TestUnit_cleanBookingFailuresCancel(t *testing.T) {
 	for name, script := range map[string]func(e *unitEnv){
-		"offer expired": func(e *unitEnv) {
-			e.fd.FailNextCreate(&duffel.APIError{Status: 422, Code: "offer_expired", Title: "Offer expired"})
+		"offer gone, no identical offer": func(e *unitEnv) { e.fd.Expire("off_tpe_1") },
+		"validation error": func(e *unitEnv) {
+			e.fd.FailNextCreate(&duffel.APIError{Status: 422, Type: "validation_error", Code: "invalid_phone_number"})
 		},
 		"price changed": func(e *unitEnv) { e.fd.SetPrice("off_tpe_1", "300.00") },
 		"hold also fails": func(e *unitEnv) {
@@ -135,7 +136,7 @@ func TestUnit_cleanBookingFailuresCancel(t *testing.T) {
 			e := newUnit(t)
 			key := e.pay(e.quote("off_tpe_1"))
 			script(e)
-			e.mustPass()
+			e.converge(key, stCancelled)
 			v := e.view(key)
 			if v.State != stCancelled || v.Failure == "" {
 				t.Fatalf("view: %+v", v)
@@ -517,7 +518,7 @@ func TestUnit_crashAfterFulfilThenDisputeIsNotStuck(t *testing.T) {
 func TestUnit_crashAfterCancelMinedIsNotResent(t *testing.T) {
 	e := newUnit(t)
 	key := e.pay(e.quote("off_tpe_1"))
-	e.fd.FailNextCreate(&duffel.APIError{Status: 422, Code: "offer_expired"})
+	e.fd.FailNextCreate(&duffel.APIError{Status: 422, Type: "validation_error", Code: "invalid_phone_number"})
 	e.crashAt(fpCancelSent)
 	if err := e.pass(); !errors.Is(err, errCrash) {
 		t.Fatalf("pass: %v", err)
@@ -580,5 +581,161 @@ func TestUnit_giveUpAfterRateLimitIsCancelledNotStuck(t *testing.T) {
 	}
 	if v := e.view(key); v.State != stCancelled || e.fd.CreateCalls() != 1 || e.w.status(key) != EscrowRefunded {
 		t.Fatalf("view %+v calls %d", v, e.fd.CreateCalls())
+	}
+}
+
+// ---- live Duffel behaviour: one order per offer request, airline errors ----
+
+// airlineErr is what the client returns for 502 airline_internal on the
+// order POST: ambiguous, wrapping the *APIError (IsAirlineError informational).
+func airlineErr() error {
+	return &duffel.AmbiguousOrderError{Reason: "HTTP 502", Err: &duffel.APIError{Status: 502, Type: "airline_error", Code: duffel.CodeAirlineInternal}}
+}
+
+// ourOrders asserts exactly one live (not cancelled) Duffel order for key.
+func (e *unitEnv) ourOrders(key common.Hash) []duffel.Order {
+	var live []duffel.Order
+	for _, o := range e.fd.OrdersByIdempotencyKey(idempotencyKey(key)) {
+		if !o.Cancelled() {
+			live = append(live, o)
+		}
+	}
+	return live
+}
+
+func alreadyBookedErr() error {
+	return &duffel.APIError{Status: 422, Type: "validation_error", Code: duffel.CodeAlreadyBooked}
+}
+
+func TestUnit_offerGoneRebooksIdenticalOffer(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.fd.FailNextCreate(&duffel.APIError{Status: 422, Type: "invalid_state_error", Code: "offer_expired"})
+	e.converge(key, stFulfilled)
+	v := e.view(key)
+	if !strings.HasPrefix(v.DuffelOfferID, "off_tpe_1.s") || len(e.liveOrders()) != 1 {
+		t.Fatalf("view %+v orders %d", v, len(e.liveOrders()))
+	}
+	if c := e.fd.Calls(); c[len(c)-1].OfferID != v.DuffelOfferID || c[len(c)-1].TotalAmount != "268.00" {
+		t.Fatalf("booked call %+v", c[len(c)-1])
+	}
+}
+
+func TestUnit_rebookRequiresIdenticalPrice(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.fd.FailNextCreate(alreadyBookedErr())
+	e.fd.SetPrice("off_tpe_1", "250.00") // the fresh search is cheaper: not identical
+	e.converge(key, stCancelled)
+	if len(e.fd.Orders()) != 0 || e.w.status(key) != EscrowRefunded || !strings.Contains(e.view(key).Failure, "identical") {
+		t.Fatalf("view %+v", e.view(key))
+	}
+}
+
+// Two quotes from the same Duffel offer request: the second booking gets
+// offer_request_already_booked, finds no order of its own, re-searches and
+// books an identical fresh offer. One order per escrow order.
+func TestUnit_secondQuoteOfSameOfferRequestRebooks(t *testing.T) {
+	e := newUnit(t)
+	k1 := e.pay(e.quote("off_tpe_1"))
+	k2 := e.pay(e.quote("off_tpe_1"))
+	e.converge(k1, stFulfilled)
+	e.converge(k2, stFulfilled)
+	v1, v2 := e.view(k1), e.view(k2)
+	if len(e.liveOrders()) != 2 || v1.DuffelOfferID == v2.DuffelOfferID || v1.BookingReference == v2.BookingReference {
+		t.Fatalf("v1 %+v v2 %+v orders %d", v1, v2, len(e.liveOrders()))
+	}
+}
+
+func TestUnit_alreadyBookedByOurOwnOrderIsAdopted(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.fd.FailNextCreateAfterCommitWith(alreadyBookedErr())
+	e.converge(key, stFulfilled)
+	if v := e.view(key); len(e.ourOrders(key)) != 1 || e.w.sendCount("cancel") != 0 || len(e.fd.Orders()) != 1 || v.DuffelOfferID != "off_tpe_1" || e.fd.CreateCalls() != 1 {
+		t.Fatalf("view %+v orders %d calls %d", v, len(e.fd.Orders()), e.fd.CreateCalls())
+	}
+}
+
+func TestUnit_airlineErrorWithoutOrderCancelsAfterLookup(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.fd.FailNextCreate(airlineErr())
+	e.mustPass()
+	if e.state(key) != stBooking { // not straight to cancelling: one lookup decides
+		t.Fatalf("state %s", e.state(key))
+	}
+	e.afterDelay()
+	e.mustPass()
+	if v := e.view(key); v.State != stCancelled || e.fd.CreateCalls() != 1 || e.w.status(key) != EscrowRefunded {
+		t.Fatalf("view %+v calls %d", v, e.fd.CreateCalls())
+	}
+}
+
+func TestUnit_airlineErrorWithCommittedOrderIsAdopted(t *testing.T) {
+	for name, err := range map[string]error{
+		"ambiguous 502": airlineErr(),
+		"plain 502":     &duffel.APIError{Status: 502, Type: "airline_error", Code: duffel.CodeAirlineInternal},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newUnit(t)
+			key := e.pay(e.quote("off_tpe_1"))
+			e.fd.FailNextCreateAfterCommitWith(err)
+			_ = e.pass()
+			e.afterDelay()
+			e.mustPass()
+			if v := e.view(key); v.State != stFulfilled || len(e.ourOrders(key)) != 1 || e.fd.CreateCalls() != 1 || e.w.sendCount("cancel") != 0 {
+				t.Fatalf("view %+v orders %d", v, len(e.fd.Orders()))
+			}
+		})
+	}
+}
+
+// Residual, documented: a committed order hidden behind a clean 4xx (which
+// contradicts Duffel's API semantics) is treated as not created: the buyer is
+// refunded and the order is left for manual reconciliation.
+func TestUnit_committedOrderBehindClean4xxIsTheDocumentedResidual(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.fd.FailNextCreateAfterCommitWith(&duffel.APIError{Status: 422, Type: "validation_error", Code: "invalid_phone_number"})
+	e.mustPass()
+	if v := e.view(key); v.State != stCancelled || len(e.ourOrders(key)) != 1 {
+		t.Fatalf("view %+v", v)
+	}
+}
+
+func TestUnit_airlineErrorInconclusiveEndsStuck(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.fd.FailNextCreate(airlineErr())
+	e.mustPass()
+	e.fd.SetFindInconclusive(true)
+	for i := 0; i < 25; i++ {
+		e.clk.Advance(time.Minute)
+		_ = e.pass()
+	}
+	if v := e.view(key); v.State != stStuck || e.fd.CreateCalls() != 1 || e.w.status(key) != EscrowRefunded {
+		t.Fatalf("view %+v calls %d", v, e.fd.CreateCalls())
+	}
+}
+
+// A found order that was cancelled is not adopted.
+func TestUnit_foundCancelledOrderIsNotAdopted(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.crashAt(fpOrderCreated)
+	_ = e.pass()
+	ords := e.fd.Orders()
+	if len(ords) != 1 {
+		t.Fatalf("orders %d", len(ords))
+	}
+	if err := e.fd.CancelOrder(e.ctx, ords[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	e.restart()
+	e.converge(key, stFulfilled)
+	live := e.liveOrders()
+	if len(live) != 1 || live[0].ID == ords[0].ID || e.view(key).BookingReference != live[0].BookingReference {
+		t.Fatalf("live %+v view %+v", live, e.view(key))
 	}
 }

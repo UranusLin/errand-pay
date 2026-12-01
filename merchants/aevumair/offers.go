@@ -155,19 +155,35 @@ func viewOf(item commerce.FlightItem, expires time.Time) (OfferView, *big.Int, e
 	return v, amount, nil
 }
 
+// Skipped counts search offers not sold, by reason.
+type Skipped struct {
+	NotBookable int `json:"notBookable"` // owner not in AIR_BOOKABLE_OWNERS (in test mode only ZZ books)
+	Invalid     int `json:"invalid"`     // not expressible as a valid FlightItem
+	NonUSD      int `json:"nonUsd"`      // priced in another currency (no FX in the demo)
+}
+
 // mapOffers turns Duffel offers into at most 10 views, cheapest first. Offers
-// that cannot be expressed as a valid item are counted in skipped; valid ones
-// that do not satisfy the search constraints (stops, cabin, adults) are dropped.
-func mapOffers(offers []duffel.Offer, c commerce.Constraints, rate, markdown string) (views []OfferView, skipped int) {
+// of non-bookable owners, in other currencies or not expressible as a valid
+// item are counted in skipped; valid ones that do not satisfy the search
+// constraints (stops, cabin, adults) are dropped.
+func mapOffers(offers []duffel.Offer, c commerce.Constraints, rate, markdown string, bookable func(string) bool) (views []OfferView, skipped Skipped) {
 	type ranked struct {
 		v      OfferView
 		amount *big.Int
 	}
 	var rs []ranked
 	for _, o := range offers {
+		if !bookable(o.OwnerIATA) {
+			skipped.NotBookable++
+			continue
+		}
+		if o.Currency != "USD" {
+			skipped.NonUSD++
+			continue
+		}
 		item, err := offerToItem(o, rate, markdown)
 		if err != nil {
-			skipped++
+			skipped.Invalid++
 			continue
 		}
 		if item.Satisfies(c) != nil {
@@ -175,7 +191,7 @@ func mapOffers(offers []duffel.Offer, c commerce.Constraints, rate, markdown str
 		}
 		v, amt, err := viewOf(item, o.ExpiresAt)
 		if err != nil {
-			skipped++
+			skipped.Invalid++
 			continue
 		}
 		rs = append(rs, ranked{v, amt})
