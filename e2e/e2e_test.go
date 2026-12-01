@@ -37,6 +37,7 @@ import (
 	"github.com/UranusLin/errand-pay/core/eip712"
 	"github.com/UranusLin/errand-pay/core/indexer"
 	"github.com/UranusLin/errand-pay/core/relayer"
+	"github.com/UranusLin/errand-pay/core/store"
 	"github.com/UranusLin/errand-pay/core/store/storetest"
 	"github.com/UranusLin/errand-pay/core/vaultops"
 )
@@ -55,6 +56,7 @@ const (
 type fixture struct {
 	parent *testing.T // the top-level test: owns long-lived resources (SSE readers)
 	deps   api.Deps
+	st     *store.Store
 	cfg    config.Config
 	rpcURL string
 	raw    rawRPC
@@ -134,6 +136,17 @@ func (f *fixture) startServer(t *testing.T, mut func(*config.Config)) string {
 // child goroutine and abort the whole binary instead of failing one subtest.
 func (f *fixture) bind(t *testing.T) {
 	f.owner1.t, f.attacker.t = t, t
+}
+
+// sub runs a nested subtest with the clients bound to it and rebinds them to
+// the enclosing test afterwards, so none is left pointing at a finished t.
+func (f *fixture) sub(t *testing.T, name string, fn func(*testing.T)) {
+	t.Helper()
+	t.Run(name, func(st *testing.T) {
+		f.bind(st)
+		fn(st)
+	})
+	f.bind(t)
 }
 
 // openSSE opens a stream for c; the reader is closed when the whole test ends.
@@ -273,6 +286,7 @@ func TestE2E(t *testing.T) {
 		}()
 	}
 	f.cfg = cfg
+	f.st = st
 	f.deps = api.Deps{
 		RelayerAddress: rl.Address(), Vaults: vaultops.New(f.c, rl), Store: st,
 		Chain: api.ChainReader{C: f.c}, Events: ix, Logger: logger,
@@ -306,7 +320,7 @@ func TestE2E(t *testing.T) {
 		{"11_sse_starts_live_without_history", []string{"04_owner_ops"}, f.testSSEStartsLive},
 		{"12_healthz", []string{"02_create_vault"}, f.testHealthz},
 		{"13_owner_rate_limit", []string{"02_create_vault"}, f.testOwnerRateLimit},
-		{"14_daily_caps", []string{"02_create_vault"}, f.testDailyCaps},
+		{"14_daily_caps", []string{"04_owner_ops"}, f.testDailyCaps},
 	}
 	for _, s := range steps {
 		t.Run(s.name, func(t *testing.T) {
@@ -893,8 +907,7 @@ func (f *fixture) testBlocked(t *testing.T) {
 	escBefore := f.escrowBalance(t)
 	nonceBefore := f.relayerNonce(t)
 
-	t.Run("non_allowlisted_merchant", func(t *testing.T) {
-		f.bind(t)
+	f.sub(t, "non_allowlisted_merchant", func(t *testing.T) {
 		cart := f.newCart(t, f.merchant2, 1e6)
 		r := f.payCart(t, cart, f.merchant2Key, f.sessKey)
 		var p problemResp
@@ -914,8 +927,7 @@ func (f *fixture) testBlocked(t *testing.T) {
 			}
 		}
 	})
-	t.Run("wrong_session_key", func(t *testing.T) {
-		f.bind(t)
+	f.sub(t, "wrong_session_key", func(t *testing.T) {
 		cart := f.newCart(t, f.merchant, 1e6)
 		r := f.payCart(t, cart, f.merchantKey, f.attackerKey) // session signature from the wrong key
 		var p problemResp
@@ -924,16 +936,14 @@ func (f *fixture) testBlocked(t *testing.T) {
 			t.Fatalf("payCart signed by wrong session key: %s, want 403 ErrBadSigner (urn:errand:problem:bad-signer)", r)
 		}
 	})
-	t.Run("unrecoverable_signature", func(t *testing.T) {
-		f.bind(t)
+	f.sub(t, "unrecoverable_signature", func(t *testing.T) {
 		cart := f.newCart(t, f.merchant, 1e6)
 		r := f.payCart(t, cart, f.merchantKey, f.sessKey, func(b map[string]any) { b["signature"] = hexSig(make([]byte, 65)) })
 		if r.Status != 400 {
 			t.Fatalf("payCart with an unrecoverable signature: %s, want 400", r)
 		}
 	})
-	t.Run("nothing_relayed", func(t *testing.T) {
-		f.bind(t)
+	f.sub(t, "nothing_relayed", func(t *testing.T) {
 		if got := f.relayerNonce(t); got != nonceBefore {
 			t.Fatalf("relayer account nonce moved %d -> %d: a blocked op was relayed", nonceBefore, got)
 		}
@@ -1226,14 +1236,62 @@ func (f *fixture) testHealthz(t *testing.T) {
 
 // ---------------------------------------------------------------- limits
 
+// signPrepared signs a prepare response for vault with key and returns the relay body.
+func signPrepared(t *testing.T, vault common.Address, key *ecdsa.PrivateKey, p prepareResp) []byte {
+	t.Helper()
+	data, err := hexutil.Decode(p.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce, _ := new(big.Int).SetString(p.Nonce, 10)
+	var deadline uint64
+	if _, err := fmt.Sscanf(p.Deadline, "%d", &deadline); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := eip712.OwnerOpDigest(eip712.VaultDomain(chaintest.ChainID, vault), data, nonce, deadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := eip712.Sign(digest, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]string{"data": p.Data, "nonce": p.Nonce, "deadline": p.Deadline, "signature": hexSig(sig)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func prepareRaw(t *testing.T, c *apiClient, op string, params any) prepareResp {
+	t.Helper()
+	r := c.post("/v1/vault/ops/prepare", map[string]any{"op": op, "params": params}, nil)
+	if r.Status != 200 {
+		t.Fatalf("prepare %s: %s", op, r)
+	}
+	var p prepareResp
+	r.decode(t, &p)
+	return p
+}
+
+const (
+	ownerLimitDetail = "too many requests for this owner; slow down"
+	rateLimitedType  = "urn:errand:problem:rate-limited"
+)
+
 // testOwnerRateLimit: owner POSTs that reach the relayer are limited per owner
-// (20/min shared by POST /v1/vault and POST /v1/vault/ops). A dedicated third
-// owner keeps the other subtests unaffected.
+// (bucket of 20, refill 1 per 3 s, shared by POST /v1/vault and POST
+// /v1/vault/ops). It runs on a dedicated server (fresh per-IP and per-owner
+// buckets) with a dedicated owner, so other subtests cannot interfere.
 func (f *fixture) testOwnerRateLimit(t *testing.T) {
+	base := f.startServer(t, nil)
 	key := newKey(t)
-	c := newAPIClient(t, f.base)
+	c := newAPIClient(t, base)
 	c.login(key, chaintest.ChainID)
+	consumed := 0 // owner-bucket tokens spent deliberately so far
+
 	r := c.post("/v1/vault", "{}", nil)
+	consumed++
 	var cv struct {
 		Vault string
 		Tx    *txResp
@@ -1245,28 +1303,10 @@ func (f *fixture) testOwnerRateLimit(t *testing.T) {
 	c.waitTx(cv.Tx.ID)
 	vault := common.HexToAddress(cv.Vault)
 
-	pr := c.post("/v1/vault/ops/prepare", map[string]any{"op": "setPaused", "params": map[string]any{"paused": false}}, nil)
-	if pr.Status != 200 {
-		t.Fatalf("prepare: %s", pr)
-	}
-	var p prepareResp
-	pr.decode(t, &p)
-	data, _ := hexutil.Decode(p.Data)
-	nonce, _ := new(big.Int).SetString(p.Nonce, 10)
-	var deadline uint64
-	_, _ = fmt.Sscanf(p.Deadline, "%d", &deadline)
-	digest, err := eip712.OwnerOpDigest(eip712.VaultDomain(chaintest.ChainID, vault), data, nonce, deadline)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sig, err := eip712.Sign(digest, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := json.Marshal(map[string]string{"data": p.Data, "nonce": p.Nonce, "deadline": p.Deadline, "signature": hexSig(sig)})
-
-	// first post executes; wait for it so every later replay is rejected as NonceUsed by simulation
-	first := c.post("/v1/vault/ops", body, map[string]string{"Idempotency-Key": "rl-0"})
+	// the first relay executes; every later replay of it is rejected by simulation (NonceUsed)
+	bodyA := signPrepared(t, vault, key, prepareRaw(t, c, "setPaused", map[string]any{"paused": false}))
+	first := c.post("/v1/vault/ops", bodyA, map[string]string{"Idempotency-Key": "rl-0"})
+	consumed++
 	if first.Status != 200 {
 		t.Fatalf("first relay: %s", first)
 	}
@@ -1274,77 +1314,149 @@ func (f *fixture) testOwnerRateLimit(t *testing.T) {
 	first.decode(t, &tx)
 	c.waitTx(tx.ID)
 
-	nonceBefore := f.relayerNonce(t)
-	var statuses []int
-	var limited resp
-	for i := 1; i <= 25; i++ {
-		r := c.post("/v1/vault/ops", body, map[string]string{"Idempotency-Key": fmt.Sprintf("rl-%d", i)})
-		statuses = append(statuses, r.Status)
-		if r.Status == 429 && limited.Status == 0 {
-			limited = r
-		}
-	}
-	n429, firstLimited := 0, -1
-	for i, st := range statuses {
-		if st == 429 {
-			n429++
-			if firstLimited < 0 {
-				firstLimited = i
+	start := time.Now()
+	firstIdx, n429 := -1, 0
+	var elapsedAtFirst time.Duration
+	for i := 0; i < 25; i++ {
+		r := c.post("/v1/vault/ops", bodyA, map[string]string{"Idempotency-Key": fmt.Sprintf("rl-%d", i+1)})
+		var p problemResp
+		_ = json.Unmarshal(r.Body, &p)
+		if r.Status == 429 {
+			if firstIdx < 0 {
+				firstIdx, elapsedAtFirst = i, time.Since(start)
 			}
-		} else if firstLimited >= 0 {
-			t.Fatalf("non-429 (%d) after the limit was hit at attempt %d: %v", st, firstLimited+1, statuses)
+			n429++
+			if p.Type != rateLimitedType || p.Detail != ownerLimitDetail || r.Header.Get("Retry-After") == "" {
+				t.Fatalf("attempt %d: 429 is not the OWNER limit with Retry-After: %s (Retry-After %q)", i, r, r.Header.Get("Retry-After"))
+			}
+			continue
+		}
+		if firstIdx >= 0 {
+			t.Fatalf("attempt %d: %d after the limit was hit at attempt %d", i, r.Status, firstIdx)
+		}
+		if r.Status != 422 || p.ErrorName != "NonceUsed" {
+			t.Fatalf("attempt %d (before the limit): %s, want 422 NonceUsed", i, r)
 		}
 	}
-	// 20 charges per minute: createVault + first relay + at most 18 more
-	if n429 < 5 || firstLimited < 15 || firstLimited > 18 {
-		t.Fatalf("limiter behaviour unexpected: first 429 at attempt %d, %d x 429 of 25: %v", firstLimited+1, n429, statuses)
+	// first 429 after (20 - consumed) free attempts, plus at most one refill per 3 s elapsed
+	lo := 20 - consumed
+	hi := lo + int((elapsedAtFirst+3*time.Second-1)/(3*time.Second))
+	if firstIdx < lo || firstIdx > hi || n429 != 25-firstIdx {
+		t.Fatalf("first 429 at attempt %d (%d x 429), want in [%d, %d] after %s", firstIdx, n429, lo, hi, elapsedAtFirst)
+	}
+
+	// A valid, freshly signed op over the limit is refused and NOT relayed; once a token refills the same op relays and mines.
+	bodyB := signPrepared(t, vault, key, prepareRaw(t, c, "setPaused", map[string]any{"paused": false})) // prepare has its own bucket
+	nonceBefore := f.relayerNonce(t)
+	// the bucket may have refilled one token since the loop; a valid op is the only thing that can use it
+	eventuallyPost := func() resp { return c.post("/v1/vault/ops", bodyB, map[string]string{"Idempotency-Key": "rl-fresh"}) }
+	limited := eventuallyPost()
+	if limited.Status == 200 {
+		// a refilled token let it through (slow run): exhaust again with a second fresh op below
+		var tx txResp
+		limited.decode(t, &tx)
+		c.waitTx(tx.ID)
+		bodyB = signPrepared(t, vault, key, prepareRaw(t, c, "setPaused", map[string]any{"paused": false}))
+		nonceBefore = f.relayerNonce(t)
+		limited = eventuallyPost()
 	}
 	var pb problemResp
 	_ = json.Unmarshal(limited.Body, &pb)
-	if ra := limited.Header.Get("Retry-After"); ra == "" || pb.Type != "urn:errand:problem:rate-limited" {
-		t.Fatalf("429 = %s (Retry-After %q), want type rate-limited with Retry-After", limited, ra)
+	if limited.Status != 429 || pb.Detail != ownerLimitDetail {
+		t.Fatalf("fresh valid op over the owner limit: %s, want 429 owner limit", limited)
 	}
 	if got := f.relayerNonce(t); got != nonceBefore {
-		t.Fatalf("relayer nonce moved %d -> %d: replays/limited requests were relayed", nonceBefore, got)
+		t.Fatalf("relayer nonce moved %d -> %d for a rate-limited valid op", nonceBefore, got)
+	}
+	var out resp
+	eventually(t, 20*time.Second, "limit recovers and the same signed op relays", func() bool {
+		out = eventuallyPost()
+		return out.Status != 429
+	})
+	if out.Status != 200 {
+		t.Fatalf("op after the limit recovered: %s, want 200", out)
+	}
+	var tx2 txResp
+	out.decode(t, &tx2)
+	c.waitTx(tx2.ID)
+	if got := f.relayerNonce(t); got != nonceBefore+1 {
+		t.Fatalf("relayer nonce = %d after the recovered op, want %d", got, nonceBefore+1)
 	}
 	// other owners are unaffected
 	if r := f.owner1.get("/v1/vault"); r.Status != 200 {
-		t.Fatalf("owner1 affected by owner3's limit: %s", r)
+		t.Fatalf("owner1 affected by another owner's limit: %s", r)
 	}
 }
 
-// testDailyCaps: the caps come from api.Deps.Config, so extra servers over the
-// same real dependencies with tiny caps exercise them. Rows already in
-// relay_txs from earlier subtests count toward the cap.
+// testDailyCaps proves the cap boundary. The caps are api.Deps.Config fields, so
+// extra servers over the same real dependencies are started with a cap one
+// above the current database count: the first request is accepted and mines,
+// the next is refused with 429 and nothing is relayed.
 func (f *fixture) testDailyCaps(t *testing.T) {
-	nonceBefore := f.relayerNonce(t)
-	t.Run("vault_cap", func(t *testing.T) {
-		base := f.startServer(t, func(c *config.Config) { c.MaxVaultsPerDay = 1 })
-		key := newKey(t)
-		c := newAPIClient(t, base)
-		c.login(key, chaintest.ChainID)
-		r := c.post("/v1/vault", "{}", nil)
+	ctx := context.Background()
+	count := func(kind string) int {
+		n, err := f.st.CountRelayTxs(ctx, time.Now().Add(-24*time.Hour), kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	f.sub(t, "vault_cap", func(t *testing.T) {
+		base := f.startServer(t, func(c *config.Config) { c.MaxVaultsPerDay = uint64(count("createVault") + 1) })
+		okKey, capKey := newKey(t), newKey(t)
+		a, b := newAPIClient(t, base), newAPIClient(t, base)
+		a.login(okKey, chaintest.ChainID)
+		b.login(capKey, chaintest.ChainID)
+
+		r := a.post("/v1/vault", "{}", nil)
+		var cv struct{ Tx *txResp }
+		r.decode(t, &cv)
+		if r.Status != 200 || cv.Tx == nil {
+			t.Fatalf("first vault under the cap: %s", r)
+		}
+		a.waitTx(cv.Tx.ID)
+		if _, deployed, err := f.c.VaultOf(ctx, addrOf(okKey)); err != nil || !deployed {
+			t.Fatalf("first vault not deployed (deployed=%v err=%v)", deployed, err)
+		}
+
+		nonceBefore := f.relayerNonce(t)
+		r = b.post("/v1/vault", "{}", nil)
 		var p problemResp
 		_ = json.Unmarshal(r.Body, &p)
 		if r.Status != 429 || p.Type != "urn:errand:problem:daily-vault-cap" || r.Header.Get("Retry-After") == "" {
-			t.Fatalf("POST /v1/vault over the daily vault cap: %s, want 429 daily-vault-cap with Retry-After", r)
+			t.Fatalf("second vault over the cap: %s, want 429 daily-vault-cap with Retry-After", r)
 		}
-		if _, deployed, err := f.c.VaultOf(context.Background(), addrOf(key)); err != nil || deployed {
+		if _, deployed, err := f.c.VaultOf(ctx, addrOf(capKey)); err != nil || deployed {
 			t.Fatalf("vault deployed despite the cap (deployed=%v err=%v)", deployed, err)
 		}
-	})
-	t.Run("relay_cap", func(t *testing.T) {
-		base := f.startServer(t, func(c *config.Config) { c.MaxRelaysPerDay = 1 })
-		c := newAPIClient(t, base)
-		c.login(f.ownerKey, chaintest.ChainID)
-		r := c.post("/v1/vault/ops", f.relayBody["setPayee"], map[string]string{"Idempotency-Key": "cap-relay"})
-		var p problemResp
-		_ = json.Unmarshal(r.Body, &p)
-		if r.Status != 429 || p.Type != "urn:errand:problem:daily-relay-cap" {
-			t.Fatalf("POST /v1/vault/ops over the daily relay cap: %s, want 429 daily-relay-cap", r)
+		if got := f.relayerNonce(t); got != nonceBefore {
+			t.Fatalf("relayer nonce moved %d -> %d while capped", nonceBefore, got)
 		}
 	})
-	if got := f.relayerNonce(t); got != nonceBefore {
-		t.Fatalf("relayer nonce moved %d -> %d while capped", nonceBefore, got)
-	}
+	f.sub(t, "relay_cap", func(t *testing.T) {
+		base := f.startServer(t, func(c *config.Config) { c.MaxRelaysPerDay = uint64(count("") + 1) })
+		c := newAPIClient(t, base)
+		c.login(f.ownerKey, chaintest.ChainID)
+
+		p1 := f.prepareOp(t, c, "setPaused", map[string]any{"paused": false})
+		r, _, _ := f.relayOp(t, c, f.ownerKey, p1, "cap-relay-1")
+		var tx txResp
+		r.decode(t, &tx)
+		if r.Status != 200 {
+			t.Fatalf("first relay under the cap: %s", r)
+		}
+		c.waitTx(tx.ID)
+
+		nonceBefore := f.relayerNonce(t)
+		p2 := f.prepareOp(t, c, "setPaused", map[string]any{"paused": false})
+		r, _, _ = f.relayOp(t, c, f.ownerKey, p2, "cap-relay-2")
+		var pb problemResp
+		_ = json.Unmarshal(r.Body, &pb)
+		if r.Status != 429 || pb.Type != "urn:errand:problem:daily-relay-cap" || r.Header.Get("Retry-After") == "" {
+			t.Fatalf("second relay over the cap: %s, want 429 daily-relay-cap with Retry-After", r)
+		}
+		if got := f.relayerNonce(t); got != nonceBefore {
+			t.Fatalf("relayer nonce moved %d -> %d while capped", nonceBefore, got)
+		}
+	})
 }
