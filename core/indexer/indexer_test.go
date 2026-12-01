@@ -1,0 +1,577 @@
+package indexer
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"errors"
+	"fmt"
+	"math/big"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/accounts/abi/bind"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/UranusLin/errand-pay/core/chain"
+	"github.com/UranusLin/errand-pay/core/chain/bindings"
+	"github.com/UranusLin/errand-pay/core/chain/bindings/testbind"
+	"github.com/UranusLin/errand-pay/core/chain/chaintest"
+	"github.com/UranusLin/errand-pay/core/config"
+	"github.com/UranusLin/errand-pay/core/eip712"
+	"github.com/UranusLin/errand-pay/core/store"
+	"github.com/UranusLin/errand-pay/core/store/storetest"
+)
+
+// Anvil's public dev keys #1 and #2 (no real funds; see chaintest).
+const (
+	ownerKeyHex    = "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
+	merchantKeyHex = "5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a"
+)
+
+func usdc(n int64) *big.Int { return new(big.Int).Mul(big.NewInt(n), big.NewInt(1_000_000)) }
+
+type env struct {
+	t        *testing.T
+	ctx      context.Context
+	c        *chain.Client
+	st       *store.Store
+	idx      *Indexer
+	deployer *ecdsa.PrivateKey
+	ownerK   *ecdsa.PrivateKey
+	merchK   *ecdsa.PrivateKey
+	sessK    *ecdsa.PrivateKey
+	owner    common.Address
+	merchant common.Address
+	vaultB   *bindings.AgentVault
+	vault    common.Address
+	nonce    int64
+}
+
+func newEnv(t *testing.T, opts Options) *env {
+	t.Helper()
+	rpc, key := chaintest.StartAnvil(t)
+	st := storetest.New(t)
+	dep := chaintest.DeployAll(t, rpc, key)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	t.Cleanup(cancel)
+	c, err := chain.Dial(ctx, config.Config{RPCURL: rpc, ChainID: 44005, DeploymentsPath: chaintest.WriteDeployments(t, dep)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Eth.Close)
+
+	must := func(k *ecdsa.PrivateKey, err error) *ecdsa.PrivateKey {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	e := &env{
+		t: t, ctx: ctx, c: c, st: st, deployer: key,
+		ownerK: must(crypto.HexToECDSA(ownerKeyHex)),
+		merchK: must(crypto.HexToECDSA(merchantKeyHex)),
+		sessK:  must(crypto.GenerateKey()),
+	}
+	e.owner = crypto.PubkeyToAddress(e.ownerK.PublicKey)
+	e.merchant = crypto.PubkeyToAddress(e.merchK.PublicKey)
+	e.idx = New(c, st, opts)
+	return e
+}
+
+func (e *env) mine(tx *types.Transaction, err error) {
+	e.t.Helper()
+	if err != nil {
+		if rev := chain.DecodeRevert(revertData(err)); rev.Name != "" {
+			e.t.Fatalf("tx failed: %v (revert %s %v)", err, rev.Name, rev.Args)
+		}
+		e.t.Fatalf("tx failed: %v", err)
+	}
+	r, err := bind.WaitMined(e.ctx, e.c.Eth, tx)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if r.Status != types.ReceiptStatusSuccessful {
+		e.t.Fatalf("tx %s reverted on chain", tx.Hash())
+	}
+}
+
+func revertData(err error) []byte {
+	var de interface{ ErrorData() any }
+	if errors.As(err, &de) {
+		if s, ok := de.ErrorData().(string); ok {
+			return common.FromHex(s)
+		}
+	}
+	return nil
+}
+
+func (e *env) auth(k *ecdsa.PrivateKey) *bind.TransactOpts {
+	a := chaintest.Auth(e.t, k)
+	a.Context = e.ctx
+	return a
+}
+
+func (e *env) createVault() {
+	e.t.Helper()
+	e.mine(e.c.Vaults.CreateVault(e.auth(e.deployer), e.owner))
+	addr, deployed, err := e.c.VaultOf(e.ctx, e.owner)
+	if err != nil || !deployed {
+		e.t.Fatalf("vault not deployed: %v", err)
+	}
+	e.vault = addr
+	e.vaultB, err = e.c.Vault(addr)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *env) mint(n int64) {
+	e.t.Helper()
+	tok, err := testbind.NewMockTUSD8(e.c.Dep.Token, e.c.Eth)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.mine(tok.Mint(e.auth(e.deployer), e.vault, usdc(n)))
+}
+
+func (e *env) setRules(daily, threshold int64, paused bool) {
+	e.t.Helper()
+	e.mine(e.vaultB.SetRules(e.auth(e.ownerK), bindings.VaultTypesRules{
+		DailyLimit: usdc(daily), AutoApproveThreshold: usdc(threshold), Paused: paused,
+	}))
+}
+
+func (e *env) latestTime() uint64 {
+	e.t.Helper()
+	h, err := e.c.Eth.HeaderByNumber(e.ctx, nil)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return h.Time
+}
+
+func (e *env) createTask(taskID common.Hash, budget, hot, maxPer int64) (bindings.VaultTypesIntent, common.Hash) {
+	e.t.Helper()
+	intent := bindings.VaultTypesIntent{
+		TaskId: taskID, SessionKey: crypto.PubkeyToAddress(e.sessK.PublicKey),
+		Budget: usdc(budget), HotAllowance: usdc(hot), Expiry: e.latestTime() + 3600,
+		Merchants: []common.Address{e.merchant}, MaxPerPurchase: usdc(maxPer),
+	}
+	e.mine(e.vaultB.CreateTask(e.auth(e.ownerK), intent))
+	ih, err := e.vaultB.IntentHashOf(&bind.CallOpts{Context: e.ctx}, intent)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return intent, ih
+}
+
+func (e *env) session(taskID, action common.Hash) bindings.AgentVaultSessionAuth {
+	e.t.Helper()
+	e.nonce++
+	deadline := e.latestTime() + 3600
+	d, err := eip712.SessionOpDigest(eip712.VaultDomain(chaintest.ChainID, e.vault), taskID, action, big.NewInt(e.nonce), deadline)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	sig, err := eip712.Sign(d, e.sessK)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return bindings.AgentVaultSessionAuth{TaskId: taskID, Nonce: big.NewInt(e.nonce), Deadline: deadline, Signature: sig}
+}
+
+// payCart sends a merchant-signed cart through the vault and returns its orderId.
+func (e *env) payCart(taskID, intentHash common.Hash, amount int64) common.Hash {
+	e.t.Helper()
+	orderID := common.BytesToHash(crypto.Keccak256([]byte(fmt.Sprintf("order-%d", e.nonce+1))))
+	now := e.latestTime()
+	cart := eip712.Cart{
+		TaskID: taskID, IntentHash: intentHash, OrderID: orderID, Merchant: e.merchant,
+		Amount: usdc(amount), ItemsHash: common.Hash{1}, FulfillBy: now + 3600, Expiry: now + 3600,
+	}
+	digest, err := eip712.CartDigest(eip712.VaultDomain(chaintest.ChainID, e.vault), cart)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	merchantSig, err := eip712.Sign(digest, e.merchK)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	a := e.session(taskID, eip712.ActionPayCart(digest))
+	e.mine(e.vaultB.PayCart(e.auth(e.deployer), a, bindings.VaultTypesCart{
+		TaskId: cart.TaskID, IntentHash: cart.IntentHash, OrderId: cart.OrderID, Merchant: cart.Merchant,
+		Amount: cart.Amount, ItemsHash: cart.ItemsHash, FulfillBy: cart.FulfillBy, Expiry: cart.Expiry,
+	}, merchantSig))
+	return orderID
+}
+
+func (e *env) step() {
+	e.t.Helper()
+	if _, err := e.idx.Step(e.ctx); err != nil {
+		e.t.Fatalf("step: %v", err)
+	}
+}
+
+func (e *env) count(table string) int {
+	e.t.Helper()
+	var n int
+	if err := e.st.Pool().QueryRow(e.ctx, "SELECT count(*) FROM "+table).Scan(&n); err != nil {
+		e.t.Fatal(err)
+	}
+	return n
+}
+
+func (e *env) eventNames() []string {
+	e.t.Helper()
+	evs, err := e.st.ListEvents(e.ctx, e.vault, store.EventPos{}, 1000)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	names := make([]string, len(evs))
+	for i, ev := range evs {
+		names[i] = ev.Name
+	}
+	return names
+}
+
+func eq[T comparable](t *testing.T, what string, got, want T) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("%s = %v, want %v", what, got, want)
+	}
+}
+
+func eqBig(t *testing.T, what string, got *big.Int, want *big.Int) {
+	t.Helper()
+	if got == nil || got.Cmp(want) != 0 {
+		t.Fatalf("%s = %v, want %v", what, got, want)
+	}
+}
+
+func TestIndexer_vaultLifecycle(t *testing.T) {
+	e := newEnv(t, Options{Confirmations: 0})
+	e.createVault()
+	e.mint(10_000)
+	e.setRules(1000, 50, false)
+	e.mine(e.vaultB.SetPayee(e.auth(e.ownerK), e.merchant, true))
+	taskID := common.Hash{0xaa, 0x01}
+	_, ih := e.createTask(taskID, 500, 100, 200)
+	orderID1 := e.payCart(taskID, ih, 80) // over the 50 threshold: approval 1
+	orderID2 := e.payCart(taskID, ih, 90) // approval 2
+	e.step()
+
+	// Mid-run checkpoint: both approvals pending, spent reserved.
+	v, err := e.st.VaultByOwner(e.ctx, e.owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, "vault address", v.Address, e.vault)
+	eqBig(t, "daily limit", v.DailyLimit, usdc(1000))
+	eqBig(t, "threshold", v.AutoApproveThreshold, usdc(50))
+	eq(t, "paused", v.Paused, false)
+	tasks, err := e.st.ListTasks(e.ctx, e.vault)
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("tasks %v err %v", tasks, err)
+	}
+	eqBig(t, "spent mid", tasks[0].Spent, usdc(170))
+	apps, err := e.st.ListApprovals(e.ctx, e.vault)
+	if err != nil || len(apps) != 2 {
+		t.Fatalf("approvals %v err %v", apps, err)
+	}
+	eq(t, "approval 1 status", apps[0].Status, uint8(1))
+	eq(t, "approval 2 status", apps[1].Status, uint8(1))
+
+	// Resolve: reject 2, approve 1, fulfil, confirm.
+	e.mine(e.vaultB.Reject(e.auth(e.ownerK), big.NewInt(2)))
+	e.mine(e.vaultB.Approve(e.auth(e.ownerK), big.NewInt(1)))
+	orderKey, err := e.c.Escrow.OrderKeyOf(&bind.CallOpts{Context: e.ctx}, e.vault, orderID1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := common.Hash{0xbe, 0xef}
+	e.mine(e.c.Escrow.MarkFulfilled(e.auth(e.merchK), orderKey, proof))
+	e.step()
+	orders, err := e.st.ListOrders(e.ctx, e.vault)
+	if err != nil || len(orders) != 1 {
+		t.Fatalf("orders %v err %v", orders, err)
+	}
+	eq(t, "order status", orders[0].Status, "fulfilled")
+	e.mine(e.vaultB.ConfirmOrder(e.auth(e.ownerK), orderKey))
+
+	// Channel + close.
+	e.mine(e.vaultB.OpenChannel(e.auth(e.deployer), e.session(taskID, mustAction(t, e, 20)), e.merchant, usdc(20), common.Hash{7}))
+	e.mine(e.vaultB.CloseTask(e.auth(e.ownerK), taskID))
+	e.step()
+
+	apps, _ = e.st.ListApprovals(e.ctx, e.vault)
+	eq(t, "approval 1 status", apps[0].Status, uint8(2))
+	eq(t, "approval 2 status", apps[1].Status, uint8(3))
+	eqBig(t, "approval amount", apps[0].Amount, usdc(80))
+	eq(t, "approval order id", apps[1].OrderID, orderID2)
+
+	orders, _ = e.st.ListOrders(e.ctx, e.vault)
+	eq(t, "order status", orders[0].Status, "released")
+	eq(t, "order key", orders[0].OrderKey, common.Hash(orderKey))
+	eq(t, "order merchant", orders[0].Merchant, e.merchant)
+	eq(t, "order task", orders[0].TaskID, taskID)
+	eqBig(t, "order amount", orders[0].Amount, usdc(80))
+	if orders[0].ProofHash == nil || *orders[0].ProofHash != proof {
+		t.Fatalf("proof hash = %v", orders[0].ProofHash)
+	}
+
+	tasks, _ = e.st.ListTasks(e.ctx, e.vault)
+	eq(t, "task status", tasks[0].Status, "closed")
+	eq(t, "task session key", tasks[0].SessionKey, crypto.PubkeyToAddress(e.sessK.PublicKey))
+	eq(t, "task intent", tasks[0].IntentHash, ih)
+	eqBig(t, "task budget", tasks[0].Budget, usdc(500))
+	eqBig(t, "spent after reject+channel", tasks[0].Spent, usdc(100)) // 80 order + 20 channel
+
+	chs, err := e.st.ListChannels(e.ctx, e.vault)
+	if err != nil || len(chs) != 1 {
+		t.Fatalf("channels %v err %v", chs, err)
+	}
+	eqBig(t, "channel deposit", chs[0].Deposit, usdc(20))
+	eq(t, "channel payee", chs[0].Payee, e.merchant)
+	eq(t, "channel payer", chs[0].Payer, e.vault)
+	if chs[0].TaskID == nil || *chs[0].TaskID != taskID {
+		t.Fatalf("channel task = %v", chs[0].TaskID)
+	}
+	if chs[0].CloseRequestedAt == nil || chs[0].Finalized {
+		t.Fatalf("channel close state = %v finalized %v", chs[0].CloseRequestedAt, chs[0].Finalized)
+	}
+
+	payees, err := e.st.ListPayees(e.ctx, e.vault)
+	if err != nil || len(payees) != 1 || !payees[0].Allowed || payees[0].Payee != e.merchant {
+		t.Fatalf("payees %v err %v", payees, err)
+	}
+
+	want := []string{
+		"RulesUpdated", "VaultCreated", // the vault constructor sets the default rules before the factory event
+		"RulesUpdated", "PayeeSet", "TaskCreated",
+		"ApprovalRequested", "ApprovalRequested",
+		"ApprovalResolved", "ApprovalResolved", "OrderCreated", "CartPaid", "OrderFulfilled", // reject(2), then approve(1)
+		"OrderReleased", "Opened", "ChannelOpened", "TaskClosed", "CloseRequested",
+	}
+	got := e.eventNames()
+	if len(got) != len(want) {
+		t.Fatalf("events = %v\nwant     %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("event[%d] = %s, want %s\nall: %v", i, got[i], want[i], got)
+		}
+	}
+
+	evs, _ := e.st.ListEvents(e.ctx, e.vault, store.EventPos{}, 3)
+	if len(evs) != 3 {
+		t.Fatalf("page size = %d", len(evs))
+	}
+	rest, _ := e.st.ListEvents(e.ctx, e.vault, evs[2].Pos(), 100)
+	if len(rest) != len(want)-3 || rest[0].Name != want[3] {
+		t.Fatalf("pagination: got %d events starting %s", len(rest), rest[0].Name)
+	}
+	if evs[1].Name != "VaultCreated" || len(evs[1].Payload) == 0 {
+		t.Fatalf("first event = %s payload %s", evs[0].Name, evs[0].Payload)
+	}
+
+	cur, ok, err := e.st.IndexCursor(e.ctx)
+	if err != nil || !ok {
+		t.Fatalf("cursor %v %v", ok, err)
+	}
+	head, _ := e.c.Eth.BlockNumber(e.ctx)
+	eq(t, "cursor", uint64(cur), head)
+}
+
+func mustAction(t *testing.T, e *env, deposit int64) common.Hash {
+	t.Helper()
+	h, err := eip712.ActionOpenChannel(e.merchant, usdc(deposit), common.Hash{7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func TestIndexer_idempotentReplay(t *testing.T) {
+	e := newEnv(t, Options{Confirmations: 0})
+	e.createVault()
+	e.setRules(1000, 50, true)
+	e.mine(e.vaultB.SetPayee(e.auth(e.ownerK), e.merchant, true))
+	e.step()
+
+	tables := []string{"events", "vaults", "payees", "tasks", "approvals", "orders", "channels"}
+	before := map[string]int{}
+	for _, tb := range tables {
+		before[tb] = e.count(tb)
+	}
+	if before["events"] == 0 || before["vaults"] != 1 || before["payees"] != 1 {
+		t.Fatalf("unexpected initial counts %v", before)
+	}
+	sub, unsub := e.idx.Subscribe()
+	defer unsub()
+
+	if _, err := e.st.Pool().Exec(e.ctx, `UPDATE cursor SET block = 0`); err != nil {
+		t.Fatal(err)
+	}
+	adv, err := e.idx.Step(e.ctx)
+	if err != nil || !adv {
+		t.Fatalf("replay step adv=%v err=%v", adv, err)
+	}
+	for _, tb := range tables {
+		eq(t, "rows in "+tb, e.count(tb), before[tb])
+	}
+	v, err := e.st.GetVault(e.ctx, e.vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, "paused after replay", v.Paused, true)
+	select {
+	case ev, ok := <-sub:
+		t.Fatalf("replay re-published %v %v", ev.Name, ok)
+	default:
+	}
+}
+
+func TestIndexer_discoversVaultInSameBatch(t *testing.T) {
+	e := newEnv(t, Options{Confirmations: 0})
+	// Nothing is indexed yet: the vault and its first events share one batch.
+	e.createVault()
+	e.mine(e.vaultB.SetPayee(e.auth(e.ownerK), e.merchant, true))
+	e.setRules(500, 10, false)
+	e.step()
+
+	payees, err := e.st.ListPayees(e.ctx, e.vault)
+	if err != nil || len(payees) != 1 {
+		t.Fatalf("payees %v err %v", payees, err)
+	}
+	v, err := e.st.GetVault(e.ctx, e.vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqBig(t, "daily limit", v.DailyLimit, usdc(500))
+	names := e.eventNames()
+	if len(names) != 4 || names[1] != "VaultCreated" || names[2] != "PayeeSet" || names[3] != "RulesUpdated" {
+		t.Fatalf("events = %v", names)
+	}
+}
+
+func TestIndexer_pausedViaSetRules(t *testing.T) {
+	e := newEnv(t, Options{Confirmations: 0})
+	e.createVault()
+	e.setRules(1000, 50, true) // flips paused: RulesUpdated + Paused
+	e.step()
+	v, _ := e.st.GetVault(e.ctx, e.vault)
+	eq(t, "paused after setRules", v.Paused, true)
+
+	e.setRules(2000, 60, true) // no change: RulesUpdated only
+	e.step()
+	v, _ = e.st.GetVault(e.ctx, e.vault)
+	eq(t, "paused still", v.Paused, true)
+	eqBig(t, "daily limit", v.DailyLimit, usdc(2000))
+
+	e.mine(e.vaultB.SetPaused(e.auth(e.ownerK), false)) // always emits Paused
+	e.step()
+	v, _ = e.st.GetVault(e.ctx, e.vault)
+	eq(t, "paused after setPaused", v.Paused, false)
+
+	paused := 0
+	for _, n := range e.eventNames() {
+		if n == "Paused" {
+			paused++
+		}
+	}
+	eq(t, "Paused events", paused, 2)
+}
+
+func TestIndexer_batchHalvesOnLogsError(t *testing.T) {
+	e := newEnv(t, Options{Confirmations: 0, BatchSize: 64})
+	e.createVault()
+	e.setRules(1000, 50, false)
+	e.mine(e.vaultB.SetPayee(e.auth(e.ownerK), e.merchant, true))
+
+	var failures atomic.Int32
+	orig := e.idx.filterLogs
+	e.idx.filterLogs = func(ctx context.Context, q ethereum.FilterQuery) ([]types.Log, error) {
+		if q.ToBlock.Uint64()-q.FromBlock.Uint64() >= 2 { // reject ranges wider than 4 blocks
+			failures.Add(1)
+			return nil, errors.New("query returned more than 10000 results")
+		}
+		return orig(ctx, q)
+	}
+	e.step()
+	if failures.Load() == 0 {
+		t.Fatal("expected the wide range to be rejected at least once")
+	}
+	if got := len(e.eventNames()); got != 4 {
+		t.Fatalf("indexed %d vault events, want 4", got)
+	}
+	eq(t, "size restored", e.idx.batchSize(), uint64(64))
+}
+
+func TestIndexer_subscribeOrderAndOverflow(t *testing.T) {
+	e := newEnv(t, Options{Confirmations: 0, SubscriberBuffer: 2})
+	slow, unsubSlow := e.idx.Subscribe()
+	defer unsubSlow()
+
+	e.createVault()
+	e.setRules(1000, 50, false)
+	e.mine(e.vaultB.SetPayee(e.auth(e.ownerK), e.merchant, true))
+	e.step() // 4 vault events > buffer of 2
+
+	var got []string
+	for ev := range slow { // closed on overflow after delivering the buffered events
+		got = append(got, ev.Name)
+	}
+	if len(got) != 2 {
+		t.Fatalf("slow subscriber got %v, want exactly its 2 buffered events before close", got)
+	}
+
+	big, unsub := (&Indexer{}).Subscribe()
+	unsub()
+	if _, ok := <-big; ok {
+		t.Fatal("channel should be closed after unsubscribe")
+	}
+}
+
+func TestIndexer_runFollowsHeadAndStopsOnCancel(t *testing.T) {
+	e := newEnv(t, Options{Confirmations: 0, BatchSize: 2, PollInterval: 20 * time.Millisecond})
+	sub, unsub := e.idx.Subscribe()
+	defer unsub()
+	ctx, cancel := context.WithCancel(e.ctx)
+	done := make(chan error, 1)
+	go func() { done <- e.idx.Run(ctx) }()
+
+	e.createVault()
+	e.setRules(1000, 50, false)
+	e.mine(e.vaultB.SetPayee(e.auth(e.ownerK), e.merchant, true))
+
+	var last string
+	deadline := time.After(20 * time.Second)
+	for last != "PayeeSet" {
+		select {
+		case ev, ok := <-sub:
+			if !ok {
+				t.Fatal("subscription closed")
+			}
+			last = ev.Name
+		case <-deadline:
+			t.Fatalf("timed out; last event %q", last)
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run returned %v on cancel", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop")
+	}
+	if got := e.count("events"); got != 4 {
+		t.Fatalf("events = %d, want 4", got)
+	}
+}
