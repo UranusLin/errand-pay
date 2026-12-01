@@ -1,0 +1,300 @@
+import { describe, expect, it, vi } from "vitest";
+import golden from "./__fixtures__/prepare-setPaused.json";
+import { isUserRejection, runCreateVault, runOwnerOp, type OwnerOpDeps, type OwnerOpState } from "./ownerOp";
+
+type Handler = (url: string, init: RequestInit) => Response | Promise<Response>;
+
+function json(status: number, body: unknown, headers: Record<string, string> = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": status >= 400 ? "application/problem+json" : "application/json", ...headers },
+  });
+}
+
+/** A scripted fake backend: each route has a queue of handlers; the last one repeats. */
+function backend(routes: Record<string, Handler[]>) {
+  const calls: { url: string; init: RequestInit }[] = [];
+  const fetch = vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    const url = String(input);
+    calls.push({ url, init });
+    const key = `${init.method ?? "GET"} ${url}`;
+    const q = routes[key];
+    if (!q) throw new Error(`unexpected ${key}`);
+    const h = q.length > 1 ? q.shift()! : q[0]!;
+    return h(url, init);
+  });
+  return { fetch: fetch as unknown as typeof globalThis.fetch, calls };
+}
+
+function deps(fetch: typeof globalThis.fetch, over: Partial<OwnerOpDeps> = {}) {
+  const states: OwnerOpState[] = [];
+  const sleeps: number[] = [];
+  let n = 0;
+  const d: OwnerOpDeps = {
+    fetch,
+    signTypedData: vi.fn(async () => "0xsig" as `0x${string}`),
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+    uuid: () => `key-${++n}`,
+    onState: (s) => states.push(s),
+    ...over,
+  };
+  return { d, states, sleeps };
+}
+
+const prepareOk: Handler = () => json(200, golden.response);
+const relayOk: Handler = () => json(200, { id: "tx1", status: "queued", txHash: null });
+const vaultWith = (paused: boolean): Handler => () => json(200, { vault: "0xV", paused });
+const confirm = { path: "/api/v1/vault", predicate: (b: unknown) => (b as { paused: boolean }).paused === true };
+
+describe("runOwnerOp", () => {
+  it("prepare → sign verbatim → relay → mined → indexed", async () => {
+    const { fetch, calls } = backend({
+      "POST /api/v1/vault/ops/prepare": [prepareOk],
+      "POST /api/v1/vault/ops": [relayOk],
+      "GET /api/v1/txs/tx1": [
+        () => json(200, { id: "tx1", status: "sent", txHash: "0xh" }),
+        () => json(200, { id: "tx1", status: "mined", txHash: "0xh", kind: "ownerOp:setPaused" }),
+      ],
+      "GET /api/v1/vault": [vaultWith(false), vaultWith(true)],
+    });
+    const { d, states } = deps(fetch);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+
+    expect(out).toEqual({ state: "indexed", txId: "tx1", txHash: "0xh" });
+    expect(states.map((s) => s.state)).toEqual(["preparing", "signing", "relaying", "relaying", "relaying", "mined", "indexed"]);
+
+    // prepare body
+    expect(JSON.parse(String(calls[0]!.init.body))).toEqual({ op: "setPaused", params: { paused: true } });
+    // signed the typed data from the response, converted for viem only
+    const signed = (d.signTypedData as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(signed.domain).toEqual(golden.response.typedData.domain);
+    expect(signed.primaryType).toBe("OwnerOp");
+    expect(signed.message.nonce).toBe(1n);
+    // relay body + idempotency key
+    const relay = calls[1]!;
+    expect(new Headers(relay.init.headers).get("idempotency-key")).toBe("key-1");
+    expect(JSON.parse(String(relay.init.body))).toEqual({
+      data: golden.response.data,
+      nonce: golden.response.nonce,
+      deadline: golden.response.deadline,
+      signature: "0xsig",
+    });
+  });
+
+  it("user declines the signature → rejected, nothing relayed", async () => {
+    const { fetch, calls } = backend({ "POST /api/v1/vault/ops/prepare": [prepareOk] });
+    const err = Object.assign(new Error("User rejected the request."), { code: 4001 });
+    const { d } = deps(fetch, { signTypedData: vi.fn(async () => Promise.reject(err)) });
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    expect(out).toEqual({ state: "rejected" });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("relay 422 simulation revert → failed with errorName", async () => {
+    const { fetch } = backend({
+      "POST /api/v1/vault/ops/prepare": [prepareOk],
+      "POST /api/v1/vault/ops": [
+        () =>
+          json(422, {
+            type: "urn:errand:problem:contract-revert",
+            title: "ThresholdAboveLimit",
+            status: 422,
+            detail: "the contract rejected the operation: ThresholdAboveLimit",
+            errorName: "ThresholdAboveLimit",
+            requestId: "r1",
+          }),
+      ],
+    });
+    const { d } = deps(fetch);
+    const out = await runOwnerOp({ op: "setRules", params: {}, confirm }, d);
+    expect(out).toMatchObject({ state: "failed", errorName: "ThresholdAboveLimit", requestId: "r1" });
+  });
+
+  it("tx ends failed with errorName and reason", async () => {
+    const { fetch } = backend({
+      "POST /api/v1/vault/ops/prepare": [prepareOk],
+      "POST /api/v1/vault/ops": [relayOk],
+      "GET /api/v1/txs/tx1": [
+        () => json(200, { id: "tx1", status: "failed", txHash: "0xh", errorName: "Error", reason: "ERC20: nope" }),
+      ],
+    });
+    const { d } = deps(fetch);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    expect(out).toEqual({ state: "failed", txId: "tx1", txHash: "0xh", errorName: "Error", reason: "ERC20: nope", dropped: false });
+  });
+
+  it("dropped tx is failed with dropped=true", async () => {
+    const { fetch } = backend({
+      "POST /api/v1/vault/ops/prepare": [prepareOk],
+      "POST /api/v1/vault/ops": [relayOk],
+      "GET /api/v1/txs/tx1": [() => json(200, { id: "tx1", status: "dropped", txHash: null })],
+    });
+    const { d } = deps(fetch);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    expect(out).toMatchObject({ state: "failed", dropped: true });
+  });
+
+  it("honours 429 Retry-After while polling the tx, backs off 1 s → 3 s", async () => {
+    const { fetch } = backend({
+      "POST /api/v1/vault/ops/prepare": [prepareOk],
+      "POST /api/v1/vault/ops": [relayOk],
+      "GET /api/v1/txs/tx1": [
+        () => json(200, { id: "tx1", status: "queued", txHash: null }),
+        () => json(200, { id: "tx1", status: "queued", txHash: null }),
+        () => json(429, { type: "urn:errand:problem:rate-limited-ip", title: "Too Many Requests", status: 429, detail: "x" }, { "retry-after": "7" }),
+        () => json(200, { id: "tx1", status: "queued", txHash: null }),
+        () => json(200, { id: "tx1", status: "queued", txHash: null }),
+        () => json(200, { id: "tx1", status: "mined", txHash: "0xh" }),
+      ],
+      "GET /api/v1/vault": [vaultWith(true)],
+    });
+    const { d, sleeps } = deps(fetch);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    expect(out.state).toBe("indexed");
+    expect(sleeps).toEqual([1000, 1500, 7000, 2250, 3000]);
+  });
+
+  it("relay POST 429 → error carrying the rate-limit problem", async () => {
+    const { fetch } = backend({
+      "POST /api/v1/vault/ops/prepare": [prepareOk],
+      "POST /api/v1/vault/ops": [
+        () =>
+          json(
+            429,
+            { type: "urn:errand:problem:daily-relay-cap", title: "Too Many Requests", status: 429, detail: "cap" },
+            { "retry-after": "3600" },
+          ),
+      ],
+    });
+    const { d } = deps(fetch);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    expect(out).toMatchObject({ state: "error", problem: { type: "urn:errand:problem:daily-relay-cap", retryAfter: 3600 } });
+    if (out.state === "error") expect(out.message).toMatch(/daily transaction budget/);
+  });
+
+  it("network error during relay retries the SAME body with the SAME key", async () => {
+    const { fetch, calls } = backend({
+      "POST /api/v1/vault/ops/prepare": [prepareOk],
+      "POST /api/v1/vault/ops": [
+        () => {
+          throw new TypeError("Failed to fetch");
+        },
+        relayOk,
+      ],
+      "GET /api/v1/txs/tx1": [() => json(200, { id: "tx1", status: "mined", txHash: "0xh" })],
+      "GET /api/v1/vault": [vaultWith(true)],
+    });
+    const { d } = deps(fetch);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    expect(out.state).toBe("indexed");
+    const relays = calls.filter((c) => c.url === "/api/v1/vault/ops");
+    expect(relays).toHaveLength(2);
+    expect(new Headers(relays[0]!.init.headers).get("idempotency-key")).toBe("key-1");
+    expect(new Headers(relays[1]!.init.headers).get("idempotency-key")).toBe("key-1");
+    expect(relays[1]!.init.body).toBe(relays[0]!.init.body);
+  });
+
+  it("indexer lag past 15 s → mined-not-indexed", async () => {
+    const { fetch } = backend({
+      "POST /api/v1/vault/ops/prepare": [prepareOk],
+      "POST /api/v1/vault/ops": [relayOk],
+      "GET /api/v1/txs/tx1": [() => json(200, { id: "tx1", status: "mined", txHash: "0xh" })],
+      "GET /api/v1/vault": [vaultWith(false)],
+    });
+    const { d, sleeps } = deps(fetch);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    expect(out).toEqual({ state: "mined-not-indexed", txId: "tx1", txHash: "0xh" });
+    expect(sleeps.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(16_000);
+  });
+
+  it("tx poll stops after 90 s with an error that keeps the tx id", async () => {
+    const { fetch } = backend({
+      "POST /api/v1/vault/ops/prepare": [prepareOk],
+      "POST /api/v1/vault/ops": [relayOk],
+      "GET /api/v1/txs/tx1": [() => json(200, { id: "tx1", status: "sent", txHash: "0xh" })],
+    });
+    const { d, sleeps } = deps(fetch);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    expect(out).toMatchObject({ state: "error", txId: "tx1", txHash: "0xh" });
+    const total = sleeps.reduce((a, b) => a + b, 0);
+    expect(total).toBeGreaterThanOrEqual(90_000);
+    expect(total).toBeLessThan(94_000);
+  });
+
+  it("prepare failure → error with the problem", async () => {
+    const { fetch } = backend({
+      "POST /api/v1/vault/ops/prepare": [
+        () => json(409, { type: "urn:errand:problem:vault-not-deployed", title: "ErrVaultNotDeployed", status: 409, detail: "deploy first", requestId: "q" }),
+      ],
+    });
+    const { d } = deps(fetch);
+    const out = await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    expect(out).toMatchObject({ state: "error", problem: { status: 409, requestId: "q" } });
+  });
+
+  it("each run uses a fresh idempotency key (re-submit after failure)", async () => {
+    const { fetch, calls } = backend({
+      "POST /api/v1/vault/ops/prepare": [prepareOk],
+      "POST /api/v1/vault/ops": [relayOk],
+      "GET /api/v1/txs/tx1": [() => json(200, { id: "tx1", status: "failed", txHash: null, errorName: "NonceUsed" })],
+    });
+    const { d } = deps(fetch);
+    await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    await runOwnerOp({ op: "setPaused", params: { paused: true }, confirm }, d);
+    const keys = calls.filter((c) => c.url === "/api/v1/vault/ops").map((c) => new Headers(c.init.headers).get("idempotency-key"));
+    expect(keys).toEqual(["key-1", "key-2"]);
+    expect(calls.filter((c) => c.url === "/api/v1/vault/ops/prepare")).toHaveLength(2);
+  });
+});
+
+describe("runCreateVault", () => {
+  it("polls the deployment tx then waits until GET /vault stops 404-ing", async () => {
+    const notFound: Handler = () =>
+      json(404, { type: "urn:errand:problem:vault-not-found", title: "Not Found", status: 404, detail: "no vault" });
+    const { fetch, calls } = backend({
+      "POST /api/v1/vault": [() => json(200, { vault: "0xV", tx: { id: "tx9", status: "queued", txHash: null } })],
+      "GET /api/v1/txs/tx9": [() => json(200, { id: "tx9", status: "mined", txHash: "0xh" })],
+      "GET /api/v1/vault": [notFound, () => json(200, { vault: "0xV" })],
+    });
+    const { d, states } = deps(fetch);
+    const out = await runCreateVault(d);
+    expect(out).toEqual({ state: "indexed", txId: "tx9", txHash: "0xh" });
+    expect(states[0]).toEqual({ state: "relaying" });
+    expect(JSON.parse(String(calls[0]!.init.body))).toEqual({});
+  });
+
+  it("already deployed (tx null) goes straight to the read poll", async () => {
+    const { fetch } = backend({
+      "POST /api/v1/vault": [() => json(200, { vault: "0xV", tx: null })],
+      "GET /api/v1/vault": [() => json(200, { vault: "0xV" })],
+    });
+    const { d } = deps(fetch);
+    expect(await runCreateVault(d)).toEqual({ state: "indexed" });
+  });
+
+  it("daily-vault-cap → error with the problem", async () => {
+    const { fetch } = backend({
+      "POST /api/v1/vault": [
+        () =>
+          json(429, { type: "urn:errand:problem:daily-vault-cap", title: "Too Many Requests", status: 429, detail: "cap" }, { "retry-after": "3600" }),
+      ],
+    });
+    const { d } = deps(fetch);
+    const out = await runCreateVault(d);
+    expect(out).toMatchObject({ state: "error", problem: { type: "urn:errand:problem:daily-vault-cap" } });
+  });
+});
+
+describe("isUserRejection", () => {
+  it.each([
+    [{ code: 4001 }, true],
+    [{ name: "UserRejectedRequestError" }, true],
+    [{ cause: { cause: { code: 4001 } } }, true],
+    [new Error("boom"), false],
+    [null, false],
+  ])("%j", (e, want) => {
+    expect(isUserRejection(e)).toBe(want);
+  });
+});
