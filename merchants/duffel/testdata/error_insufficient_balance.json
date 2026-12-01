@@ -1,0 +1,1 @@
+{"meta":{"status":422,"request_id":"FZreq123"},"errors":[{"type":"invalid_state_error","code":"insufficient_balance","title":"Insufficient balance","message":"The balance is too low","documentation_url":"https://duffel.com/docs/api/overview/errors"}]}

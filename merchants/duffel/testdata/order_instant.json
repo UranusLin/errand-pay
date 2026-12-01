@@ -1,0 +1,3 @@
+{"data":{"id":"ord_0001","type":"instant","booking_reference":"ABC123","total_amount":"125.00","total_currency":"USD",
+"payment_status":{"awaiting_payment":false,"payment_required_by":null,"price_guarantee_expires_at":null},
+"metadata":{"idempotency_key":"k1"}}}
