@@ -7,6 +7,9 @@ linters:
     - gocritic
     - misspell
     - revive
+  exclusions:
+    # Skip files carrying the standard "Code generated ... DO NOT EDIT" header (abigen bindings).
+    generated: strict
 
 formatters:
   enable:

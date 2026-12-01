@@ -61,7 +61,7 @@ tasks:
   go:bindings:
     desc: Generate Go contract bindings
     cmds:
-      - echo "implemented in Task 3"
+      - ./scripts/gen-bindings.sh
 
   db:up:
     desc: Start local Postgres (host port 55432)

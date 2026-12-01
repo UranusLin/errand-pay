@@ -3,9 +3,9 @@ name: go
 on:
   push:
     branches: [main]
-    paths-ignore: ["contracts/**", "docs/**"]
+    paths-ignore: ["docs/**"]
   pull_request:
-    paths-ignore: ["contracts/**", "docs/**"]
+    paths-ignore: ["docs/**"]
 
 jobs:
   go:
@@ -28,9 +28,17 @@ jobs:
       ERRAND_TEST_DATABASE_URL: postgres://errand:errand@localhost:55432/errand?sslmode=disable
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - uses: foundry-rs/foundry-toolchain@v1
+      - name: bindings are up to date
+        run: |
+          ./scripts/gen-bindings.sh
+          git diff --exit-code -- core/chain/bindings
+          test -z "$(git ls-files --others --exclude-standard core/chain/bindings)"
       - uses: golangci/golangci-lint-action@v8
         with:
           version: v2.15.0
