@@ -1,0 +1,203 @@
+package aevumair
+
+import (
+	"crypto/ecdsa"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/UranusLin/errand-pay/core/commerce"
+)
+
+// Passenger is the fictional demo traveller used for every booking. Callers
+// never supply passenger data.
+type Passenger struct {
+	Title, Gender, GivenName, FamilyName, BornOn, Email, Phone string
+}
+
+// Config is the merchant service configuration (AIR_* variables plus
+// ERRAND_CHAIN_ID). MerchantKey and DuffelToken are secrets: String, GoString
+// and LogValue never print them.
+type Config struct {
+	Name            string            // AIR_NAME
+	MerchantKey     *ecdsa.PrivateKey // AIR_MERCHANT_PK (required)
+	Merchant        common.Address    // derived from MerchantKey
+	HTTPAddr        string            // AIR_HTTP_ADDR
+	DatabaseURL     string            // AIR_DATABASE_URL, default ERRAND_DATABASE_URL
+	RPCURL          string            // AIR_RPC_URL, default ERRAND_RPC_URL
+	DeploymentsPath string            // AIR_DEPLOYMENTS, default ERRAND_DEPLOYMENTS
+	ChainID         uint64            // ERRAND_CHAIN_ID
+	DuffelToken     string            // DUFFEL_TEST_TOKEN (required unless FakeDuffel)
+	FakeDuffel      bool              // AIR_FAKE_DUFFEL=1
+	Rate            string            // DEMO_USD_RATE (canonical decimal)
+	Markdown        string            // AIR_PRICE_MARKDOWN, 0 <= m < 1
+	QuoteTTL        time.Duration     // AIR_QUOTE_TTL -> cart.expiry
+	FulfilWindow    time.Duration     // AIR_FULFIL_WINDOW -> cart.fulfillBy
+	Confirmations   uint64            // AIR_CONFIRMATIONS
+	PollInterval    time.Duration     // AIR_POLL_INTERVAL
+	ReconcileGiveUp time.Duration     // AIR_RECONCILE_GIVE_UP
+	ReconcileDelay  time.Duration     // AIR_RECONCILE_DELAY: wait after an unknown create outcome before looking it up
+	TxTimeout       time.Duration     // AIR_TX_TIMEOUT (receipt wait)
+	Passenger       Passenger         // AIR_DEMO_PASSENGER_*
+}
+
+const duffelTestPrefix = "duffel_test_"
+
+// LoadConfig reads the configuration from the environment.
+func LoadConfig() (Config, error) { return LoadConfigFrom(os.Getenv) }
+
+// LoadConfigFrom reads the configuration through getenv. Every problem is
+// reported in one joined error; no error ever contains a secret value.
+func LoadConfigFrom(getenv func(string) string) (Config, error) {
+	var errs []error
+	str := func(name, def string) string {
+		if v := strings.TrimSpace(getenv(name)); v != "" {
+			return v
+		}
+		return def
+	}
+	dur := func(name string, def time.Duration) time.Duration {
+		v := strings.TrimSpace(getenv(name))
+		if v == "" {
+			return def
+		}
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			errs = append(errs, fmt.Errorf("%s must be a positive duration such as 10m", name))
+			return def
+		}
+		return d
+	}
+	uintv := func(name string, def uint64) uint64 {
+		v := strings.TrimSpace(getenv(name))
+		if v == "" {
+			return def
+		}
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s must be a non-negative integer", name))
+			return def
+		}
+		return n
+	}
+
+	c := Config{
+		Name:            str("AIR_NAME", "Aevum Air"),
+		HTTPAddr:        str("AIR_HTTP_ADDR", ":8090"),
+		DatabaseURL:     str("AIR_DATABASE_URL", str("ERRAND_DATABASE_URL", "")),
+		RPCURL:          str("AIR_RPC_URL", str("ERRAND_RPC_URL", "https://rpc-test.qday.info")),
+		DeploymentsPath: str("AIR_DEPLOYMENTS", str("ERRAND_DEPLOYMENTS", "contracts/script/deployments/44005.json")),
+		ChainID:         uintv("ERRAND_CHAIN_ID", 44005),
+		DuffelToken:     strings.TrimSpace(getenv("DUFFEL_TEST_TOKEN")),
+		QuoteTTL:        dur("AIR_QUOTE_TTL", 10*time.Minute),
+		FulfilWindow:    dur("AIR_FULFIL_WINDOW", 30*time.Minute),
+		Confirmations:   uintv("AIR_CONFIRMATIONS", 2),
+		PollInterval:    dur("AIR_POLL_INTERVAL", 2*time.Second),
+		ReconcileGiveUp: dur("AIR_RECONCILE_GIVE_UP", 20*time.Minute),
+		ReconcileDelay:  dur("AIR_RECONCILE_DELAY", 15*time.Second),
+		TxTimeout:       dur("AIR_TX_TIMEOUT", 90*time.Second),
+		Passenger: Passenger{
+			Title:      str("AIR_DEMO_PASSENGER_TITLE", "ms"),
+			Gender:     str("AIR_DEMO_PASSENGER_GENDER", "f"),
+			GivenName:  str("AIR_DEMO_PASSENGER_GIVEN_NAME", "Ada"),
+			FamilyName: str("AIR_DEMO_PASSENGER_FAMILY_NAME", "Aevum"),
+			BornOn:     str("AIR_DEMO_PASSENGER_BORN_ON", "1990-01-01"),
+			Email:      str("AIR_DEMO_PASSENGER_EMAIL", "ada.aevum@example.com"),
+			Phone:      str("AIR_DEMO_PASSENGER_PHONE", "+15555550123"),
+		},
+	}
+
+	switch v := strings.TrimSpace(getenv("AIR_FAKE_DUFFEL")); v {
+	case "", "0", "false":
+	case "1", "true":
+		c.FakeDuffel = true
+	default:
+		errs = append(errs, errors.New("AIR_FAKE_DUFFEL must be 1 or 0"))
+	}
+
+	raw := strings.TrimSpace(getenv("AIR_MERCHANT_PK"))
+	if raw == "" {
+		errs = append(errs, errors.New("AIR_MERCHANT_PK is required"))
+	} else if k, err := crypto.HexToECDSA(strings.TrimPrefix(strings.TrimPrefix(raw, "0x"), "0X")); err != nil {
+		// The parser error can echo characters of the key: never include it.
+		errs = append(errs, errors.New("AIR_MERCHANT_PK is not a valid private key (expected 64 hex characters)"))
+	} else {
+		c.MerchantKey = k
+		c.Merchant = crypto.PubkeyToAddress(k.PublicKey)
+	}
+
+	if !c.FakeDuffel {
+		switch {
+		case c.DuffelToken == "":
+			errs = append(errs, errors.New("DUFFEL_TEST_TOKEN is required (or set AIR_FAKE_DUFFEL=1)"))
+		case !strings.HasPrefix(c.DuffelToken, duffelTestPrefix):
+			errs = append(errs, errors.New("DUFFEL_TEST_TOKEN must be a test-mode token (prefix duffel_test_); live tokens are refused"))
+		}
+	}
+	if c.DatabaseURL == "" {
+		errs = append(errs, errors.New("AIR_DATABASE_URL (or ERRAND_DATABASE_URL) is required"))
+	}
+
+	rate, err := canonicalRate(str("DEMO_USD_RATE", "0.01"))
+	if err != nil {
+		errs = append(errs, fmt.Errorf("DEMO_USD_RATE: %w", err))
+	}
+	c.Rate = rate
+	md := str("AIR_PRICE_MARKDOWN", "0")
+	if _, err := parseMarkdown(md); err != nil {
+		errs = append(errs, fmt.Errorf("AIR_PRICE_MARKDOWN: %w", err))
+	}
+	c.Markdown = md
+	if c.ReconcileGiveUp >= c.FulfilWindow {
+		// The give-up must come before the fulfilment deadline anyway (it is
+		// also capped at fulfillBy - 2m at run time); flag nonsense early.
+		errs = append(errs, errors.New("AIR_RECONCILE_GIVE_UP must be shorter than AIR_FULFIL_WINDOW"))
+	}
+	if c.FulfilWindow <= c.QuoteTTL {
+		errs = append(errs, errors.New("AIR_FULFIL_WINDOW must be longer than AIR_QUOTE_TTL"))
+	}
+
+	if err := errors.Join(errs...); err != nil {
+		return Config{}, fmt.Errorf("invalid configuration: %w", err)
+	}
+	return c, nil
+}
+
+// canonicalRate validates a demo rate and returns it without trailing
+// fractional zeros (the FlightItem rule), e.g. "0.0100" -> "0.01".
+func canonicalRate(s string) (string, error) {
+	if strings.Contains(s, ".") {
+		s = strings.TrimRight(s, "0")
+		s = strings.TrimSuffix(s, ".")
+	}
+	if _, err := commerce.ToBaseUnits("1.00", s); err != nil || !rateRE.MatchString(s) || s == "0" {
+		return "", errors.New("must be a positive decimal with at most 6 fractional digits")
+	}
+	return s, nil
+}
+
+// String is a redacted summary (never the key or the token).
+func (c Config) String() string {
+	return fmt.Sprintf("aevumair.Config{Name:%q Merchant:%s HTTPAddr:%q ChainID:%d FakeDuffel:%t Rate:%s Markdown:%s QuoteTTL:%s FulfilWindow:%s Confirmations:%d}",
+		c.Name, c.Merchant.Hex(), c.HTTPAddr, c.ChainID, c.FakeDuffel, c.Rate, c.Markdown, c.QuoteTTL, c.FulfilWindow, c.Confirmations)
+}
+
+// GoString keeps %#v redacted too.
+func (c Config) GoString() string { return c.String() }
+
+// LogValue keeps secrets out of structured logs.
+func (c Config) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("name", c.Name), slog.String("merchant", c.Merchant.Hex()), slog.String("http", c.HTTPAddr),
+		slog.Uint64("chainId", c.ChainID), slog.Bool("fakeDuffel", c.FakeDuffel), slog.String("rate", c.Rate),
+		slog.String("markdown", c.Markdown), slog.Duration("quoteTTL", c.QuoteTTL), slog.Duration("fulfilWindow", c.FulfilWindow),
+		slog.Uint64("confirmations", c.Confirmations),
+	)
+}

@@ -1,0 +1,515 @@
+package aevumair
+
+import (
+	"errors"
+	"math/big"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/UranusLin/errand-pay/core/store/storetest"
+	"github.com/UranusLin/errand-pay/merchants/duffel"
+)
+
+// State-machine tests on the fake chain seam, a fake clock and duffel.Fake.
+// Postgres is real (per-test schema); they skip when it is unreachable.
+
+func TestUnit_happyPathThenRelease(t *testing.T) {
+	e := newUnit(t)
+	q := e.quote("off_tpe_1")
+	if v := e.view(q.OrderKey); v.Status != "quoted" {
+		t.Fatalf("before payment: %+v", v)
+	}
+	key := e.pay(q)
+	if key != q.OrderKey {
+		t.Fatalf("orderKey %s != quote orderKey %s", key, q.OrderKey)
+	}
+	e.mustPass()
+	v := e.view(key)
+	if v.State != stFulfilled || v.Status != "fulfilled" || v.BookingReference != "FAKE01" {
+		t.Fatalf("after pass: %+v", v)
+	}
+	o, _ := e.ch.EscrowOrder(e.ctx, key)
+	if o.Status != EscrowFulfilled || o.ProofHash != crypto.Keccak256Hash([]byte("FAKE01")) {
+		t.Fatalf("escrow: %+v", o)
+	}
+	if n := len(e.fd.Orders()); n != 1 {
+		t.Fatalf("duffel orders = %d", n)
+	}
+	call := e.fd.Calls()[0]
+	if call.IdempotencyKey != strings.TrimPrefix(key.Hex(), "0x") || call.TotalAmount != "268.00" || call.Currency != "USD" || call.Hold {
+		t.Fatalf("create request: %+v", call)
+	}
+	if call.Passengers[0].ID != "pas_1" || call.Passengers[0].GivenName != e.cfg.Passenger.GivenName {
+		t.Fatalf("passengers: %+v", call.Passengers)
+	}
+
+	if err := e.s.ReleaseOnce(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if e.state(key) != stFulfilled || e.w.sendCount("release") != 0 {
+		t.Fatal("released inside the dispute window")
+	}
+	e.clk.Advance(24*time.Hour + time.Second)
+	if err := e.s.ReleaseOnce(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if v := e.view(key); v.State != stReleased || v.Status != "released" || v.ReleaseTx == nil {
+		t.Fatalf("after window: %+v", v)
+	}
+	if err := e.s.ReleaseOnce(e.ctx); err != nil || e.w.sendCount("release") != 1 {
+		t.Fatalf("release re-sent: %v %d", err, e.w.sendCount("release"))
+	}
+}
+
+func TestUnit_sameLogTwiceBooksOnce(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.mustPass()
+	// Rewind the cursor: the same log is delivered again.
+	if _, err := e.pool.Exec(e.ctx, `UPDATE air_cursor SET last_block = 0 WHERE merchant = $1`, e.cfg.Merchant.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	e.restart()
+	e.mustPass()
+	e.mustPass()
+	if n := len(e.fd.Orders()); n != 1 || e.fd.CreateCalls() != 1 {
+		t.Fatalf("orders=%d calls=%d", n, e.fd.CreateCalls())
+	}
+	if e.state(key) != stFulfilled || e.w.sendCount("markFulfilled") != 1 {
+		t.Fatalf("state=%s marks=%d", e.state(key), e.w.sendCount("markFulfilled"))
+	}
+}
+
+func TestUnit_mismatchesAreRefundedWithoutBooking(t *testing.T) {
+	for name, tamper := range map[string]func(e *unitEnv, q QuoteResponse) common.Hash{
+		"amount": func(e *unitEnv, q QuoteResponse) common.Hash {
+			return e.w.createOrder(e.vault, e.cfg.Merchant, q.Cart.OrderID, big.NewInt(1), q.Cart.FulfillBy)
+		},
+		"buyer": func(e *unitEnv, q QuoteResponse) common.Hash {
+			amt, _ := new(big.Int).SetString(q.Cart.Amount, 10)
+			return e.w.createOrder(common.Address{0x99}, e.cfg.Merchant, q.Cart.OrderID, amt, q.Cart.FulfillBy)
+		},
+		"fulfillBy": func(e *unitEnv, q QuoteResponse) common.Hash {
+			amt, _ := new(big.Int).SetString(q.Cart.Amount, 10)
+			return e.w.createOrder(e.vault, e.cfg.Merchant, q.Cart.OrderID, amt, q.Cart.FulfillBy+3600)
+		},
+		"no quote": func(e *unitEnv, q QuoteResponse) common.Hash {
+			return e.w.createOrder(e.vault, e.cfg.Merchant, common.Hash{0x42}, big.NewInt(5), q.Cart.FulfillBy)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newUnit(t)
+			q := e.quote("off_tpe_1")
+			key := tamper(e, q)
+			e.mustPass()
+			v := e.view(key)
+			if v.State != stCancelled || v.Status != "cancelled" || v.Failure == "" || v.CancelTx == nil {
+				t.Fatalf("view: %+v", v)
+			}
+			if e.w.status(key) != EscrowRefunded {
+				t.Fatalf("escrow status %d", e.w.status(key))
+			}
+			if e.fd.CreateCalls() != 0 {
+				t.Fatal("booked a mismatched order")
+			}
+		})
+	}
+}
+
+func TestUnit_cleanBookingFailuresCancel(t *testing.T) {
+	for name, script := range map[string]func(e *unitEnv){
+		"offer expired": func(e *unitEnv) {
+			e.fd.FailNextCreate(&duffel.APIError{Status: 422, Code: "offer_expired", Title: "Offer expired"})
+		},
+		"price changed": func(e *unitEnv) { e.fd.SetPrice("off_tpe_1", "300.00") },
+		"hold also fails": func(e *unitEnv) {
+			e.fd.FailInstantOnly()
+			e.fd.Expire("off_tpe_1")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newUnit(t)
+			key := e.pay(e.quote("off_tpe_1"))
+			script(e)
+			e.mustPass()
+			v := e.view(key)
+			if v.State != stCancelled || v.Failure == "" {
+				t.Fatalf("view: %+v", v)
+			}
+			if e.w.status(key) != EscrowRefunded || len(e.fd.Orders()) != 0 {
+				t.Fatalf("escrow=%d orders=%d", e.w.status(key), len(e.fd.Orders()))
+			}
+		})
+	}
+}
+
+func TestUnit_instantFailsThenHoldSucceeds(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.fd.FailInstantOnly()
+	e.mustPass()
+	v := e.view(key)
+	if v.State != stFulfilled || !v.Hold {
+		t.Fatalf("view: %+v", v)
+	}
+	calls := e.fd.Calls()
+	if len(calls) != 2 || calls[0].Hold || !calls[1].Hold || calls[0].IdempotencyKey != calls[1].IdempotencyKey {
+		t.Fatalf("calls: %+v", calls)
+	}
+	if len(e.fd.Orders()) != 1 {
+		t.Fatalf("orders: %d", len(e.fd.Orders()))
+	}
+}
+
+func TestUnit_holdNotAvailableCancels(t *testing.T) {
+	e := newUnit(t, unitOffer("off_tpe_1", "268.00", false))
+	key := e.pay(e.quote("off_tpe_1"))
+	e.fd.FailInstantOnly()
+	e.mustPass()
+	if v := e.view(key); v.State != stCancelled || len(e.fd.Orders()) != 0 || e.fd.CreateCalls() != 2 {
+		t.Fatalf("view=%+v orders=%d calls=%d", v, len(e.fd.Orders()), e.fd.CreateCalls())
+	}
+}
+
+func TestUnit_ambiguousCreateIsReconciledNotResent(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.fd.FailNextCreateAfterCommit(errors.New("timeout"))
+	_ = e.pass()
+	_ = e.pass() // inside AIR_RECONCILE_DELAY: neither lookup nor create
+	if e.state(key) != stBooking || e.fd.CreateCalls() != 1 {
+		t.Fatalf("state %s calls %d", e.state(key), e.fd.CreateCalls())
+	}
+	e.converge(key, stFulfilled)
+	if len(e.fd.Orders()) != 1 || e.fd.CreateCalls() != 1 {
+		t.Fatalf("orders=%d calls=%d", len(e.fd.Orders()), e.fd.CreateCalls())
+	}
+}
+
+func TestUnit_unknownErrorIsTreatedAsAmbiguous(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.fd.FailNextCreate(errors.New("something odd"))
+	e.fd.SetFindInconclusive(true)
+	_ = e.pass()
+	_ = e.pass()
+	if e.state(key) != stBooking || e.fd.CreateCalls() != 1 {
+		t.Fatalf("state=%s calls=%d", e.state(key), e.fd.CreateCalls())
+	}
+	e.fd.SetFindInconclusive(false)
+	e.converge(key, stFulfilled)
+	if len(e.fd.Orders()) != 1 || e.fd.CreateCalls() != 2 {
+		t.Fatalf("orders=%d calls=%d", len(e.fd.Orders()), e.fd.CreateCalls())
+	}
+}
+
+func TestUnit_rateLimitedRetriesWithBackoff(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.fd.FailNextCreate(&duffel.APIError{Status: 429, Code: "rate_limit_exceeded"})
+	_ = e.pass()
+	if e.state(key) != stBooking {
+		t.Fatalf("state %s", e.state(key))
+	}
+	_ = e.pass() // still inside the backoff: no call
+	if e.fd.CreateCalls() != 1 {
+		t.Fatalf("retried inside backoff: %d", e.fd.CreateCalls())
+	}
+	e.converge(key, stFulfilled)
+	if len(e.fd.Orders()) != 1 || e.fd.CreateCalls() != 2 {
+		t.Fatalf("orders=%d calls=%d", len(e.fd.Orders()), e.fd.CreateCalls())
+	}
+}
+
+// Kill the worker between every pair of steps, restart, converge: exactly one
+// Duffel order and one markFulfilled.
+func TestUnit_crashMatrixConverges(t *testing.T) {
+	for _, fp := range []string{fpBookingCommitted, fpCreateAuthorised, fpOrderCreated, fpBookedCommitted, fpFulfilSent} {
+		t.Run(fp, func(t *testing.T) {
+			e := newUnit(t)
+			key := e.pay(e.quote("off_tpe_1"))
+			e.crashAt(fp)
+			if err := e.pass(); !errors.Is(err, errCrash) {
+				t.Fatalf("pass did not hit %s: %v", fp, err)
+			}
+			e.restart()
+			e.converge(key, stFulfilled)
+			if n := len(e.fd.Orders()); n != 1 {
+				t.Fatalf("duffel orders = %d", n)
+			}
+			if n := e.w.sendCount("markFulfilled"); n != 1 {
+				t.Fatalf("markFulfilled sent %d times", n)
+			}
+		})
+	}
+}
+
+func TestUnit_restartInBooking_orderFoundIsAdopted(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.crashAt(fpOrderCreated)
+	_ = e.pass()
+	e.restart()
+	e.mustPass() // too soon after the create call: no lookup yet
+	if e.state(key) != stBooking {
+		t.Fatalf("looked up before AIR_RECONCILE_DELAY: %s", e.state(key))
+	}
+	e.afterDelay()
+	e.mustPass()
+	if e.state(key) != stFulfilled || e.fd.CreateCalls() != 1 || len(e.fd.Orders()) != 1 {
+		t.Fatalf("state=%s calls=%d", e.state(key), e.fd.CreateCalls())
+	}
+}
+
+func TestUnit_restartInBooking_conclusiveNotFoundCreatesOnce(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.crashAt(fpCreateAuthorised)
+	_ = e.pass()
+	if e.fd.CreateCalls() != 0 {
+		t.Fatal("create ran before crash point")
+	}
+	e.restart()
+	e.afterDelay()
+	e.mustPass()
+	if e.state(key) != stFulfilled || e.fd.CreateCalls() != 1 || len(e.fd.Orders()) != 1 {
+		t.Fatalf("state=%s calls=%d", e.state(key), e.fd.CreateCalls())
+	}
+}
+
+func TestUnit_restartInBooking_inconclusiveNeverCreatesThenStuck(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.crashAt(fpCreateAuthorised)
+	_ = e.pass()
+	e.fd.SetFindInconclusive(true)
+	e.restart()
+	for i := 0; i < 5; i++ {
+		_ = e.pass()
+		e.clk.Advance(time.Minute)
+	}
+	if e.state(key) != stBooking || e.fd.CreateCalls() != 0 {
+		t.Fatalf("state=%s calls=%d", e.state(key), e.fd.CreateCalls())
+	}
+	e.clk.Advance(16 * time.Minute) // past AIR_RECONCILE_GIVE_UP (20m)
+	_ = e.pass()
+	_ = e.pass()
+	v := e.view(key)
+	if v.State != stStuck || v.Status != "stuck" || v.Failure == "" {
+		t.Fatalf("view: %+v", v)
+	}
+	if e.fd.CreateCalls() != 0 || len(e.fd.Orders()) != 0 {
+		t.Fatal("a Duffel order was created on an inconclusive lookup")
+	}
+	// Escrow.cancel is allowed for the merchant in Funded: the buyer is refunded.
+	if e.w.status(key) != EscrowRefunded || v.CancelTx == nil {
+		t.Fatalf("escrow %d cancelTx %v", e.w.status(key), v.CancelTx)
+	}
+	if n := strings.Count(e.logs.String(), "level=ERROR"); n != 1 {
+		t.Fatalf("ERROR logged %d times:\n%s", n, e.logs.String())
+	}
+	_ = e.pass()
+	if n := strings.Count(e.logs.String(), "level=ERROR"); n != 1 || e.fd.CreateCalls() != 0 {
+		t.Fatalf("stuck row was worked again")
+	}
+}
+
+func TestUnit_receiptTimeoutIsRecheckedNotResent(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.w.timeoutAfterApply["markFulfilled"] = 1
+	if err := e.pass(); !errors.Is(err, ErrTxTimeout) {
+		t.Fatalf("pass: %v", err)
+	}
+	if e.state(key) != stBooked {
+		t.Fatalf("state %s", e.state(key))
+	}
+	e.converge(key, stFulfilled)
+	if n := e.w.sendCount("markFulfilled"); n != 1 {
+		t.Fatalf("markFulfilled sent %d times", n)
+	}
+	if v := e.view(key); v.FulfilTx != nil {
+		t.Fatalf("unknown tx hash recorded as %s", v.FulfilTx)
+	}
+}
+
+func TestUnit_lateFundingIsRefundedWithoutBooking(t *testing.T) {
+	e := newUnit(t)
+	q := e.quote("off_tpe_1")
+	e.clk.Advance(29 * time.Minute) // within 2 minutes of fulfillBy
+	key := e.pay(q)
+	e.mustPass()
+	if v := e.view(key); v.State != stCancelled || e.fd.CreateCalls() != 0 || e.w.status(key) != EscrowRefunded {
+		t.Fatalf("view=%+v calls=%d", v, e.fd.CreateCalls())
+	}
+}
+
+func TestUnit_deadlinePassedAfterBookingIsStuckAndRefunded(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.crashAt(fpBookedCommitted)
+	_ = e.pass()
+	e.clk.Advance(31 * time.Minute)
+	e.restart()
+	_ = e.pass()
+	_ = e.pass()
+	v := e.view(key)
+	if v.State != stStuck || !strings.Contains(v.Failure, "deadline") {
+		t.Fatalf("view: %+v", v)
+	}
+	if e.w.status(key) != EscrowRefunded {
+		t.Fatalf("escrow %d", e.w.status(key))
+	}
+	ords := e.fd.Orders()
+	if len(ords) != 1 || !e.fd.Cancelled(ords[0].ID) {
+		t.Fatalf("Duffel order not cancelled: %+v", ords)
+	}
+	if e.w.sendCount("markFulfilled") != 0 {
+		t.Fatal("markFulfilled sent after the deadline")
+	}
+}
+
+func TestUnit_buyerRefundBeforeFulfilIsStuck(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.crashAt(fpBookedCommitted)
+	_ = e.pass()
+	e.clk.Advance(31 * time.Minute)
+	e.w.refund(key) // permissionless after fulfillBy
+	e.restart()
+	_ = e.pass()
+	v := e.view(key)
+	if v.State != stStuck || v.Status != "stuck" {
+		t.Fatalf("view: %+v", v)
+	}
+	if e.w.sendCount("cancel") != 0 || e.w.sendCount("markFulfilled") != 0 {
+		t.Fatal("sent a transaction for a refunded order")
+	}
+}
+
+func TestUnit_disputedIsLeftAlone(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.mustPass()
+	e.w.dispute(key)
+	e.clk.Advance(48 * time.Hour)
+	if err := e.s.ReleaseOnce(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if v := e.view(key); v.State != stFulfilled || v.Status != "disputed" || e.w.sendCount("release") != 0 {
+		t.Fatalf("view: %+v", v)
+	}
+}
+
+func TestUnit_cursorBatchesAndConfirmations(t *testing.T) {
+	e := newUnit(t)
+	q := e.quote("off_tpe_1")
+	e.w.mu.Lock()
+	e.w.head = 3000 // > 2 batches past startBlock 50
+	e.w.mu.Unlock()
+	key := e.pay(q)
+	e.cfg.Confirmations = 2
+	e.restart()
+	e.mustPass()
+	if _, err := e.s.store.order(e.ctx, key); err == nil {
+		t.Fatal("log ingested before it had 2 confirmations")
+	}
+	e.w.mu.Lock()
+	e.w.head += 2
+	want := int64(e.w.head) - 2
+	e.w.mu.Unlock()
+	e.mustPass()
+	if e.state(key) != stFulfilled {
+		t.Fatalf("state %s", e.state(key))
+	}
+	cur, err := e.s.store.cursor(e.ctx)
+	if err != nil || cur != want {
+		t.Fatalf("cursor=%d want %d err=%v", cur, want, err)
+	}
+}
+
+// Two merchant instances (two keys) on one database never see each other's rows.
+func TestUnit_twoMerchantsShareDatabase(t *testing.T) {
+	pool := storetest.New(t).Pool()
+	w := newWorld(newClock())
+	a := newUnitOn(t, pool, w, duffel.NewFake([]duffel.Offer{unitOffer("off_tpe_1", "268.00", false)}), testMerchantKeyHex)
+	b := newUnitOn(t, pool, w, duffel.NewFake([]duffel.Offer{unitOffer("off_tpe_1", "268.00", false)}),
+		"7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6") // anvil dev key #3
+	b.vault = a.vault
+	qa, qb := a.quote("off_tpe_1"), b.quote("off_tpe_1")
+	if n, err := a.s.store.liveQuotes(a.ctx, a.vault); err != nil || n != 1 {
+		t.Fatalf("a live quotes = %d %v (b's quote for the same vault must not count)", n, err)
+	}
+	ka, kb := a.pay(qa), b.pay(qb)
+	a.mustPass()
+	b.mustPass()
+	if a.state(ka) != stFulfilled || b.state(kb) != stFulfilled {
+		t.Fatalf("a=%s b=%s", a.state(ka), b.state(kb))
+	}
+	if len(a.fd.Orders()) != 1 || len(b.fd.Orders()) != 1 {
+		t.Fatal("cross-booking")
+	}
+	if _, err := a.s.orderView(a.ctx, kb); !errors.Is(err, errNotFound) {
+		t.Fatalf("a sees b's order: %v", err)
+	}
+	if _, err := b.s.orderView(b.ctx, qa.OrderKey); !errors.Is(err, errNotFound) {
+		t.Fatalf("b sees a's quote: %v", err)
+	}
+	var cursors, quotes int
+	if err := pool.QueryRow(a.ctx, `SELECT count(*) FROM air_cursor`).Scan(&cursors); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(a.ctx, `SELECT count(*) FROM air_quotes`).Scan(&quotes); err != nil {
+		t.Fatal(err)
+	}
+	if cursors != 2 || quotes != 2 {
+		t.Fatalf("cursors=%d quotes=%d", cursors, quotes)
+	}
+}
+
+// TestLogs_noTokenNoKey runs flows that log (including failures) and checks the
+// Duffel token and the merchant key never reach the log.
+func TestLogs_noTokenNoKey(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.fd.FailNextCreateAfterCommit(errors.New("boom"))
+	_ = e.pass()
+	e.converge(key, stFulfilled)
+	k2 := e.pay(e.quote("off_tpe_1"))
+	e.fd.FailNextCreate(&duffel.APIError{Status: 422, Code: "offer_expired"})
+	e.mustPass()
+	_ = k2
+	e.s.logStartup()
+	out := e.logs.String()
+	if out == "" {
+		t.Fatal("nothing logged")
+	}
+	for _, secret := range []string{"abc123secret", "duffel_test_", testMerchantKeyHex, testMerchantKeyHex[:20], new(big.Int).SetBytes(crypto.FromECDSA(e.cfg.MerchantKey)).String()} {
+		if strings.Contains(strings.ToLower(out), strings.ToLower(secret)) {
+			t.Fatalf("log contains secret %q:\n%s", secret, out)
+		}
+	}
+}
+
+// Crash after markFulfilled was mined, then the buyer disputes before the
+// worker comes back: the row is fulfilled (paid, under dispute), not stuck.
+func TestUnit_crashAfterFulfilThenDisputeIsNotStuck(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.crashAt(fpFulfilSent)
+	_ = e.pass()
+	e.w.dispute(key)
+	e.restart()
+	e.mustPass()
+	v := e.view(key)
+	if v.State != stFulfilled || v.Status != "disputed" || e.w.sendCount("markFulfilled") != 1 {
+		t.Fatalf("view %+v", v)
+	}
+	if ords := e.fd.Orders(); len(ords) != 1 || e.fd.Cancelled(ords[0].ID) {
+		t.Fatal("booking cancelled for a paid order")
+	}
+}
