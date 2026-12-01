@@ -1,6 +1,8 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useId, useReducer, useState } from "react";
+import { initSync, syncReducer } from "@/lib/formSync";
 import { formatUnits } from "@/lib/amount";
 import { VAULT_KEY, type Vault } from "@/lib/queries";
 import { checkRules } from "@/lib/rules";
@@ -17,6 +19,7 @@ function AmountField({
   onChange,
   error,
   disabled,
+  readOnly,
   testId,
 }: {
   label: string;
@@ -25,6 +28,7 @@ function AmountField({
   onChange: (v: string) => void;
   error?: string;
   disabled?: boolean;
+  readOnly?: boolean;
   testId: string;
 }) {
   const id = useId();
@@ -39,7 +43,7 @@ function AmountField({
       <div
         className={cx(
           "mt-2 flex items-center rounded-sm border bg-sheet focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-leash",
-          error ? "border-fail" : "border-rule-strong",
+          error ? "border-fail" : "border-control",
         )}
       >
         <input
@@ -50,6 +54,7 @@ function AmountField({
           spellCheck={false}
           value={value}
           disabled={disabled}
+          readOnly={readOnly}
           onChange={(e) => onChange(e.target.value)}
           aria-invalid={!!error || undefined}
           aria-describedby={`${id}-hint${error ? ` ${id}-err` : ""}`}
@@ -66,29 +71,47 @@ function AmountField({
   );
 }
 
+type Draft = { dailyLimit: string; autoApproveThreshold: string };
+const sameRules = (a: Draft, b: Draft) => {
+  const x = checkRules(a);
+  const y = checkRules(b);
+  return x.ok && y.ok ? x.dailyLimit === y.dailyLimit && x.autoApproveThreshold === y.autoApproveThreshold : a === b;
+};
+const reduce = syncReducer<Draft>(sameRules);
+
 /** Daily limit and auto-approve threshold, sent with setRules keeping the current paused value. */
 export function RulesForm({ vault }: { vault: Vault }) {
-  const current = { dailyLimit: formatUnits(vault.dailyLimit), autoApproveThreshold: formatUnits(vault.autoApproveThreshold) };
-  const [form, setForm] = useState(current);
-  const [touched, setTouched] = useState(false);
+  const qc = useQueryClient();
+  const server: Draft = { dailyLimit: formatUnits(vault.dailyLimit), autoApproveThreshold: formatUnits(vault.autoApproveThreshold) };
+  const [sync, dispatch] = useReducer(reduce, server, initSync);
   const op = useOwnerOp(REFRESH);
 
-  // Follow the server values until the owner starts editing.
-  const serverKey = `${vault.dailyLimit}:${vault.autoApproveThreshold}:${touched}`;
+  // Feed server changes into the reducer (it decides whether the draft follows).
+  const serverKey = `${vault.dailyLimit}:${vault.autoApproveThreshold}`;
   const [seen, setSeen] = useState(serverKey);
   if (seen !== serverKey) {
     setSeen(serverKey);
-    if (!touched) setForm(current);
+    dispatch({ type: "server", value: server });
   }
 
+  // While confirmed-on-chain values wait for the indexer, refresh the vault read more often.
+  useEffect(() => {
+    if (!sync.awaiting) return;
+    const t = setInterval(() => void qc.invalidateQueries({ queryKey: VAULT_KEY }), 2000);
+    return () => clearInterval(t);
+  }, [sync.awaiting, qc]);
+
+  const form = sync.draft;
+  const awaiting = sync.awaiting !== null;
   const check = checkRules(form);
-  const errors = touched && !check.ok ? check.errors : {};
+  const errors = sync.editing && !check.ok ? check.errors : {};
   const unchanged =
     check.ok && check.dailyLimit === BigInt(vault.dailyLimit) && check.autoApproveThreshold === BigInt(vault.autoApproveThreshold);
 
   const submit = async () => {
-    setTouched(true);
-    if (!check.ok || unchanged) return;
+    if (!sync.editing) dispatch({ type: "edit", draft: form });
+    if (!check.ok || unchanged || awaiting) return;
+    const submitted = form;
     const dailyLimit = check.dailyLimit.toString();
     const autoApproveThreshold = check.autoApproveThreshold.toString();
     const out = await op.run({
@@ -102,13 +125,19 @@ export function RulesForm({ vault }: { vault: Vault }) {
         },
       },
     });
-    if (out.state === "indexed" || out.state === "mined-not-indexed") setTouched(false);
+    const latest = qc.getQueryData<Vault | null>(VAULT_KEY);
+    const now: Draft = latest
+      ? { dailyLimit: formatUnits(latest.dailyLimit), autoApproveThreshold: formatUnits(latest.autoApproveThreshold) }
+      : server;
+    dispatch({
+      type: "result",
+      outcome: out.state === "indexed" || out.state === "mined-not-indexed" ? out.state : "other",
+      submitted,
+      server: now,
+    });
   };
 
-  const set = (k: keyof typeof form) => (v: string) => {
-    setTouched(true);
-    setForm((f) => ({ ...f, [k]: v }));
-  };
+  const set = (k: keyof Draft) => (v: string) => dispatch({ type: "edit", draft: { ...form, [k]: v } });
 
   return (
     <Card id="rules" label="Rules">
@@ -127,6 +156,7 @@ export function RulesForm({ vault }: { vault: Vault }) {
             onChange={set("dailyLimit")}
             error={errors.dailyLimit}
             disabled={op.busy}
+            readOnly={awaiting}
             testId="rules-daily-limit"
           />
           <AmountField
@@ -136,28 +166,46 @@ export function RulesForm({ vault }: { vault: Vault }) {
             onChange={set("autoApproveThreshold")}
             error={errors.autoApproveThreshold}
             disabled={op.busy}
+            readOnly={awaiting}
             testId="rules-threshold"
           />
         </div>
         <div className="mt-5 flex flex-wrap items-center gap-3">
-          <Button type="submit" variant={unchanged && !op.busy ? "secondary" : "primary"} busy={op.busy} disabled={unchanged && !op.busy}>
+          <Button
+            type="submit"
+            variant={(unchanged || awaiting) && !op.busy ? "secondary" : "primary"}
+            busy={op.busy}
+            disabled={(unchanged || awaiting) && !op.busy}
+          >
             {op.busy ? "Saving rules" : "Save rules"}
           </Button>
-          {touched && !unchanged && !op.busy ? (
+          {awaiting && !op.busy ? (
+            <button
+              type="button"
+              className="text-sm font-medium text-ink-2 underline underline-offset-4 hover:text-ink"
+              onClick={() => dispatch({ type: "edit", draft: form })}
+            >
+              Edit again
+            </button>
+          ) : null}
+          {sync.editing && !unchanged && !op.busy ? (
             <button
               type="button"
               className="text-sm font-medium text-ink-2 underline underline-offset-4 hover:text-ink"
               onClick={() => {
-                setForm(current);
-                setTouched(false);
+                dispatch({ type: "discard", server });
                 op.reset();
               }}
             >
               Discard changes
             </button>
           ) : null}
-          <span className="text-xs text-ink-2">
-            {unchanged && !op.busy ? "These are the rules on chain now." : "You sign once; the relayer submits it."}
+          <span className="text-xs text-ink-2" data-testid="rules-note">
+            {awaiting
+              ? "On chain. Waiting for the indexer to show these values."
+              : unchanged && !op.busy
+                ? "These are the rules on chain now."
+                : "You sign once; the relayer submits it."}
           </span>
         </div>
         <OpStatus state={op.state} success="Rules saved and indexed." onRetry={() => void submit()} />

@@ -1,6 +1,8 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useId, useState } from "react";
+import { payeeRows, prunePending } from "@/lib/formSync";
 import { explorerAddress, shortAddress } from "@/lib/chain";
 import type { KnownMerchant } from "@/lib/merchants";
 import { MERCHANTS_KEY, PAYEES_KEY, useKnownMerchants, usePayees, type Payee } from "@/lib/queries";
@@ -19,19 +21,36 @@ function payeePredicate(address: string, allowed: boolean) {
   };
 }
 
-function useSetPayee() {
+/** Called when a change is confirmed on chain but the indexer has not shown it yet. */
+type OnChain = (payee: string, allowed: boolean) => void;
+
+function useSetPayee(onChain: OnChain, names?: Record<string, string>) {
   const op = useOwnerOp(REFRESH);
-  const set = (payee: string, allowed: boolean) =>
-    op.run({
+  const set = async (payee: string, allowed: boolean) => {
+    const out = await op.run({
       op: "setPayee",
       params: { payee, allowed },
       confirm: { path: "/api/v1/payees", predicate: payeePredicate(payee, allowed) },
+      describe: { names },
     });
+    if (out.state === "mined-not-indexed") onChain(payee, allowed);
+    return out;
+  };
   return { ...op, set };
 }
 
-function PayeeRow({ payee, name }: { payee: string; name?: string }) {
-  const op = useSetPayee();
+function PayeeRow({
+  payee,
+  name,
+  pending,
+  onChain,
+}: {
+  payee: string;
+  name?: string;
+  pending: "adding" | "removing" | null;
+  onChain: OnChain;
+}) {
+  const op = useSetPayee(onChain, name ? { [payee.toLowerCase()]: name } : undefined);
   return (
     <li className="py-3" data-testid="payee-row">
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
@@ -43,14 +62,23 @@ function PayeeRow({ payee, name }: { payee: string; name?: string }) {
               <span className="md:hidden">{shortAddress(payee)}</span>
             </span>
             <CopyButton value={payee} />
-            <ExternalLink href={explorerAddress(payee)} className="text-xs text-ink-2">
-              Explorer
-            </ExternalLink>
+            {explorerAddress(payee) ? (
+              <ExternalLink href={explorerAddress(payee)} className="text-xs text-ink-2">
+                Explorer
+              </ExternalLink>
+            ) : null}
           </p>
         </div>
         <div className="flex items-center gap-3">
-          <StatusPill tone="ok">Allowed</StatusPill>
-          <Button
+          {pending === "adding" ? (
+            <StatusPill tone="mined">On chain, waiting for the indexer</StatusPill>
+          ) : pending === "removing" ? (
+            <StatusPill tone="mined">Removal on chain, waiting for the indexer</StatusPill>
+          ) : (
+            <StatusPill tone="ok">Allowed</StatusPill>
+          )}
+          {pending ? null : (
+            <Button
             variant="secondary"
             className="min-h-8! px-3! text-xs"
             busy={op.busy}
@@ -58,7 +86,8 @@ function PayeeRow({ payee, name }: { payee: string; name?: string }) {
             aria-label={`Remove ${name ?? payee} from payees`}
           >
             Remove
-          </Button>
+            </Button>
+          )}
         </div>
       </div>
       <OpStatus state={op.state} success="Removed from the allowlist." onRetry={() => void op.set(payee, false)} />
@@ -66,8 +95,8 @@ function PayeeRow({ payee, name }: { payee: string; name?: string }) {
   );
 }
 
-function MerchantChip({ m }: { m: KnownMerchant }) {
-  const op = useSetPayee();
+function MerchantChip({ m, onChain }: { m: KnownMerchant; onChain: OnChain }) {
+  const op = useSetPayee(onChain, { [m.merchant.toLowerCase()]: m.name });
   return (
     <li className="min-w-0 rounded-sm border border-rule bg-sheet p-3">
       <div className="flex items-start justify-between gap-3">
@@ -89,7 +118,7 @@ function MerchantChip({ m }: { m: KnownMerchant }) {
 }
 
 /** Merchants the agent knows. Hidden silently when the endpoint is missing or failing. */
-function KnownMerchants() {
+function KnownMerchants({ onChain }: { onChain: OnChain }) {
   const { data } = useKnownMerchants();
   if (!data || data.length === 0) return null;
   return (
@@ -98,18 +127,18 @@ function KnownMerchants() {
       <p className="mt-0.5 text-xs text-ink-2">Demo services the agent can buy from. Allow one in a click.</p>
       <ul className="mt-3 grid gap-2 sm:grid-cols-2">
         {data.map((m) => (
-          <MerchantChip key={m.merchant} m={m} />
+          <MerchantChip key={m.merchant} m={m} onChain={onChain} />
         ))}
       </ul>
     </div>
   );
 }
 
-function AddPayee({ existing }: { existing: string[] }) {
+function AddPayee({ existing, onChain }: { existing: string[]; onChain: OnChain }) {
   const id = useId();
   const [value, setValue] = useState("");
   const [touched, setTouched] = useState(false);
-  const op = useSetPayee();
+  const op = useSetPayee(onChain);
   const check = checkAddress(value);
   const duplicate = check.ok && existing.some((p) => p.toLowerCase() === check.address.toLowerCase());
   const error = touched ? (!check.ok ? check.error : duplicate ? "That address is already allowed." : undefined) : undefined;
@@ -157,7 +186,7 @@ function AddPayee({ existing }: { existing: string[] }) {
           aria-describedby={`${id}-hint${error ? ` ${id}-err` : ""}`}
           className={cx(
             "num min-h-10 w-full min-w-0 rounded-sm border bg-sheet px-3 text-sm text-ink placeholder:text-ink-2/70 focus:outline-2 focus:outline-offset-2 focus:outline-leash",
-            error ? "border-fail" : "border-rule-strong",
+            error ? "border-fail" : "border-control",
           )}
         />
         <Button type="submit" variant="primary" busy={op.busy} className="shrink-0">
@@ -175,14 +204,31 @@ function AddPayee({ existing }: { existing: string[] }) {
 }
 
 export function Payees() {
+  const qc = useQueryClient();
   const payees = usePayees();
   const merchants = useKnownMerchants();
   const names = new Map((merchants.data ?? []).map((m) => [m.merchant.toLowerCase(), m.name]));
   const allowed = (payees.data ?? []).filter((p) => p.allowed);
 
+  // Changes confirmed on chain but not yet indexed (lower-case address → allowed).
+  const [pending, setPending] = useState<Record<string, boolean>>({});
+  const [seenData, setSeenData] = useState(payees.data);
+  if (seenData !== payees.data) {
+    setSeenData(payees.data);
+    if (payees.data && Object.keys(pending).length) setPending(prunePending(payees.data, pending));
+  }
+  const hasPending = Object.keys(pending).length > 0;
+  useEffect(() => {
+    if (!hasPending) return;
+    const t = setInterval(() => void qc.invalidateQueries({ queryKey: PAYEES_KEY }), 2000);
+    return () => clearInterval(t);
+  }, [hasPending, qc]);
+  const onChain: OnChain = (payee, want) => setPending((p) => ({ ...p, [payee.toLowerCase()]: want }));
+  const rows = payeeRows(payees.data ?? [], pending);
+
   return (
     <Card id="payees" label="Payees" action={allowed.length ? <span className="num text-xs text-ink-2">{allowed.length} allowed</span> : null}>
-      <KnownMerchants />
+      <KnownMerchants onChain={onChain} />
       {payees.isPending ? (
         <div aria-busy className="space-y-3">
           <Skeleton className="h-11 w-full" />
@@ -190,7 +236,7 @@ export function Payees() {
         </div>
       ) : payees.isError ? (
         <ErrorPanel error={payees.error} onRetry={() => payees.refetch()} />
-      ) : allowed.length === 0 ? (
+      ) : rows.length === 0 ? (
         <div className="rounded-sm border border-dashed border-rule-strong p-4">
           <p className="text-sm font-medium text-ink">No payees yet.</p>
           <p className="mt-1 text-sm text-ink-2">
@@ -199,12 +245,12 @@ export function Payees() {
         </div>
       ) : (
         <ul className="divide-y divide-rule border-t border-rule" aria-label="Allowed payees">
-          {allowed.map((p) => (
-            <PayeeRow key={p.payee} payee={p.payee} name={names.get(p.payee.toLowerCase())} />
+          {rows.map((r) => (
+            <PayeeRow key={r.payee.toLowerCase()} payee={r.payee} name={names.get(r.payee.toLowerCase())} pending={r.pending} onChain={onChain} />
           ))}
         </ul>
       )}
-      <AddPayee existing={allowed.map((p) => p.payee)} />
+      <AddPayee existing={rows.map((r) => r.payee)} onChain={onChain} />
     </Card>
   );
 }
