@@ -61,7 +61,7 @@ func serve(stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	log := slog.New(slog.NewTextHandler(stderr, nil)).With("merchant", cfg.Name)
+	log := cfg.RedactLogger(slog.New(slog.NewTextHandler(stderr, nil))).With("merchant", cfg.Name)
 
 	var dc duffel.Client
 	if cfg.FakeDuffel {
@@ -110,6 +110,7 @@ func serve(stderr io.Writer) int {
 	srv := aevumair.NewHTTPServer(gctx, cfg.HTTPAddr, svc.Handler())
 	g.Go(func() error { return svc.RunFulfil(gctx) })
 	g.Go(func() error { return svc.RunRelease(gctx) })
+	g.Go(func() error { return svc.RunSweep(gctx) })
 	g.Go(func() error {
 		log.Info("http listening", "addr", cfg.HTTPAddr, "address", cfg.Merchant.Hex())
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

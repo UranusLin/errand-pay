@@ -93,7 +93,10 @@ type Chain interface {
 	// OrderCreatedLogs returns the OrderCreated logs naming this merchant in
 	// [from, to] (at most maxLogRange blocks).
 	OrderCreatedLogs(ctx context.Context, from, to uint64) ([]OrderCreated, error)
-	EscrowOrder(ctx context.Context, orderKey common.Hash) (EscrowOrder, error)
+	// EscrowOrder reads Escrow.getOrder at block (0 = latest). Callers pass a
+	// block >= the order's log block so a lagging node cannot answer from
+	// before the order existed.
+	EscrowOrder(ctx context.Context, orderKey common.Hash, block uint64) (EscrowOrder, error)
 	// IsFactoryVault reports whether addr is a vault deployed by our factory.
 	IsFactoryVault(ctx context.Context, addr common.Address) (bool, error)
 	MarkFulfilled(ctx context.Context, orderKey, proofHash common.Hash) (common.Hash, error)
@@ -195,9 +198,13 @@ func (e *EVMChain) OrderCreatedLogs(ctx context.Context, from, to uint64) ([]Ord
 	return out, nil
 }
 
-// EscrowOrder reads Escrow.getOrder.
-func (e *EVMChain) EscrowOrder(ctx context.Context, key common.Hash) (EscrowOrder, error) {
-	o, err := e.c.Escrow.GetOrder(&bind.CallOpts{Context: ctx}, key)
+// EscrowOrder reads Escrow.getOrder at block (0 = latest).
+func (e *EVMChain) EscrowOrder(ctx context.Context, key common.Hash, block uint64) (EscrowOrder, error) {
+	opts := &bind.CallOpts{Context: ctx}
+	if block > 0 {
+		opts.BlockNumber = new(big.Int).SetUint64(block)
+	}
+	o, err := e.c.Escrow.GetOrder(opts, key)
 	if err != nil {
 		return EscrowOrder{}, fmt.Errorf("escrow getOrder: %w", err)
 	}

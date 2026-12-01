@@ -32,7 +32,7 @@ func TestUnit_happyPathThenRelease(t *testing.T) {
 	if v.State != stFulfilled || v.Status != "fulfilled" || v.BookingReference != "FAKE01" {
 		t.Fatalf("after pass: %+v", v)
 	}
-	o, _ := e.ch.EscrowOrder(e.ctx, key)
+	o, _ := e.ch.EscrowOrder(e.ctx, key, 0)
 	if o.Status != EscrowFulfilled || o.ProofHash != crypto.Keccak256Hash([]byte("FAKE01")) {
 		t.Fatalf("escrow: %+v", o)
 	}
@@ -296,7 +296,7 @@ func TestUnit_restartInBooking_inconclusiveNeverCreatesThenStuck(t *testing.T) {
 	if e.state(key) != stBooking || e.fd.CreateCalls() != 0 {
 		t.Fatalf("state=%s calls=%d", e.state(key), e.fd.CreateCalls())
 	}
-	e.clk.Advance(16 * time.Minute) // past AIR_RECONCILE_GIVE_UP (20m)
+	e.clk.Advance(22 * time.Minute) // chain time past fulfillBy - (tx timeout + 2m): give up
 	_ = e.pass()
 	_ = e.pass()
 	v := e.view(key)
@@ -383,8 +383,14 @@ func TestUnit_buyerRefundBeforeFulfilIsStuck(t *testing.T) {
 	e.w.refund(key) // permissionless after fulfillBy
 	e.restart()
 	_ = e.pass()
+	if e.state(key) != stBooked { // one observation is not enough (stale node?)
+		t.Fatalf("acted on a single observation: %s", e.state(key))
+	}
+	e.w.mine()
+	e.clk.Advance(10 * time.Second)
+	_ = e.pass()
 	v := e.view(key)
-	if v.State != stStuck || v.Status != "stuck" {
+	if v.State != stStuck || v.Status != "stuck" || v.Failure != fUnpaidCancelled {
 		t.Fatalf("view: %+v", v)
 	}
 	if e.w.sendCount("cancel") != 0 || e.w.sendCount("markFulfilled") != 0 {
@@ -569,18 +575,21 @@ func TestUnit_crashAfterHoldChosenBooksOnce(t *testing.T) {
 
 // After a definite rejection (429) no order can exist, so giving up on an
 // inconclusive lookup refunds the buyer and ends cancelled, not stuck.
+// After a definite rejection (429) no order can exist: no lookup is made
+// (R-c), and running out of time ends cancelled (too_late_to_book), not stuck.
 func TestUnit_giveUpAfterRateLimitIsCancelledNotStuck(t *testing.T) {
 	e := newUnit(t)
 	key := e.pay(e.quote("off_tpe_1"))
-	e.fd.FailNextCreate(&duffel.APIError{Status: 429, Code: "rate_limit_exceeded"})
+	e.fd.FailNextCreate(&duffel.APIError{Status: 429, Code: "rate_limit_exceeded", RetryAfter: 30 * time.Minute})
 	_ = e.pass()
-	e.fd.SetFindInconclusive(true)
-	for i := 0; i < 25; i++ {
-		e.clk.Advance(time.Minute)
-		_ = e.pass()
-	}
-	if v := e.view(key); v.State != stCancelled || e.fd.CreateCalls() != 1 || e.w.status(key) != EscrowRefunded {
+	e.clk.Advance(25 * time.Minute) // past fulfillBy - (150s + 90s + 2m)
+	_ = e.pass()
+	v := e.view(key)
+	if v.State != stCancelled || v.Failure != fTooLateToBook || e.fd.CreateCalls() != 1 || e.w.status(key) != EscrowRefunded {
 		t.Fatalf("view %+v calls %d", v, e.fd.CreateCalls())
+	}
+	if n := e.dc.finds.Load(); n != 0 {
+		t.Fatalf("%d lookups after a definite rejection", n)
 	}
 }
 
@@ -627,7 +636,7 @@ func TestUnit_rebookRequiresIdenticalPrice(t *testing.T) {
 	e.fd.FailNextCreate(alreadyBookedErr())
 	e.fd.SetPrice("off_tpe_1", "250.00") // the fresh search is cheaper: not identical
 	e.converge(key, stCancelled)
-	if len(e.fd.Orders()) != 0 || e.w.status(key) != EscrowRefunded || !strings.Contains(e.view(key).Failure, "identical") {
+	if len(e.fd.Orders()) != 0 || e.w.status(key) != EscrowRefunded || e.view(key).Failure != fOfferUnavailable {
 		t.Fatalf("view %+v", e.view(key))
 	}
 }
@@ -650,9 +659,12 @@ func TestUnit_secondQuoteOfSameOfferRequestRebooks(t *testing.T) {
 func TestUnit_alreadyBookedByOurOwnOrderIsAdopted(t *testing.T) {
 	e := newUnit(t)
 	key := e.pay(e.quote("off_tpe_1"))
+	// First call: outcome unknown, nothing created; the lookup clears the way.
+	// Second call: our order is committed but Duffel answers already-booked.
+	e.fd.FailNextCreate(&duffel.AmbiguousOrderError{Reason: "timeout"})
 	e.fd.FailNextCreateAfterCommitWith(alreadyBookedErr())
 	e.converge(key, stFulfilled)
-	if v := e.view(key); len(e.ourOrders(key)) != 1 || e.w.sendCount("cancel") != 0 || len(e.fd.Orders()) != 1 || v.DuffelOfferID != "off_tpe_1" || e.fd.CreateCalls() != 1 {
+	if v := e.view(key); len(e.ourOrders(key)) != 1 || e.w.sendCount("cancel") != 0 || len(e.fd.Orders()) != 1 || v.Rebooked || v.DuffelOfferID != "off_tpe_1" || e.fd.CreateCalls() != 2 {
 		t.Fatalf("view %+v orders %d calls %d", v, len(e.fd.Orders()), e.fd.CreateCalls())
 	}
 }
@@ -710,7 +722,7 @@ func TestUnit_airlineErrorInconclusiveEndsStuck(t *testing.T) {
 	e.fd.FailNextCreate(airlineErr())
 	e.mustPass()
 	e.fd.SetFindInconclusive(true)
-	for i := 0; i < 25; i++ {
+	for i := 0; i < 28; i++ {
 		e.clk.Advance(time.Minute)
 		_ = e.pass()
 	}

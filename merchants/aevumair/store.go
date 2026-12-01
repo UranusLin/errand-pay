@@ -210,6 +210,10 @@ type orderRow struct {
 	Rebook        string   // '', pending, done
 	PassengerIDs  []string // of OfferID when it differs from the quote's
 	VerifyCancel  string
+	BlockNumber   uint64
+	OddStatus     string
+	OddBlock      uint64
+	CancelPending bool
 	Mode          string
 	Hold          bool
 	DuffelOrderID string
@@ -228,7 +232,7 @@ type orderRow struct {
 }
 
 const orderCols = `order_key, order_id, quote_id, buyer, amount::text, fulfill_by, status, create_calls, lookup_clear, last_create_at,
-	coalesce(offer_id, ''), rebook, passenger_ids, verify_cancel, mode, hold,
+	coalesce(offer_id, ''), rebook, passenger_ids, verify_cancel, block_number, odd_status, odd_block, duffel_cancel_pending, mode, hold,
 	coalesce(duffel_order_id, ''), coalesce(booking_reference, ''), duffel_cancel, unresolved, failure, attempts, next_attempt_at,
 	booking_since, fulfil_tx, coalesce(fulfilled_at, 0), release_tx, cancel_tx, escrow_refunded`
 
@@ -247,8 +251,9 @@ func scanOrder(row pgx.Row) (orderRow, error) {
 		ftx, rtx, ctxh       []byte
 		amount               string
 		fulfillBy, fulfilled int64
+		blockNum, oddBlock   int64
 	)
-	err := row.Scan(&key, &oid, &o.QuoteID, &buyer, &amount, &fulfillBy, &o.Status, &o.CreateCalls, &o.LookupClear, &o.LastCreateAt, &o.OfferID, &o.Rebook, &o.PassengerIDs, &o.VerifyCancel, &o.Mode, &o.Hold,
+	err := row.Scan(&key, &oid, &o.QuoteID, &buyer, &amount, &fulfillBy, &o.Status, &o.CreateCalls, &o.LookupClear, &o.LastCreateAt, &o.OfferID, &o.Rebook, &o.PassengerIDs, &o.VerifyCancel, &blockNum, &o.OddStatus, &oddBlock, &o.CancelPending, &o.Mode, &o.Hold,
 		&o.DuffelOrderID, &o.BookingRef, &o.DuffelCancel, &o.Unresolved, &o.Failure, &o.Attempts, &o.NextAttemptAt,
 		&o.BookingSince, &ftx, &fulfilled, &rtx, &ctxh, &o.Refunded)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -260,6 +265,7 @@ func scanOrder(row pgx.Row) (orderRow, error) {
 	o.OrderKey, o.OrderID, o.Buyer = common.BytesToHash(key), common.BytesToHash(oid), common.BytesToAddress(buyer)
 	o.Amount, _ = new(big.Int).SetString(amount, 10)
 	o.FulfillBy, o.FulfilledAt = uint64(fulfillBy), uint64(fulfilled)
+	o.BlockNumber, o.OddBlock = uint64(blockNum), uint64(oddBlock)
 	o.FulfilTx, o.ReleaseTx, o.CancelTx = optHash(ftx), optHash(rtx), optHash(ctxh)
 	return o, nil
 }
@@ -271,7 +277,7 @@ func (d *db) order(ctx context.Context, key common.Hash) (orderRow, error) {
 // ordersIn lists this merchant's rows in the given states that are due.
 func (d *db) ordersIn(ctx context.Context, now time.Time, states ...string) ([]orderRow, error) {
 	rows, err := d.pool.Query(ctx, `SELECT `+orderCols+` FROM air_orders
-		WHERE merchant = $1 AND status = ANY($2) AND next_attempt_at <= $3 ORDER BY block_number, log_index LIMIT 200`,
+		WHERE merchant = $1 AND status = ANY($2) AND next_attempt_at <= $3 ORDER BY next_attempt_at, block_number, log_index LIMIT 200`,
 		d.merchant, states, now)
 	if err != nil {
 		return nil, err
@@ -301,6 +307,43 @@ func (d *db) update(ctx context.Context, key common.Hash, from, set string, args
 		return errConflict
 	}
 	return nil
+}
+
+// updateCalls is update for a booking row that also requires create_calls to
+// still equal the value read: two workers holding a stale read can never
+// both re-open the create guard. set uses $5.. for args.
+func (d *db) updateCalls(ctx context.Context, key common.Hash, calls int, set string, args ...any) error {
+	all := append([]any{d.merchant, key.Bytes(), stBooking, calls}, args...)
+	tag, err := d.pool.Exec(ctx, `UPDATE air_orders SET `+set+`, updated_at = now()
+		WHERE merchant = $1 AND order_key = $2 AND status = $3 AND create_calls = $4`, all...)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errConflict
+	}
+	return nil
+}
+
+// unresolvedStuck lists stuck rows whose Duffel outcome was never known
+// (no order adopted) that went stuck after since: the follow-up sweep.
+func (d *db) unresolvedStuck(ctx context.Context, since time.Time) ([]orderRow, error) {
+	rows, err := d.pool.Query(ctx, `SELECT `+orderCols+` FROM air_orders
+		WHERE merchant = $1 AND status = 'stuck' AND unresolved AND duffel_order_id IS NULL AND stuck_at > $2
+		ORDER BY stuck_at LIMIT 100`, d.merchant, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []orderRow
+	for rows.Next() {
+		o, err := scanOrder(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
 }
 
 // authoriseCreate is the double-booking guard: it consumes the right to call

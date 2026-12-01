@@ -103,7 +103,7 @@ func LoadConfigFrom(lookup func(string) (string, bool)) (Config, error) {
 		FulfilWindow:    dur("AIR_FULFIL_WINDOW", 30*time.Minute),
 		Confirmations:   uintv("AIR_CONFIRMATIONS", 2),
 		PollInterval:    dur("AIR_POLL_INTERVAL", 2*time.Second),
-		ReconcileGiveUp: dur("AIR_RECONCILE_GIVE_UP", 20*time.Minute),
+		ReconcileGiveUp: dur("AIR_RECONCILE_GIVE_UP", time.Hour),
 		ReconcileDelay:  dur("AIR_RECONCILE_DELAY", 150*time.Second),
 		TxTimeout:       dur("AIR_TX_TIMEOUT", 90*time.Second),
 		Passenger: Passenger{
@@ -176,10 +176,11 @@ func LoadConfigFrom(lookup func(string) (string, bool)) (Config, error) {
 		errs = append(errs, fmt.Errorf("AIR_PRICE_MARKDOWN: %w", err))
 	}
 	c.Markdown = md
-	if c.ReconcileGiveUp >= c.FulfilWindow {
-		// The give-up must come before the fulfilment deadline anyway (it is
-		// also capped at fulfillBy - 2m at run time); flag nonsense early.
-		errs = append(errs, errors.New("AIR_RECONCILE_GIVE_UP must be shorter than AIR_FULFIL_WINDOW"))
+	// Creates stop at fulfillBy - (delay + tx timeout + 2m) so an ambiguous
+	// create can still be looked up, adopted and marked fulfilled in time; a
+	// cart may be paid up to the quote TTL after quoting.
+	if need := 2 * c.createMargin(); c.FulfilWindow-c.QuoteTTL < need {
+		errs = append(errs, fmt.Errorf("AIR_FULFIL_WINDOW - AIR_QUOTE_TTL must be at least 2 x (AIR_RECONCILE_DELAY + AIR_TX_TIMEOUT + 2m) = %s", need))
 	}
 	if c.ReconcileDelay >= c.ReconcileGiveUp {
 		errs = append(errs, errors.New("AIR_RECONCILE_DELAY must be shorter than AIR_RECONCILE_GIVE_UP"))
@@ -221,6 +222,15 @@ func canonicalRate(s string) (string, error) {
 	}
 	return s, nil
 }
+
+// createMargin: no Duffel create starts once chain time is within this of
+// fulfillBy (an unknown outcome needs the reconcile delay, a lookup and a
+// markFulfilled transaction to still land).
+func (c Config) createMargin() time.Duration { return c.ReconcileDelay + c.TxTimeout + 2*time.Minute }
+
+// giveUpMargin: reconciling an unknown outcome stops once chain time is
+// within this of fulfillBy (an adopted order could no longer be fulfilled).
+func (c Config) giveUpMargin() time.Duration { return c.TxTimeout + 2*time.Minute }
 
 // String is a redacted summary (never the key or the token).
 func (c Config) String() string {

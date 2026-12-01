@@ -437,6 +437,11 @@ func TestRelease_afterWindowOnly(t *testing.T) {
 		t.Fatal("released inside the dispute window")
 	}
 	e.increaseTime(200)
+	// The worker deferred the row to the window end in wall time; anvil's
+	// clock jumped instead, so make the row due now.
+	if _, err := e.pool.Exec(e.ctx, `UPDATE air_orders SET next_attempt_at = now() - interval '1 second'`); err != nil {
+		t.Fatal(err)
+	}
 	if err := e.s.ReleaseOnce(e.ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -74,7 +74,15 @@ CREATE TABLE air_orders (
     -- unresolved: the cancel path ends in 'stuck' instead of 'cancelled'
     -- (a Duffel order may exist that the buyer did not pay for).
     unresolved        boolean     NOT NULL DEFAULT false,
+    -- failure: a code from merchants/aevumair/failures.go (never raw upstream text).
     failure           text        NOT NULL DEFAULT '',
+    -- Unexpected escrow status seen (and at which block): acted on only when
+    -- seen again at a higher block (a lagging node can answer stale state).
+    odd_status        text        NOT NULL DEFAULT '',
+    odd_block         bigint      NOT NULL DEFAULT 0,
+    -- Cancel the Duffel booking only after the escrow is seen Refunded.
+    duffel_cancel_pending boolean NOT NULL DEFAULT false,
+    stuck_at          timestamptz,
     attempts          integer     NOT NULL DEFAULT 0,
     next_attempt_at   timestamptz NOT NULL DEFAULT now(),
     booking_since     timestamptz,
@@ -96,6 +104,7 @@ CREATE TABLE air_orders (
         status NOT IN ('fulfilled', 'released') OR fulfilled_at IS NOT NULL)
 );
 CREATE INDEX air_orders_work_idx ON air_orders (merchant, status, next_attempt_at);
+CREATE INDEX air_orders_sweep_idx ON air_orders (merchant, stuck_at) WHERE unresolved AND status = 'stuck';
 
 -- Log-polling cursor: the last block whose OrderCreated logs were stored.
 CREATE TABLE air_cursor (

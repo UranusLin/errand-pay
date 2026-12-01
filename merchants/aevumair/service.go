@@ -4,6 +4,15 @@
 // after the dispute window. A booking failure cancels the escrow order so the
 // buyer is refunded. One binary serves several fictional brands (Aevum Air,
 // ShadyFly) that share one database; every row is keyed by merchant address.
+//
+// One process per merchant key: `aevumair serve` holds a per-merchant
+// Postgres advisory lock (InstanceLockKey, never errand serve's key). The
+// double-booking guard does not rely on it: every write that re-opens
+// CreateOrder compares create_calls to the value read.
+//
+// A hold booking (instant payment unavailable) is marked fulfilled on chain
+// while still unpaid at Duffel: a real deployment needs an operator to pay
+// it before payment_required_by; in the sandbox demo that is informational.
 package aevumair
 
 import (
@@ -90,7 +99,7 @@ func New(d Deps) (*Service, error) {
 	merchant := crypto.PubkeyToAddress(d.Config.MerchantKey.PublicKey)
 	s := &Service{
 		cfg: d.Config, key: d.Config.MerchantKey, merchant: merchant, duffel: d.Duffel, chain: d.Chain, now: d.Now,
-		log:   d.Logger.With("merchant", d.Config.Name),
+		log:   d.Config.RedactLogger(d.Logger).With("merchant", d.Config.Name),
 		store: &db{pool: d.DB, merchant: merchant.Bytes(), now: d.Now},
 		ipLim: newLimiter(ipRequestsPerMinute, d.Now),
 	}

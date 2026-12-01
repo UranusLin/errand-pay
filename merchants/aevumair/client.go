@@ -121,11 +121,14 @@ type OrderView struct {
 	QuoteID          string       `json:"quoteId,omitempty"`
 	BookingReference string       `json:"bookingReference,omitempty"`
 	Hold             bool         `json:"hold,omitempty"`
-	Failure          string       `json:"failure,omitempty"`
+	Failure          string       `json:"failure,omitempty"`     // code, see failures.go (stable vocabulary)
+	FailureText      string       `json:"failureText,omitempty"` // fixed human sentence for the code
 	FulfilTx         *common.Hash `json:"fulfilTx,omitempty"`
 	ReleaseTx        *common.Hash `json:"releaseTx,omitempty"`
 	CancelTx         *common.Hash `json:"cancelTx,omitempty"`
-	DuffelOfferID    string       `json:"duffelOfferId,omitempty"` // offer booked / being booked (differs from the quote's after a re-search)
+	QuotedOfferID    string       `json:"quotedOfferId,omitempty"` // item.offerId committed on chain (itemsHash)
+	DuffelOfferID    string       `json:"duffelOfferId,omitempty"` // offer booked / being booked
+	Rebooked         bool         `json:"rebooked,omitempty"`      // duffelOfferId comes from the one re-search (identical item)
 }
 
 // Problem is an RFC 9457 problem document; Client methods return it as error.

@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,13 +58,14 @@ type fakeWorld struct {
 	// timeoutAfterApply[action] > 0: the next such send is applied on chain but
 	// reports ErrTxTimeout (receipt not seen in time).
 	timeoutAfterApply map[string]int
-	sendErr           map[string]error // returned without applying
+	sendErr           map[string]error    // returned without applying
+	noneReads         map[common.Hash]int // next n reads of the order answer None (lagging node)
 }
 
 func newWorld(clk *clock) *fakeWorld {
 	return &fakeWorld{
 		clk: clk, window: 86400, head: 100, orders: map[common.Hash]*EscrowOrder{},
-		vaults: map[common.Address]bool{}, timeoutAfterApply: map[string]int{}, sendErr: map[string]error{},
+		vaults: map[common.Address]bool{}, noneReads: map[common.Hash]int{}, timeoutAfterApply: map[string]int{}, sendErr: map[string]error{},
 	}
 }
 
@@ -115,6 +117,13 @@ func (w *fakeWorld) refund(key common.Hash) {
 	o.Status = EscrowRefunded
 }
 
+// mine advances the head by one block (no transactions).
+func (w *fakeWorld) mine() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.head++
+}
+
 func (w *fakeWorld) sendCount(action string) int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -159,9 +168,13 @@ func (c *fakeChain) OrderCreatedLogs(_ context.Context, from, to uint64) ([]Orde
 	return out, nil
 }
 
-func (c *fakeChain) EscrowOrder(_ context.Context, key common.Hash) (EscrowOrder, error) {
+func (c *fakeChain) EscrowOrder(_ context.Context, key common.Hash, _ uint64) (EscrowOrder, error) {
 	c.w.mu.Lock()
 	defer c.w.mu.Unlock()
+	if c.w.noneReads[key] > 0 { // a lagging node answering from before the order existed
+		c.w.noneReads[key]--
+		return EscrowOrder{Amount: new(big.Int)}, nil
+	}
 	if o, ok := c.w.orders[key]; ok {
 		cp := *o
 		cp.Amount = new(big.Int).Set(o.Amount)
@@ -273,6 +286,7 @@ type unitEnv struct {
 	w     *fakeWorld
 	ch    *fakeChain
 	fd    *duffel.Fake
+	dc    *countingDuffel // wraps fd: counts lookups, scripts search errors
 	pool  *pgxpool.Pool
 	cfg   Config
 	s     *Service
@@ -321,7 +335,7 @@ func newUnitOn(t *testing.T, pool *pgxpool.Pool, w *fakeWorld, fd *duffel.Fake, 
 	w.vaults[vault] = true
 	w.mu.Unlock()
 	e := &unitEnv{
-		t: t, ctx: ctx, clk: w.clk, w: w, fd: fd, pool: pool, cfg: cfg, vault: vault, logs: &syncBuffer{},
+		t: t, ctx: ctx, clk: w.clk, w: w, fd: fd, dc: &countingDuffel{Fake: fd}, pool: pool, cfg: cfg, vault: vault, logs: &syncBuffer{},
 		ch: &fakeChain{w: w, merchant: cfg.Merchant, start: 50},
 	}
 	e.s = e.newService()
@@ -339,7 +353,7 @@ func mustKey(t testing.TB) *ecdsa.PrivateKey {
 func (e *unitEnv) newService() *Service {
 	e.t.Helper()
 	s, err := New(Deps{
-		Config: e.cfg, DB: e.pool, Duffel: e.fd, Chain: e.ch, Now: e.clk.Now,
+		Config: e.cfg, DB: e.pool, Duffel: e.dc, Chain: e.ch, Now: e.clk.Now,
 		Logger: slog.New(slog.NewTextHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	})
 	if err != nil {
@@ -410,7 +424,7 @@ func (e *unitEnv) state(key common.Hash) string { return e.view(key).State }
 // converge runs passes (ignoring errors) until the row reaches want.
 func (e *unitEnv) converge(key common.Hash, want string) {
 	e.t.Helper()
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 40; i++ {
 		_ = e.pass()
 		if e.state(key) == want {
 			return
@@ -430,4 +444,34 @@ func (e *unitEnv) liveOrders() []duffel.Order {
 		}
 	}
 	return out
+}
+
+// countingDuffel wraps the Fake: counts FindOrderByIdempotencyKey calls and
+// can make every SearchOffers fail.
+type countingDuffel struct {
+	*duffel.Fake
+	finds     atomic.Int64
+	mu        sync.Mutex
+	searchErr error
+}
+
+func (c *countingDuffel) FindOrderByIdempotencyKey(ctx context.Context, key string) (duffel.FindResult, error) {
+	c.finds.Add(1)
+	return c.Fake.FindOrderByIdempotencyKey(ctx, key)
+}
+
+func (c *countingDuffel) SearchOffers(ctx context.Context, q duffel.OfferQuery) ([]duffel.Offer, error) {
+	c.mu.Lock()
+	err := c.searchErr
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return c.Fake.SearchOffers(ctx, q)
+}
+
+func (c *countingDuffel) failSearches(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.searchErr = err
 }

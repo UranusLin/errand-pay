@@ -207,7 +207,7 @@ func (s *Service) orderView(ctx context.Context, key common.Hash) (OrderView, er
 		if qerr != nil {
 			return OrderView{}, qerr
 		}
-		v := OrderView{OrderKey: key, Status: "quoted", State: "quoted", QuoteID: q.QuoteID}
+		v := OrderView{OrderKey: key, Status: "quoted", State: "quoted", QuoteID: q.QuoteID, QuotedOfferID: q.Item.OfferID}
 		if !q.ExpiresAt.After(s.now()) {
 			v.Status = "expired"
 		}
@@ -217,17 +217,21 @@ func (s *Service) orderView(ctx context.Context, key common.Hash) (OrderView, er
 		return OrderView{}, err
 	}
 	v := OrderView{
-		OrderKey: key, State: r.Status, Status: r.Status, BookingReference: r.BookingRef, Hold: r.Hold, Failure: r.Failure,
-		FulfilTx: r.FulfilTx, ReleaseTx: r.ReleaseTx, CancelTx: r.CancelTx, DuffelOfferID: r.OfferID,
+		OrderKey: key, State: r.Status, Status: r.Status, BookingReference: r.BookingRef, Hold: r.Hold,
+		Failure: r.Failure, FailureText: failureText(r.Failure),
+		FulfilTx: r.FulfilTx, ReleaseTx: r.ReleaseTx, CancelTx: r.CancelTx, DuffelOfferID: r.OfferID, Rebooked: r.Rebook == "done",
 	}
 	if r.QuoteID != nil {
 		v.QuoteID = *r.QuoteID
+		if q, err := s.store.quoteByID(ctx, *r.QuoteID); err == nil {
+			v.QuotedOfferID = q.Item.OfferID
+		}
 	}
 	switch r.Status {
 	case stBooked:
 		v.Status = "booking" // booked with Duffel, fulfilment on chain pending
 	case stFulfilled:
-		if o, err := s.chain.EscrowOrder(ctx, key); err == nil && o.Status == EscrowDisputed {
+		if o, err := s.chain.EscrowOrder(ctx, key, 0); err == nil && o.Status == EscrowDisputed {
 			v.Status = "disputed"
 		}
 	case stCancelled:

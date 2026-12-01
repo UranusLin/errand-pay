@@ -43,7 +43,7 @@ func TestConfig_defaults(t *testing.T) {
 		{"window", c.FulfilWindow, 30 * time.Minute},
 		{"markdown", c.Markdown, "0"},
 		{"confirmations", c.Confirmations, uint64(2)},
-		{"giveUp", c.ReconcileGiveUp, 20 * time.Minute},
+		{"giveUp", c.ReconcileGiveUp, time.Hour},
 		{"txTimeout", c.TxTimeout, 90 * time.Second},
 		{"reconcileDelay", c.ReconcileDelay, 150 * time.Second},
 		{"owners", strings.Join(c.BookableOwners, ","), "ZZ"},
@@ -167,5 +167,25 @@ func TestConfig_bookableOwners(t *testing.T) {
 	e["AIR_BOOKABLE_OWNERS"] = "ZZZ"
 	if _, err := LoadConfigFrom(envMap(e)); err == nil || !strings.Contains(err.Error(), "AIR_BOOKABLE_OWNERS") {
 		t.Fatalf("bad code accepted: %v", err)
+	}
+}
+
+// M1: the fulfilment window must leave room for a late payment plus an
+// ambiguous create's reconciliation and the markFulfilled transaction.
+func TestConfig_fulfilWindowMustCoverReconciliation(t *testing.T) {
+	e := baseEnv()
+	e["AIR_FULFIL_WINDOW"] = "20m" // 20m - 10m TTL < 2 x (150s + 90s + 2m) = 12m
+	_, err := LoadConfigFrom(envMap(e))
+	if err == nil {
+		t.Fatal("accepted")
+	}
+	for _, v := range []string{"AIR_FULFIL_WINDOW", "AIR_QUOTE_TTL", "AIR_RECONCILE_DELAY", "AIR_TX_TIMEOUT"} {
+		if !strings.Contains(err.Error(), v) {
+			t.Errorf("error does not name %s: %v", v, err)
+		}
+	}
+	e["AIR_FULFIL_WINDOW"] = "22m"
+	if _, err := LoadConfigFrom(envMap(e)); err != nil {
+		t.Fatalf("22m rejected: %v", err)
 	}
 }
