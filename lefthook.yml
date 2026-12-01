@@ -3,3 +3,6 @@ pre-commit:
     contracts-fmt:
       glob: "contracts/**/*.sol"
       run: cd contracts && forge fmt --check
+    go-fumpt:
+      glob: "*.go"
+      run: test -z "$(gofumpt -l {staged_files})"

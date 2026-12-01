@@ -5,3 +5,6 @@ contracts/broadcast
 !.env.example
 .superpowers/
 .DS_Store
+
+# Go
+/bin/

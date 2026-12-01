@@ -1,0 +1,101 @@
+package config_test
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/UranusLin/errand-pay/core/config"
+)
+
+const validSecret = "0123456789abcdef0123456789abcdef"
+
+func clearEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"ERRAND_RPC_URL", "ERRAND_CHAIN_ID", "ERRAND_DEPLOYMENTS", "ERRAND_DATABASE_URL",
+		"ERRAND_RELAYER_PK", "ERRAND_HTTP_ADDR", "ERRAND_PUBLIC_ORIGIN",
+		"ERRAND_SESSION_SECRET", "ERRAND_POLL_INTERVAL", "ERRAND_CONFIRMATIONS",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
+func TestLoad_defaults(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("ERRAND_DATABASE_URL", "postgres://errand:errand@localhost:55432/errand")
+	t.Setenv("ERRAND_SESSION_SECRET", validSecret)
+
+	got, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := config.Config{
+		RPCURL:          "https://rpc-test.qday.info",
+		ChainID:         44005,
+		DeploymentsPath: "contracts/script/deployments/44005.json",
+		DatabaseURL:     "postgres://errand:errand@localhost:55432/errand",
+		HTTPAddr:        ":8080",
+		PublicOrigin:    "http://localhost:3000",
+		SessionSecret:   validSecret,
+		PollInterval:    2 * time.Second,
+		Confirmations:   2,
+	}
+	if got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestLoad_reportsAllMissing(t *testing.T) {
+	clearEnv(t)
+
+	_, err := config.Load()
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	for _, name := range []string{"ERRAND_DATABASE_URL", "ERRAND_SESSION_SECRET"} {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("error %q does not mention %s", err, name)
+		}
+	}
+}
+
+func TestLoad_rejectsShortSecret(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("ERRAND_DATABASE_URL", "postgres://x")
+	t.Setenv("ERRAND_SESSION_SECRET", "too-short")
+
+	_, err := config.Load()
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "ERRAND_SESSION_SECRET") {
+		t.Errorf("error %q does not mention ERRAND_SESSION_SECRET", err)
+	}
+	if strings.Contains(err.Error(), "too-short") {
+		t.Errorf("error leaks secret value: %q", err)
+	}
+}
+
+func TestLoad_overridesAndInvalid(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("ERRAND_DATABASE_URL", "postgres://x")
+	t.Setenv("ERRAND_SESSION_SECRET", validSecret)
+	t.Setenv("ERRAND_CHAIN_ID", "44001")
+	t.Setenv("ERRAND_POLL_INTERVAL", "500ms")
+	t.Setenv("ERRAND_CONFIRMATIONS", "5")
+	got, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got.ChainID != 44001 || got.PollInterval != 500*time.Millisecond || got.Confirmations != 5 {
+		t.Fatalf("overrides not applied: %+v", got)
+	}
+
+	t.Setenv("ERRAND_CHAIN_ID", "abc")
+	t.Setenv("ERRAND_POLL_INTERVAL", "soon")
+	_, err = config.Load()
+	if err == nil || !strings.Contains(err.Error(), "ERRAND_CHAIN_ID") || !strings.Contains(err.Error(), "ERRAND_POLL_INTERVAL") {
+		t.Fatalf("expected both invalid vars reported, got %v", err)
+	}
+}

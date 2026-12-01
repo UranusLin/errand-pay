@@ -1,0 +1,100 @@
+// Package config loads Errand's runtime configuration from environment
+// variables. Secrets are only ever read from the environment and are never
+// echoed in error messages.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+)
+
+const minSessionSecretLen = 32
+
+// Config is the process configuration.
+type Config struct {
+	RPCURL          string        // ERRAND_RPC_URL
+	ChainID         uint64        // ERRAND_CHAIN_ID
+	DeploymentsPath string        // ERRAND_DEPLOYMENTS
+	DatabaseURL     string        // ERRAND_DATABASE_URL (required)
+	RelayerKey      string        // ERRAND_RELAYER_PK (required for serve; hex, 0x optional)
+	HTTPAddr        string        // ERRAND_HTTP_ADDR
+	PublicOrigin    string        // ERRAND_PUBLIC_ORIGIN (SIWE domain/URI check)
+	SessionSecret   string        // ERRAND_SESSION_SECRET (required, >= 32 bytes)
+	PollInterval    time.Duration // ERRAND_POLL_INTERVAL
+	Confirmations   uint64        // ERRAND_CONFIRMATIONS
+}
+
+// Load reads the configuration from the environment. Every missing or invalid
+// variable is reported in a single joined error.
+func Load() (Config, error) {
+	var errs []error
+	c := Config{
+		RPCURL:          str("ERRAND_RPC_URL", "https://rpc-test.qday.info"),
+		DeploymentsPath: str("ERRAND_DEPLOYMENTS", "contracts/script/deployments/44005.json"),
+		DatabaseURL:     os.Getenv("ERRAND_DATABASE_URL"),
+		RelayerKey:      os.Getenv("ERRAND_RELAYER_PK"),
+		HTTPAddr:        str("ERRAND_HTTP_ADDR", ":8080"),
+		PublicOrigin:    str("ERRAND_PUBLIC_ORIGIN", "http://localhost:3000"),
+		SessionSecret:   os.Getenv("ERRAND_SESSION_SECRET"),
+	}
+
+	var err error
+	if c.ChainID, err = uintVar("ERRAND_CHAIN_ID", 44005); err != nil {
+		errs = append(errs, err)
+	}
+	if c.Confirmations, err = uintVar("ERRAND_CONFIRMATIONS", 2); err != nil {
+		errs = append(errs, err)
+	}
+	if c.PollInterval, err = durationVar("ERRAND_POLL_INTERVAL", 2*time.Second); err != nil {
+		errs = append(errs, err)
+	}
+
+	if c.DatabaseURL == "" {
+		errs = append(errs, errors.New("ERRAND_DATABASE_URL is required"))
+	}
+	switch {
+	case c.SessionSecret == "":
+		errs = append(errs, errors.New("ERRAND_SESSION_SECRET is required"))
+	case len(c.SessionSecret) < minSessionSecretLen:
+		errs = append(errs, fmt.Errorf("ERRAND_SESSION_SECRET must be at least %d bytes", minSessionSecretLen))
+	}
+
+	if err := errors.Join(errs...); err != nil {
+		return Config{}, fmt.Errorf("invalid configuration: %w", err)
+	}
+	return c, nil
+}
+
+func str(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
+}
+
+func uintVar(name string, def uint64) (uint64, error) {
+	v := os.Getenv(name)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.ParseUint(v, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a non-negative integer", name)
+	}
+	return n, nil
+}
+
+func durationVar(name string, def time.Duration) (time.Duration, error) {
+	v := os.Getenv(name)
+	if v == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%s must be a positive duration such as 2s", name)
+	}
+	return d, nil
+}

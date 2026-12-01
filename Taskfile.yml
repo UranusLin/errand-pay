@@ -39,3 +39,36 @@ tasks:
       - |
         set -a && . ./.env && set +a
         forge script script/Deploy.s.sol --rpc-url aevum --broadcast --verify --verifier blockscout --verifier-url https://explorer-test.qday.info/api/
+
+  go:build:
+    desc: Build the errand binary
+    cmds:
+      - go build -o bin/errand ./cmd/errand
+
+  go:test:
+    desc: Run Go tests
+    cmds:
+      - go test ./...
+
+  go:lint:
+    desc: golangci-lint and gofumpt (must print nothing)
+    cmds:
+      - golangci-lint run
+      - |
+        out="$(gofumpt -l .)"
+        if [ -n "$out" ]; then echo "gofumpt needed:"; echo "$out"; exit 1; fi
+
+  go:bindings:
+    desc: Generate Go contract bindings
+    cmds:
+      - echo "implemented in Task 3"
+
+  db:up:
+    desc: Start local Postgres (host port 55432)
+    cmds:
+      - docker compose up -d --wait postgres
+
+  db:down:
+    desc: Stop local Postgres
+    cmds:
+      - docker compose down
