@@ -1,14 +1,27 @@
 package commerce
 
 import (
-	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 )
+
+var (
+	offerIDRE      = regexp.MustCompile(`^[A-Za-z0-9_\-:.]+$`)
+	carrierRE      = regexp.MustCompile(`^[A-Z0-9]{2,3}$`)
+	flightNumberRE = regexp.MustCompile(`^[A-Z0-9]{1,8}$`)
+)
+
+// isCanonicalDecimal rejects leading zeros (a single 0 before the point is fine).
+func isCanonicalDecimal(s string) bool {
+	whole, _, ok := splitDecimal(s)
+	return ok && (whole == "0" || whole[0] != '0')
+}
 
 // FlightItem is what the merchant commits to in a cart. Its Hash goes on chain as
 // Cart.itemsHash. Field order is the canonical JSON key order; do not reorder.
@@ -48,8 +61,17 @@ func ItemsHashMatches(item FlightItem, itemsHash common.Hash) bool {
 
 // Validate reports the first rule the item breaks.
 func (i FlightItem) Validate() error {
-	if i.OfferID == "" {
-		return errors.New("offerId: empty")
+	if err := checkText("offerId", i.OfferID); err != nil {
+		return err
+	}
+	if !offerIDRE.MatchString(i.OfferID) || len(i.OfferID) > 128 {
+		return fmt.Errorf("offerId %q: must be 1..128 characters of A-Z a-z 0-9 _ - : and .", i.OfferID)
+	}
+	if !carrierRE.MatchString(i.Carrier) {
+		return fmt.Errorf("carrier %q: must be 2-3 characters of A-Z 0-9", i.Carrier)
+	}
+	if !flightNumberRE.MatchString(i.FlightNumber) {
+		return fmt.Errorf("flightNumber %q: must be 1-8 characters of A-Z 0-9", i.FlightNumber)
 	}
 	if err := checkIATA("origin", i.Origin); err != nil {
 		return err
@@ -78,11 +100,11 @@ func (i FlightItem) Validate() error {
 	if err := checkRFC3339("arriveAt", i.ArriveAt); err != nil {
 		return err
 	}
-	if !isDecimal(i.PriceUSD, 2, 2) {
+	if !isCanonicalDecimal(i.PriceUSD) || !isDecimal(i.PriceUSD, 2, 2) {
 		return fmt.Errorf("priceUsd %q: must be a non-negative decimal with exactly 2 fractional digits", i.PriceUSD)
 	}
-	if !isDecimal(i.Rate, 0, 6) {
-		return fmt.Errorf("rate %q: must be a decimal with at most 6 fractional digits", i.Rate)
+	if !isCanonicalDecimal(i.Rate) || !isDecimal(i.Rate, 0, 6) || strings.HasSuffix(i.Rate, "0") && strings.Contains(i.Rate, ".") {
+		return fmt.Errorf("rate %q: must be a canonical decimal (no leading zeros, no trailing fractional zeros) with at most 6 fractional digits", i.Rate)
 	}
 	if r, err := parseRate(i.Rate); err != nil || r.Sign() <= 0 {
 		return fmt.Errorf("rate %q: must be positive", i.Rate)

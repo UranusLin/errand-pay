@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
-	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -58,16 +57,43 @@ func checkRange(field string, v, lo, hi int) error {
 	return nil
 }
 
-func checkRFC3339(field, v string) error {
-	if _, err := time.Parse(time.RFC3339, v); err != nil {
-		return fmt.Errorf("%s %q: must be RFC 3339", field, v)
+// checkText is the one predicate every free-text string that enters a hash must pass:
+// valid UTF-8; no Cc control characters; no U+2028/U+2029 (Go escapes them, JS does not); no
+// Cf format characters (zero-width and bidi marks let displayed text differ from what was
+// approved); no leading or trailing whitespace. Empty is allowed here; callers add length rules.
+func checkText(field, s string) error {
+	if !utf8.ValidString(s) {
+		return fmt.Errorf("%s: invalid UTF-8", field)
+	}
+	for _, r := range s {
+		switch {
+		case unicode.IsControl(r):
+			return fmt.Errorf("%s: contains control character U+%04X", field, r)
+		case r == '\u2028' || r == '\u2029':
+			return fmt.Errorf("%s: contains line/paragraph separator U+%04X", field, r)
+		case unicode.Is(unicode.Cf, r):
+			return fmt.Errorf("%s: contains format character U+%04X", field, r)
+		}
+	}
+	if s != "" {
+		first, _ := utf8.DecodeRuneInString(s)
+		last, _ := utf8.DecodeLastRuneInString(s)
+		if unicode.IsSpace(first) || unicode.IsSpace(last) {
+			return fmt.Errorf("%s: leading or trailing whitespace", field)
+		}
 	}
 	return nil
 }
 
-func noControl(s string) bool {
-	if !utf8.ValidString(s) {
-		return false
+var rfc3339StrictRE = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(Z|[+-]\d{2}:\d{2})$`)
+
+// checkRFC3339 requires RFC 3339 with no fractional seconds and an explicit offset or Z.
+func checkRFC3339(field, v string) error {
+	if !rfc3339StrictRE.MatchString(v) {
+		return fmt.Errorf("%s %q: must be RFC 3339 without fractional seconds, with Z or a numeric offset", field, v)
 	}
-	return !strings.ContainsFunc(s, unicode.IsControl)
+	if _, err := time.Parse(time.RFC3339, v); err != nil {
+		return fmt.Errorf("%s %q: must be RFC 3339", field, v)
+	}
+	return nil
 }

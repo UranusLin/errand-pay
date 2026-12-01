@@ -85,10 +85,7 @@ func (c Constraints) Validate() error {
 	if utf8.RuneCountInString(c.Note) > 280 {
 		return errors.New("note: longer than 280 characters")
 	}
-	if !noControl(c.Note) {
-		return errors.New("note: contains control characters or invalid UTF-8")
-	}
-	return nil
+	return checkText("note", c.Note)
 }
 
 // CanonicalJSON returns the bytes that Hash covers.

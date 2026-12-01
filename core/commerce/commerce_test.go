@@ -104,6 +104,14 @@ func TestConstraintsValidate_table(t *testing.T) {
 		"note long":     func(c *Constraints) { c.Note = strings.Repeat("a", 281) },
 		"note ctrl":     func(c *Constraints) { c.Note = "a\nb" },
 		"note nul":      func(c *Constraints) { c.Note = "a\x00" },
+		"note U+2028":   func(c *Constraints) { c.Note = "a\u2028b" },
+		"note U+2029":   func(c *Constraints) { c.Note = "a\u2029b" },
+		"note ZWSP":     func(c *Constraints) { c.Note = "a\u200bb" },
+		"note bidi":     func(c *Constraints) { c.Note = "a\u202eb" },
+		"note DEL":      func(c *Constraints) { c.Note = "a\x7fb" },
+		"note bad utf8": func(c *Constraints) { c.Note = "a\xffb" },
+		"note lead sp":  func(c *Constraints) { c.Note = " a" },
+		"note trail sp": func(c *Constraints) { c.Note = "a\u00a0" },
 	}
 	for name, f := range cases {
 		c := baseConstraints()
@@ -136,24 +144,41 @@ func TestNormalizeConstraints(t *testing.T) {
 func TestFlightItemValidate_table(t *testing.T) {
 	require.NoError(t, baseItem().Validate())
 	cases := map[string]func(*FlightItem){
-		"offer":      func(i *FlightItem) { i.OfferID = "" },
-		"origin":     func(i *FlightItem) { i.Origin = "tpe" },
-		"same":       func(i *FlightItem) { i.Destination = "TPE" },
-		"date":       func(i *FlightItem) { i.Date = "2026-13-01" },
-		"cabin":      func(i *FlightItem) { i.Cabin = "coach" },
-		"adults":     func(i *FlightItem) { i.Adults = 0 },
-		"stops":      func(i *FlightItem) { i.Stops = 6 },
-		"stops neg":  func(i *FlightItem) { i.Stops = -1 },
-		"depart":     func(i *FlightItem) { i.DepartAt = "2026-12-20 08:30" },
-		"arrive":     func(i *FlightItem) { i.ArriveAt = "" },
-		"price 1dp":  func(i *FlightItem) { i.PriceUSD = "268.0" },
-		"price 3dp":  func(i *FlightItem) { i.PriceUSD = "268.001" },
-		"price neg":  func(i *FlightItem) { i.PriceUSD = "-1.00" },
-		"price int":  func(i *FlightItem) { i.PriceUSD = "268" },
-		"price exp":  func(i *FlightItem) { i.PriceUSD = "1e2" },
-		"rate zero":  func(i *FlightItem) { i.Rate = "0" },
-		"rate 7dp":   func(i *FlightItem) { i.Rate = "0.0000001" },
-		"rate empty": func(i *FlightItem) { i.Rate = "" },
+		"offer":              func(i *FlightItem) { i.OfferID = "" },
+		"origin":             func(i *FlightItem) { i.Origin = "tpe" },
+		"same":               func(i *FlightItem) { i.Destination = "TPE" },
+		"date":               func(i *FlightItem) { i.Date = "2026-13-01" },
+		"cabin":              func(i *FlightItem) { i.Cabin = "coach" },
+		"adults":             func(i *FlightItem) { i.Adults = 0 },
+		"stops":              func(i *FlightItem) { i.Stops = 6 },
+		"stops neg":          func(i *FlightItem) { i.Stops = -1 },
+		"depart":             func(i *FlightItem) { i.DepartAt = "2026-12-20 08:30" },
+		"arrive":             func(i *FlightItem) { i.ArriveAt = "" },
+		"price 1dp":          func(i *FlightItem) { i.PriceUSD = "268.0" },
+		"price 3dp":          func(i *FlightItem) { i.PriceUSD = "268.001" },
+		"price neg":          func(i *FlightItem) { i.PriceUSD = "-1.00" },
+		"price int":          func(i *FlightItem) { i.PriceUSD = "268" },
+		"price exp":          func(i *FlightItem) { i.PriceUSD = "1e2" },
+		"rate zero":          func(i *FlightItem) { i.Rate = "0" },
+		"rate 7dp":           func(i *FlightItem) { i.Rate = "0.0000001" },
+		"rate empty":         func(i *FlightItem) { i.Rate = "" },
+		"rate trailing zero": func(i *FlightItem) { i.Rate = "0.010" },
+		"rate 1.0":           func(i *FlightItem) { i.Rate = "1.0" },
+		"rate leading zero":  func(i *FlightItem) { i.Rate = "01" },
+		"price leading zero": func(i *FlightItem) { i.PriceUSD = "007.00" },
+		"offer chars":        func(i *FlightItem) { i.OfferID = "off 1" },
+		"offer U+2028":       func(i *FlightItem) { i.OfferID = "off\u2028" },
+		"offer long":         func(i *FlightItem) { i.OfferID = strings.Repeat("a", 129) },
+		"offer unicode":      func(i *FlightItem) { i.OfferID = "off_é" },
+		"carrier empty":      func(i *FlightItem) { i.Carrier = "" },
+		"carrier lower":      func(i *FlightItem) { i.Carrier = "jl" },
+		"carrier long":       func(i *FlightItem) { i.Carrier = "JLXX" },
+		"flightno empty":     func(i *FlightItem) { i.FlightNumber = "" },
+		"flightno space":     func(i *FlightItem) { i.FlightNumber = "JL 802" },
+		"flightno long":      func(i *FlightItem) { i.FlightNumber = "JL1234567" },
+		"depart fraction":    func(i *FlightItem) { i.DepartAt = "2026-12-20T08:30:00.5+08:00" },
+		"depart no offset":   func(i *FlightItem) { i.DepartAt = "2026-12-20T08:30:00" },
+		"depart lower z":     func(i *FlightItem) { i.ArriveAt = "2026-12-20T08:30:00z" },
 	}
 	for name, f := range cases {
 		i := baseItem()
@@ -162,6 +187,10 @@ func TestFlightItemValidate_table(t *testing.T) {
 	}
 	i := baseItem()
 	i.PriceUSD, i.Rate = "0.00", "1"
+	require.NoError(t, i.Validate())
+	i.PriceUSD, i.Rate = "0.50", "0.01"
+	require.NoError(t, i.Validate())
+	i.DepartAt, i.ArriveAt = "2026-12-20T00:30:00Z", "2026-12-20T05:00:00-05:00"
 	require.NoError(t, i.Validate())
 }
 
@@ -196,6 +225,11 @@ func TestSatisfies_table(t *testing.T) {
 	// locally even though it is Dec 19 in UTC.
 	i := baseItem()
 	i.DepartAt = "2026-12-20T00:30:00+08:00"
+	require.NoError(t, i.Satisfies(c))
+
+	// Other direction: 23:30-05:00 is Dec 21 in UTC but still Dec 20 in its own offset.
+	i = baseItem()
+	i.DepartAt = "2026-12-20T23:30:00-05:00"
 	require.NoError(t, i.Satisfies(c))
 
 	// stops within max is fine
