@@ -588,8 +588,11 @@ func TestFindOrderByIdempotencyKey_pageCapIsInconclusive(t *testing.T) {
 
 func TestFindOrderByIdempotencyKey_untrustworthyListingIsInconclusive(t *testing.T) {
 	for name, body := range map[string]string{
-		"no meta":     `{"data":[]}`,
-		"cursor loop": `{"data":[],"meta":{"after":"same"}}`,
+		"no meta":                `{"data":[]}`,
+		"cursor loop":            `{"data":[],"meta":{"after":"same"}}`,
+		"meta without after key": `{"data":[],"meta":{"limit":50}}`,
+		"after empty string":     `{"data":[],"meta":{"after":""}}`,
+		"after wrong type":       `{"data":[],"meta":{"after":7}}`,
 	} {
 		c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) })
 		res, err := c.FindOrderByIdempotencyKey(context.Background(), "k")

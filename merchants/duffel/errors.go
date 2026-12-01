@@ -99,8 +99,10 @@ func IsPriceChanged(err error) bool {
 	return hasCode(err, "price_changed", "payment_amount_does_not_match_order_amount", "payment_currency_does_not_match_order_currency")
 }
 
-// IsRetryable reports a transient failure (429, 5xx, transport). Whether a
-// retry is safe is the caller's decision, in particular for CreateOrder.
+// IsRetryable reports a transient failure (429, 5xx, transport). It is false
+// for an *AmbiguousOrderError (resending could double-book), order_not_created
+// and oversized responses. Whether a retry is safe is otherwise the caller's
+// decision.
 func IsRetryable(err error) bool {
 	if IsAmbiguous(err) {
 		return false // resending could double-book

@@ -14,10 +14,11 @@ type Client interface {
 	SearchOffers(ctx context.Context, q OfferQuery) ([]Offer, error)
 	// GetOffer calls GET /air/offers/{id} (fresh price and expiry).
 	GetOffer(ctx context.Context, offerID string) (Offer, error)
-	// CreateOrder calls POST /air/orders. It is never retried after a 5xx or
-	// transport error. When the outcome is unknown it returns an
-	// *AmbiguousOrderError (IsAmbiguous): reconcile with FindOrderByIdempotencyKey
-	// instead of resending.
+	// CreateOrder calls POST /air/orders. Only a 429 is retried (Duffel rejected
+	// the request unprocessed); a 5xx, 408, transport error, timeout or unusable
+	// 2xx body is never retried and is returned as an *AmbiguousOrderError
+	// (IsAmbiguous, order may exist): reconcile with FindOrderByIdempotencyKey
+	// instead of resending. Instant orders require TotalAmount and Currency.
 	CreateOrder(ctx context.Context, r OrderRequest) (Order, error)
 	// FindOrderByIdempotencyKey scans GET /air/orders (up to maxFindPages pages
 	// of 50, following meta.after) for an order whose metadata.idempotency_key
@@ -91,13 +92,17 @@ type OrderRequest struct {
 	OfferID    string
 	Passengers []Passenger
 	Hold       bool
-	// TotalAmount and Currency are the quoted price for an instant payment. If
-	// empty the client fetches the offer first. A moved price makes Duffel
-	// answer price_changed.
+	// TotalAmount and Currency are the quoted price paid from the Duffel
+	// balance. They are REQUIRED for instant orders (CreateOrder returns an
+	// error without sending anything if either is empty; the offer is never
+	// fetched implicitly). Hold orders send no payment and ignore them. A moved
+	// price makes Duffel answer price_changed.
 	TotalAmount, Currency string
-	// IdempotencyKey is sent as the Idempotency-Key header and as
-	// metadata.idempotency_key. Duffel does not document server-side
-	// de-duplication, so this is a correlation key, not a guarantee.
+	// IdempotencyKey is sent only as the order's metadata.idempotency_key. No
+	// Idempotency-Key header is sent. Duffel documents no idempotency or
+	// de-duplication, so this is a reconciliation tag, not a dedupe guarantee:
+	// resending the same key can book twice. Use FindOrderByIdempotencyKey to
+	// find out whether an order with this key already exists.
 	IdempotencyKey string
 }
 
@@ -112,7 +117,9 @@ type Order struct {
 
 // FindResult is the outcome of FindOrderByIdempotencyKey.
 type FindResult struct {
-	Order      Order
-	Found      bool
-	Conclusive bool // true if Found, or the whole listing was scanned without a match
+	Order Order
+	Found bool
+	// Conclusive is true if Found, or the whole listing was scanned without a
+	// match. Found=false with Conclusive=false means UNKNOWN: do not re-book.
+	Conclusive bool
 }

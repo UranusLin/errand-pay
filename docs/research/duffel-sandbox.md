@@ -132,8 +132,10 @@ UNVERIFIED. What we did:
   free-form key/value object that Duffel does not interpret,
   https://duffel.com/docs/api/v2/orders/create-order; do not store sensitive data in it). No `Idempotency-Key`
   header is sent: Duffel documents none, and Go's transport treats a POST carrying that header as safely replayable,
-  so a stale keep-alive reset could silently double-send the order. The header alone is what makes the POST replayable
-  (verified by mutation test); `GetBody` is additionally cleared as belt and braces.
+  so a stale keep-alive reset could silently double-send the order. Go replays a POST only when it carries an
+  `Idempotency-Key` header AND its body is replayable (`GetBody` set or no body). A mutation test showed that header +
+  `GetBody` set double-sends, while header + `GetBody` cleared, or no header, does not. We send no header (the safeguard)
+  and also clear `GetBody` (belt and braces).
 - Consequence: nothing guarantees server-side de-duplication. The client NEVER auto-retries `POST /air/orders` after a
   5xx, timeout or connection error; it returns `*AmbiguousOrderError` (`IsAmbiguous`), and the caller must reconcile
   with `FindOrderByIdempotencyKey` before deciding anything. It only retries on 429, where Duffel rejected the request

@@ -33,9 +33,10 @@ var errTooLarge = errors.New("response too large")
 // 5xx is retried only for calls that are safe to repeat; POST /air/orders is
 // not, because Duffel documents no server-side idempotency, so a 5xx or
 // timeout there leaves the outcome unknown and is returned as an
-// *AmbiguousOrderError. The order POST also carries no Idempotency-Key header
-// and no GetBody: either would let Go's transport silently replay it on a
-// stale keep-alive connection.
+// *AmbiguousOrderError. Go's transport silently replays a POST on a stale
+// keep-alive connection only if it carries an Idempotency-Key header and its
+// body is replayable; the order POST sends no such header (the safeguard) and
+// also clears GetBody (belt and braces).
 type httpClient struct {
 	token   string
 	base    string
@@ -81,7 +82,7 @@ type callOpts struct {
 }
 
 // do returns the decoded 2xx body in out. Non-2xx become *APIError, transport
-// failures *TransportError, an oversized body a plain error; decode failures
+// failures *TransportError, an oversized body a *TransportError wrapping errTooLarge; decode failures
 // are returned as decodeError so callers can treat them as ambiguous.
 func (c *httpClient) do(ctx context.Context, method, path string, in, out any, o callOpts) error {
 	var payload []byte
@@ -487,10 +488,8 @@ func (c *httpClient) FindOrderByIdempotencyKey(ctx context.Context, key string) 
 			path += "&after=" + url.QueryEscape(after)
 		}
 		var out struct {
-			Data []wireOrder `json:"data"`
-			Meta *struct {
-				After *string `json:"after"`
-			} `json:"meta"`
+			Data []wireOrder                `json:"data"`
+			Meta map[string]json.RawMessage `json:"meta"`
 		}
 		if err := c.do(ctx, "GET", path, nil, &out, callOpts{retry5xx: true}); err != nil {
 			return FindResult{}, err
@@ -504,13 +503,18 @@ func (c *httpClient) FindOrderByIdempotencyKey(ctx context.Context, key string) 
 				return FindResult{Order: o, Found: true, Conclusive: true}, nil
 			}
 		}
-		if out.Meta == nil {
-			return FindResult{}, nil // no pagination info: cannot trust the listing
+		// Only an explicit "after": null means the listing is exhausted; a
+		// missing meta or a missing/odd "after" cannot be trusted.
+		raw, hasAfter := out.Meta["after"]
+		if !hasAfter {
+			return FindResult{}, nil
 		}
-		if out.Meta.After == nil || *out.Meta.After == "" {
-			return FindResult{Conclusive: true}, nil // listing exhausted
+		if string(raw) == "null" {
+			return FindResult{Conclusive: true}, nil
 		}
-		after = *out.Meta.After
+		if err := json.Unmarshal(raw, &after); err != nil || after == "" {
+			return FindResult{}, nil
+		}
 		if seenCursors[after] {
 			return FindResult{}, nil // cursor loop: untrustworthy
 		}
