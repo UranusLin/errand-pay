@@ -142,3 +142,22 @@ describe("usdToBase (mirrors core/commerce TestToBaseUnits_table)", async () => 
     expect(() => usdToBase("340282366920938463463374607431768.22", "1")).toThrow(/too large/);
   });
 });
+
+describe("baseToUsd / formatDualFromBase / canonicalUsd", () => {
+  it("converts base units back to USD at the demo rate, half up", async () => {
+    const { baseToUsd, formatDualFromBase, canonicalUsd } = await import("./amount");
+    expect(baseToUsd("1050000", "0.01")).toBe("105.00");
+    expect(baseToUsd("3000000", "0.01")).toBe("300.00");
+    expect(baseToUsd("1", "0.01")).toBe("0.00");
+    expect(baseToUsd("5000", "0.01")).toBe("0.50");
+    expect(baseToUsd("5", "0.01")).toBe("0.00");
+    expect(baseToUsd("50", "0.01")).toBe("0.01"); // 0.005 → 0.01
+    expect(baseToUsd("10", "0")).toBeNull();
+    expect(baseToUsd("x", "0.01")).toBeNull();
+    expect(formatDualFromBase("1050000", "0.01")).toBe("$105.00 → 1.05 tUSD8 (demo rate 1:100)");
+    expect(formatDualFromBase("1050000", null)).toBe("1.05 tUSD8");
+    expect(canonicalUsd("300")).toBe("300.00");
+    expect(canonicalUsd("12.5")).toBe("12.50");
+    expect(canonicalUsd("0300.1")).toBe("300.10");
+  });
+});

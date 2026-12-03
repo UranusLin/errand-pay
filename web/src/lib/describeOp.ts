@@ -110,15 +110,17 @@ function body(d: DecodedOp, ctx: DescribeContext): { headline: string; lines: Su
         d.merchants.length === 0
           ? [{ label: "Merchants", value: "any allowed payee", kind: "text" }]
           : d.merchants.map((m, i) => addr(d.merchants.length === 1 ? "Merchant" : `Merchant ${i + 1}`, m, ctx));
+      const left = ctx.now !== undefined ? Number(d.expiry) - Math.floor(ctx.now) : null;
+      const inMin = left === null ? "" : left <= 0 ? " (already passed)" : ` (in ${Math.max(1, Math.round(left / 60))} min)`;
       return {
         headline: `You are authorising up to ${budget} for this task.`,
         lines: [
           amount("Budget", d.budget, ctx.usdBudget ? `${groupUsd(ctx.usdBudget)} at demo rate ${ctx.rate}` : undefined),
-          amount("Hot allowance", d.hotAllowance),
           amount("Max per purchase", d.maxPerPurchase, ctx.usdMaxPerPurchase ? `${groupUsd(ctx.usdMaxPerPurchase)}` : undefined),
-          { label: "Task expires", value: utc(d.expiry), kind: "time" },
-          addr("Session key", d.sessionKey, ctx),
+          { label: "Task expires", value: `${utc(d.expiry)}${inMin}`, kind: "time" },
           ...merchants,
+          addr("Session key", d.sessionKey, ctx),
+          amount("Hot allowance", d.hotAllowance),
           { label: "Task ID", value: d.taskId, kind: "text" },
           { label: "Constraints hash", value: d.constraintsHash, kind: "text" },
         ],

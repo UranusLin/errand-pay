@@ -1,0 +1,79 @@
+import { describe, expect, it } from "vitest";
+import { ApiError } from "./api";
+import { MERCHANT_FAILURE, canConfirmOrDispute, createLimiter, escrowLabel, merchantViewOfError, parseMerchantOrder, parseOrders } from "./orders";
+
+const K = `0x${"5e".repeat(32)}`;
+const M = "0x90F79bf6EB2c4f870365E785982E1f101E93b906";
+const problem = (status: number) => new ApiError({ type: "urn:errand:problem:x", title: "x", status, detail: "upstream said <script>" });
+
+describe("order rows", () => {
+  it("parses indexed orders, dropping malformed ones", () => {
+    const rows = parseOrders({
+      items: [
+        { orderKey: K, orderId: K, taskId: K, merchant: M.toLowerCase(), amount: "2680000", fulfillBy: 1893456000, status: "fulfilled", proofHash: null },
+        { orderKey: "0x1", merchant: M, amount: "1", status: "created" },
+        { orderKey: K, merchant: M, amount: "-1", status: "created" },
+      ],
+    });
+    expect(rows).toEqual([{ orderKey: K, orderId: K, taskId: K, merchant: M, amount: "2680000", fulfillBy: 1893456000, status: "fulfilled", proofHash: null }]);
+  });
+
+  it("escrow labels; confirm/dispute only while fulfilled", () => {
+    expect(escrowLabel("created").label).toBe("Paid into escrow");
+    expect(escrowLabel("brand_new").label).toBe("Unknown escrow state");
+    expect(canConfirmOrDispute({ status: "fulfilled" })).toBe(true);
+    for (const s of ["created", "released", "disputed", "refunded"]) expect(canConfirmOrDispute({ status: s })).toBe(false);
+  });
+
+  it("merchant status and failure codes map to our sentences; unknown codes get a generic one; refs are validated", () => {
+    expect(parseMerchantOrder({ status: "booking", failure: "rebooking", bookingReference: "ABC123", rebooked: true })).toEqual({
+      kind: "ok",
+      status: "booking",
+      label: "Booking the flight",
+      bookingReference: "ABC123",
+      rebooked: true,
+      failure: "The merchant is rebooking the identical flight.",
+    });
+    expect(parseMerchantOrder({ status: "cancelled", failure: "brand_new_code" }).kind === "ok" && parseMerchantOrder({ status: "cancelled", failure: "brand_new_code" })).toMatchObject({
+      failure: "The merchant reported a problem with this order.",
+    });
+    expect(parseMerchantOrder({ status: "<b>", bookingReference: "<img>" })).toMatchObject({ label: "Status unknown", bookingReference: "" });
+    for (const code of ["no_quote", "booking_failed", "unknown_outcome_needs_manual_check", "unpaid_booking_needs_manual_cancel", "chain_lagging"]) {
+      expect(MERCHANT_FAILURE[code]).toBeDefined();
+    }
+  });
+
+  it("404 → pending at the merchant, 502 → unreachable, other → error (never the upstream text)", () => {
+    expect(merchantViewOfError(problem(404))).toEqual({ kind: "pending" });
+    expect(merchantViewOfError(problem(502))).toEqual({ kind: "unreachable" });
+    expect(merchantViewOfError(problem(500)).kind).toBe("error");
+  });
+});
+
+describe("createLimiter", () => {
+  it("runs at most n at once, in order", async () => {
+    const limit = createLimiter(3);
+    let active = 0;
+    let peak = 0;
+    const order: number[] = [];
+    const job = (i: number) =>
+      limit(async () => {
+        active++;
+        peak = Math.max(peak, active);
+        await new Promise((r) => setTimeout(r, 5));
+        order.push(i);
+        active--;
+        return i;
+      });
+    const out = await Promise.all([1, 2, 3, 4, 5, 6, 7].map(job));
+    expect(out).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(peak).toBe(3);
+    expect(order.slice(0, 3).sort()).toEqual([1, 2, 3]);
+  });
+
+  it("a failing job frees its slot", async () => {
+    const limit = createLimiter(1);
+    await expect(limit(async () => Promise.reject(new Error("x")))).rejects.toThrow("x");
+    await expect(limit(async () => 2)).resolves.toBe(2);
+  });
+});

@@ -5,29 +5,8 @@ import { problemMessage } from "@/lib/api";
 import { explorerTx } from "@/lib/chain";
 import type { OpSummary } from "@/lib/describeOp";
 import type { OwnerOpState } from "@/lib/ownerOp";
+import { revertCopy } from "@/lib/revertCopy";
 import { CopyButton, ExternalLink, StatusPill, Tick, cx, type Tone } from "./ui";
-
-/** Plain-language names for the vault's custom errors. Unknown names are shown as is. */
-const ERROR_COPY: Record<string, string> = {
-  ThresholdAboveLimit: "The auto-approve threshold can't be above the daily limit.",
-  NotOwner: "This wallet is not the vault's owner.",
-  NonceUsed: "This signed operation was already used. Try again to sign a fresh one.",
-  Expired: "The signature expired before it was relayed. Try again.",
-  InvalidSignature: "The signature didn't match the vault owner.",
-  ZeroAddress: "The zero address can't be used here.",
-  NotAllowedPayee: "That address is not on the vault's payee list.",
-  DailyLimitExceeded: "That would exceed today's limit.",
-  VaultPaused: "The vault is paused.",
-  GasLimitTooHigh: "The operation needs more gas than the demo relayer sponsors.",
-  NonceConsumed: "The relayer's transaction was replaced. Nothing changed; try again.",
-};
-
-export function revertCopy(errorName?: string, reason?: string): string {
-  if (errorName && ERROR_COPY[errorName]) return ERROR_COPY[errorName]!;
-  if (reason) return `The contract rejected it: ${reason}`;
-  if (errorName) return `The contract rejected it: ${errorName}`;
-  return "The transaction failed on chain.";
-}
 
 /**
  * What the user is about to sign, built only from the verified calldata: one sentence, then

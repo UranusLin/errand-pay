@@ -131,3 +131,39 @@ export function usdToBase(usd: string, rate: string): bigint {
   if (out > MAX_UINT128) throw new AmountError("That amount is too large.");
   return out;
 }
+
+/**
+ * tUSD8 base units → USD at the demo rate ("1050000", "0.01" → "105.00"), rounded half up to
+ * cents. Display only (the reverse of usdToBase); null when the rate is unusable.
+ */
+export function baseToUsd(base: string | bigint, rate: string): string | null {
+  const micros = rateMicro(rate);
+  if (micros === null) return null;
+  let b: bigint;
+  try {
+    b = toBase(base);
+  } catch {
+    return null;
+  }
+  const cents = (2n * b * 100n + micros) / (2n * micros);
+  return `${cents / 100n}.${(cents % 100n).toString().padStart(2, "0")}`;
+}
+
+/** "$105.00 → 1.05 tUSD8 (demo rate 1:100)" from base units, or "1.05 tUSD8" without a rate. */
+export function formatDualFromBase(base: string | bigint, rate: string | null | undefined): string {
+  const usd = rate ? baseToUsd(base, rate) : null;
+  if (usd === null || !rate) {
+    try {
+      return formatToken(base);
+    } catch {
+      return "? tUSD8";
+    }
+  }
+  return formatDual(usd, base, rate);
+}
+
+/** Canonical USD for the API: "300" → "300.00", "12.5" → "12.50" (input already validated). */
+export function canonicalUsd(usd: string): string {
+  const cents = parseUnits(usd, 2);
+  return `${cents / 100n}.${(cents % 100n).toString().padStart(2, "0")}`;
+}

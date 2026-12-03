@@ -14,6 +14,8 @@ export interface ApiProblem {
   retryAfter?: number;
   requestId?: string;
   txId?: string;
+  /** validation-failed: which fields, with the server's message (plain text, capped). */
+  fields?: { field: string; message: string }[];
 }
 
 export class ApiError extends Error {
@@ -82,6 +84,13 @@ export async function parseProblem(res: Response): Promise<ApiProblem> {
   if (requestId) p.requestId = requestId;
   if (txId) p.txId = txId;
   if (retryAfter !== undefined) p.retryAfter = retryAfter;
+  if (Array.isArray(body.fields)) {
+    const fields = body.fields
+      .filter((f): f is { field: string; message: string } => !!f && typeof f === "object" && typeof f.field === "string" && typeof f.message === "string")
+      .slice(0, 20)
+      .map((f) => ({ field: f.field.slice(0, 64), message: f.message.slice(0, 200) }));
+    if (fields.length) p.fields = fields;
+  }
   return p;
 }
 
@@ -159,6 +168,30 @@ export function problemMessage(p: ApiProblem): string {
       return `The demo's daily budget for new vaults is used up. ${wait}`;
     case "daily-relay-cap":
       return `The demo relayer's daily transaction budget is used up. ${wait}`;
+    case "agent-runs-hourly":
+      return `You started the most agent runs allowed in an hour. ${wait}`;
+    case "agent-runs-daily":
+      return `The demo's agent runs for today are used up. ${wait}`;
+    case "agent-drafts-daily":
+      return `You drafted the most tasks allowed in 24 hours. ${wait}`;
+    case "agent-drafts-global":
+      return `The demo's task drafts for today are used up. ${wait}`;
+    case "agent-too-many-streams":
+      return `Too many task consoles are open for your account. Close one. ${wait}`;
+    case "agent-unavailable":
+      return "The agent is not configured on this server.";
+    case "agent-task-status":
+      return "This draft is no longer open. Start a new task.";
+    case "agent-intent-expired":
+      return "This draft's signing window expired. Start a new task.";
+    case "agent-conflict":
+      return "The task was changed at the same time elsewhere. Try again.";
+    case "agent-merchant-not-allowed":
+      return "A merchant you chose is not on your vault's allowlist. Untick it, allow it on the Vault page, or turn on the blocked-purchase demo.";
+    case "merchant-unavailable":
+      return "The merchant could not be reached.";
+    case "vault-not-deployed":
+      return "Create your vault first.";
   }
   if (problemKind(p) === "deadline-expired") return "That took too long to sign. Start again.";
   if (problemKind(p) === "bad-signer") {
@@ -169,6 +202,7 @@ export function problemMessage(p: ApiProblem): string {
   if (p.status === 401) return "Your session ended. Sign in again.";
   if (p.status === 500) return "Something went wrong on the server.";
   if (p.status === 503) return "The chain or the server is unavailable right now. Try again shortly.";
+  if (p.status === 429) return `Slow down. ${wait}`;
   return p.detail || p.title;
 }
 

@@ -244,9 +244,25 @@ async function afterRelay(txId: string, confirm: Confirm, deps: OwnerOpDeps, emi
   return emit(await pollRead(confirm, out.ref, deps));
 }
 
+/**
+ * An already-prepared payload from another endpoint (createTask: POST /agent/tasks/{id}/confirm
+ * returns `prepared`). Called once per run, so each retry gets a fresh nonce. It returns the
+ * params verifyPrepared compares the calldata with (built from what the owner confirmed) and may
+ * override the read that confirms indexing. Throw `{ name: "PreparedMismatch" }` when the response
+ * disagrees with the owner's input: that is refused like any other mismatch, nothing signed.
+ */
+export type InjectedPrepare = (deps: OwnerOpDeps) => Promise<{
+  prepared: PreparedOp;
+  params: Record<string, unknown>;
+  confirm?: Confirm;
+}>;
+
 export interface OwnerOpRequest {
   op: OwnerOpName;
-  params: Record<string, unknown>;
+  /** Required unless `prepare` is given (then the params come from it). */
+  params?: Record<string, unknown>;
+  /** Replaces POST /vault/ops/prepare; verification, signing, relay and polling are unchanged. */
+  prepare?: InjectedPrepare;
   confirm: Confirm;
   /** The owner's vault (from GET /vault): the typed data must be for this verifyingContract. */
   vault: string;
@@ -271,19 +287,30 @@ export async function runOwnerOp(req: OwnerOpRequest, deps: OwnerOpDeps): Promis
   try {
     emit({ state: "preparing" });
     let prep: PreparedOp;
+    let params = req.params;
+    let confirm = req.confirm;
     try {
-      prep = await api<PreparedOp>(deps, "/api/v1/vault/ops/prepare", {
-        method: "POST",
-        json: { op: req.op, params: req.params },
-      });
+      if (req.prepare) {
+        const injected = await req.prepare(deps);
+        prep = injected.prepared;
+        params = injected.params;
+        if (injected.confirm) confirm = injected.confirm;
+      } else {
+        prep = await api<PreparedOp>(deps, "/api/v1/vault/ops/prepare", {
+          method: "POST",
+          json: { op: req.op, params: req.params },
+        });
+      }
     } catch (e) {
       if (isAbort(e)) throw e;
+      if (e instanceof Error && e.name === "PreparedMismatch") return emit({ state: "error", message: MISMATCH_MESSAGE, detail: e.message });
       return emit(errorState(e));
     }
     checkAbort(deps);
+    if (!params) return emit({ state: "error", message: MISMATCH_MESSAGE, detail: "no request to verify against" });
 
     const nowS = Math.floor(deps.now() / 1000);
-    const v = verifyPrepared({ op: req.op, params: req.params, display: req.display }, prep, req.vault, nowS);
+    const v = verifyPrepared({ op: req.op, params, display: req.display }, prep, req.vault, nowS);
     if (!v.ok) return emit({ state: "error", message: v.kind === "clock" ? CLOCK_MESSAGE : MISMATCH_MESSAGE, detail: v.reason });
 
     const vaultCheck = deps.checkVault ? await deps.checkVault(req.vault) : "match";
@@ -340,7 +367,7 @@ export async function runOwnerOp(req: OwnerOpRequest, deps: OwnerOpDeps): Promis
     }
     relayed = tx.id;
     emit({ state: "relaying", txId: tx.id, txHash: tx.txHash });
-    return await afterRelay(tx.id, req.confirm, deps, emit);
+    return await afterRelay(tx.id, confirm, deps, emit);
   } catch (e) {
     if (isAbort(e)) {
       if (relayed) deps.onAbandoned?.(relayed);

@@ -72,16 +72,25 @@ describe("describeOp", () => {
   };
 
   it("createTask leads with the budget and lists every merchant and the session key in full", () => {
-    const s = describeOp(task, { ...ctx, usdBudget: "268.00", usdMaxPerPurchase: "100.00", rate: "0.01" });
+    const now = 1_893_456_000 - 30 * 60;
+    const s = describeOp(task, {
+      deadline: BigInt(now + 600),
+      now,
+      usdBudget: "268.00",
+      usdMaxPerPurchase: "100.00",
+      rate: "0.01",
+      names: { [A.toLowerCase()]: "Aevum Air" },
+    });
     expect(s.headline).toBe("You are authorising up to $268.00 (= 2.68 tUSD8) for this task.");
+    // Budget first, then max per purchase, expiry (absolute + relative), merchants, session key.
     expect(s.lines).toEqual([
       { label: "Budget", value: "2.68 tUSD8", kind: "amount", note: "$268.00 at demo rate 0.01" },
-      { label: "Hot allowance", value: "0.50 tUSD8", kind: "amount" },
       { label: "Max per purchase", value: "1.00 tUSD8", kind: "amount", note: "$100.00" },
-      { label: "Task expires", value: "2030-01-01 00:00 UTC", kind: "time" },
-      { label: "Session key", value: B, kind: "address" },
-      { label: "Merchant 1", value: A, kind: "address" },
+      { label: "Task expires", value: "2030-01-01 00:00 UTC (in 30 min)", kind: "time" },
+      { label: "Merchant 1", value: A, kind: "address", note: 'labelled "Aevum Air" by the directory' },
       { label: "Merchant 2", value: B, kind: "address" },
+      { label: "Session key", value: B, kind: "address" },
+      { label: "Hot allowance", value: "0.50 tUSD8", kind: "amount" },
       { label: "Task ID", value: H, kind: "text" },
       { label: "Constraints hash", value: H, kind: "text" },
       expiry,

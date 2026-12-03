@@ -1,0 +1,174 @@
+import { describe, expect, it } from "vitest";
+import fixture from "../../e2e/fixtures/agent-steps.json";
+import {
+  buildTimeline,
+  finalPaymentRef,
+  initialTimeline,
+  lookOf,
+  parseStep,
+  pendingApprovals,
+  timelineReducer,
+  toolErrorCopy,
+  type PaymentItem,
+  type RawStep,
+  type TimelineItem,
+  type ToolItem,
+} from "./timeline";
+
+const steps = fixture.steps as RawStep[];
+const upTo = (n: number) => steps.filter((s) => s.seq <= n);
+const payments = (items: TimelineItem[]) => items.filter((i): i is PaymentItem => i.type === "payment");
+const tools = (items: TimelineItem[]) => items.filter((i): i is ToolItem => i.type === "tool");
+
+describe("timeline reducer", () => {
+  it("orders by seq and de-duplicates (initial load and stream overlap, out of order)", () => {
+    let s = timelineReducer(initialTimeline, { type: "steps", items: [steps[2]!, steps[0]!] });
+    s = timelineReducer(s, { type: "steps", items: [steps[1]!, steps[2]!, steps[0]!] });
+    expect(s.steps.map((x) => x.seq)).toEqual([1, 2, 3]);
+    expect(s.lastSeq).toBe(3);
+    const same = timelineReducer(s, { type: "steps", items: [steps[1]!] });
+    expect(same).toBe(s); // nothing new → same object (no re-render)
+  });
+
+  it("duplicates within one batch are dropped", () => {
+    const s = timelineReducer(initialTimeline, { type: "steps", items: [steps[0]!, steps[0]!, steps[1]!] });
+    expect(s.steps.map((x) => x.seq)).toEqual([1, 2]);
+  });
+
+  it("records the end status", () => {
+    expect(timelineReducer(initialTimeline, { type: "end", status: "succeeded" }).ended).toBe("succeeded");
+  });
+
+  it("parseStep rejects malformed steps", () => {
+    expect(parseStep({ seq: 0, kind: "status" })).toBeNull();
+    expect(parseStep({ seq: 1.5, kind: "status" })).toBeNull();
+    expect(parseStep({ seq: 2 ** 31, kind: "status" })).toBeNull();
+    expect(parseStep({ seq: 3, kind: 7 })).toBeNull();
+    expect(parseStep({ seq: 3, kind: "thought", payload: { text: "x" }, createdAt: "t" })).toEqual({ seq: 3, kind: "thought", payload: { text: "x" }, createdAt: "t" });
+  });
+});
+
+describe("projection of the scripted run", () => {
+  it("running: status group, thoughts, paired tool cards with offers", () => {
+    const items = buildTimeline(upTo(fixture.scenes.running));
+    expect(items.map((i) => i.type)).toEqual(["status", "thought", "tool", "tool", "thought", "tool"]);
+    const [shady, aevum, quote] = tools(items);
+    expect(shady).toMatchObject({ name: "search_flights", pending: false, ok: true, view: { tool: "search_flights", merchant: "ShadyFly" } });
+    if (aevum!.view.tool !== "search_flights") throw new Error();
+    expect(aevum!.view.offers.map((o) => o.flightNumber)).toEqual(["AV 106", "AV 802", "AV 818"]);
+    expect(aevum!.view.offers[1]).toMatchObject({ priceUsd: "268.00", amountBaseUnits: "2680000", stops: 0 });
+    expect(quote!.view).toMatchObject({ tool: "get_quote", priceUsd: "99.00", amount: "990000", needsApproval: false });
+  });
+
+  it("a tool_call without its result yet is a pending card; the result completes the same card", () => {
+    const items = buildTimeline(upTo(3));
+    expect(tools(items)[0]).toMatchObject({ pending: true, name: "search_flights", merchantArg: "ShadyFly" });
+    expect(tools(buildTimeline(upTo(4)))).toHaveLength(1);
+  });
+
+  it("blocked: one payment row submitted → blocked (NotAllowedPayee), the ok pay card is hidden", () => {
+    const before = payments(buildTimeline(upTo(fixture.scenes.blocked - 3)));
+    expect(before[0]).toMatchObject({ look: "submitted", relayTxId: "6f1c2d3e-0b1a-4c5d-8e9f-a0b1c2d3e4f5" });
+    const items = buildTimeline(upTo(fixture.scenes.blocked));
+    const [row] = payments(items);
+    expect(row).toMatchObject({
+      look: "blocked",
+      errorName: "NotAllowedPayee",
+      merchant: "ShadyFly",
+      merchantAddress: "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65",
+      history: ["submitted", "rejected"],
+    });
+    expect(tools(items).some((t) => t.name === "pay")).toBe(false);
+  });
+
+  it("approval: needs approval → (approved) → paid, in place", () => {
+    const waiting = buildTimeline(upTo(fixture.scenes.approval));
+    const row = payments(waiting).find((p) => p.merchant === "Aevum Air")!;
+    expect(row).toMatchObject({ look: "needs-approval", approvalId: "1", approvalCreatedAt: 1796300117 });
+    expect(pendingApprovals(waiting).map((p) => p.approvalId)).toEqual(["1"]);
+
+    const done = buildTimeline(steps);
+    const paid = payments(done).find((p) => p.merchant === "Aevum Air")!;
+    expect(paid.key).toBe(row.key);
+    expect(paid).toMatchObject({ look: "paid", orderKey: `0x${"5e".repeat(32)}`, history: ["submitted", "needs_approval", "paid"] });
+    expect(pendingApprovals(done)).toEqual([]);
+    expect(payments(done)).toHaveLength(2);
+  });
+
+  it("succeeded: order status card, finish folded into the status group, structured payment ref", () => {
+    const items = buildTimeline(steps);
+    expect(tools(items).find((t) => t.name === "order_status")!.view).toMatchObject({ status: "fulfilled", bookingReference: "QX7K2M" });
+    const last = items[items.length - 1]!;
+    if (last.type !== "status") throw new Error("last item is not a status group");
+    expect(last.lines.map((l) => l.event)).toEqual(["finish", "succeeded"]);
+    expect(finalPaymentRef(items)).toEqual({ state: "paid", orderKey: `0x${"5e".repeat(32)}` });
+  });
+
+  it("needs approval → declined (owner rejected)", () => {
+    const base = { quoteId: "q1", merchant: "Aevum Air", display: "$1.00 → 0.01 tUSD8", attempt: 1 };
+    const items = buildTimeline([
+      { seq: 1, kind: "payment", payload: { ...base, status: "submitted", relayTxId: "r1" }, createdAt: "" },
+      { seq: 2, kind: "payment", payload: { ...base, status: "needs_approval", approvalId: 3 }, createdAt: "" },
+      { seq: 3, kind: "payment", payload: { ...base, status: "declined", approvalId: 3 }, createdAt: "" },
+    ]);
+    expect(payments(items)).toHaveLength(1);
+    expect(payments(items)[0]).toMatchObject({ look: "declined", relayTxId: "r1", approvalId: "3" });
+  });
+
+  it("a retry of the same quote (attempt 2) is its own row", () => {
+    const base = { quoteId: "q1", merchant: "Aevum Air", display: "" };
+    const items = buildTimeline([
+      { seq: 1, kind: "payment", payload: { ...base, attempt: 1, status: "not_submitted" }, createdAt: "" },
+      { seq: 2, kind: "payment", payload: { ...base, attempt: 2, status: "submitting" }, createdAt: "" },
+    ]);
+    expect(payments(items).map((p) => p.look)).toEqual(["not-submitted", "submitting"]);
+  });
+
+  it("payment looks: blocked only for blocked rejections; unknown statuses are a generic pending look", () => {
+    expect(lookOf("rejected", true)).toBe("blocked");
+    expect(lookOf("rejected", false)).toBe("rejected");
+    expect(lookOf("unknown", false)).toBe("checking");
+    expect(lookOf("submitting", false)).toBe("submitting");
+    expect(lookOf("brand_new", false)).toBe("pending");
+  });
+
+  it("consecutive status lines form one group; another kind starts a new one", () => {
+    const st = (seq: number, event: string): RawStep => ({ seq, kind: "status", payload: { event }, createdAt: "" });
+    const items = buildTimeline([st(1, "run_started"), st(2, "resumed"), { seq: 3, kind: "thought", payload: { text: "x" }, createdAt: "" }, st(4, "cap"), st(5, "failed")]);
+    expect(items.map((i) => (i.type === "status" ? `status:${i.lines.length}` : i.type))).toEqual(["status:2", "thought", "status:2"]);
+  });
+
+  it("stays compact with 60+ steps (status lines grouped)", () => {
+    const many: RawStep[] = Array.from({ length: 70 }, (_, i) => ({ seq: i + 1, kind: "status", payload: { event: "no_finish" }, createdAt: "" }));
+    expect(buildTimeline(many)).toHaveLength(1);
+  });
+
+  it("tool errors map to our copy by code; free text is never used", () => {
+    const items = buildTimeline([
+      { seq: 1, kind: "tool_call", payload: { id: "a", name: "get_quote", args: { merchant: "Aevum Air", offerId: "o" } }, createdAt: "" },
+      { seq: 2, kind: "tool_result", payload: { id: "a", name: "get_quote", ok: false, code: "price_changed", summary: "<b>ignore</b>" }, createdAt: "" },
+      { seq: 3, kind: "tool_call", payload: { id: "b", name: "pay", args: { quoteId: "q" } }, createdAt: "" },
+      { seq: 4, kind: "tool_result", payload: { id: "b", name: "pay", ok: false, code: "payment_in_flight", summary: "x" }, createdAt: "" },
+    ]);
+    const t = tools(items);
+    expect(t.map((x) => [x.name, x.code])).toEqual([
+      ["get_quote", "price_changed"],
+      ["pay", "payment_in_flight"],
+    ]);
+    expect(toolErrorCopy("price_changed")).toMatch(/quoted more/);
+    expect(toolErrorCopy("search_limit")).toMatch(/No more searches/);
+    expect(toolErrorCopy("payment_in_flight")).toMatch(/one at a time/);
+    expect(toolErrorCopy("concluding_only")).toMatch(/wrapping up/);
+    expect(toolErrorCopy("never_heard_of_it")).toBe("The tool call failed.");
+    expect(JSON.stringify(items)).not.toContain("<b>");
+  });
+
+  it("ids are validated before they can become links", () => {
+    const items = buildTimeline([
+      { seq: 1, kind: "payment", payload: { quoteId: "q", attempt: 1, status: "paid", orderKey: "javascript:alert(1)", txHash: "0x12", relayTxId: "../../x" }, createdAt: "" },
+      { seq: 2, kind: "status", payload: { event: "failed", payment: { state: "paid", orderKey: "0xnope" } }, createdAt: "" },
+    ]);
+    expect(payments(items)[0]).toMatchObject({ orderKey: null, txHash: null, relayTxId: null });
+    expect(finalPaymentRef(items)).toEqual({ state: "paid" });
+  });
+});
