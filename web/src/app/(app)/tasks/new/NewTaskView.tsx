@@ -222,7 +222,7 @@ export function NewTaskView() {
                   )}
                 </p>
               </div>
-              <OpStatus state={op.state} success="Task created on chain. Opening the console…" onRetry={() => void confirm()} />
+              <OpStatus state={op.state} success="Task created on chain. Opening the console…" onRetry={() => void confirm()} focusSummary />
               {showAll && Object.keys(errorsNow).length ? <p className="mt-2 text-sm text-fail">Fix the highlighted fields first.</p> : null}
             </div>
           </div>

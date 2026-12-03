@@ -40,6 +40,8 @@ export interface SummaryLine {
   kind: SummaryLineKind;
   /** Secondary, untrusted context (e.g. a directory label), shown after the value. */
   note?: string;
+  /** Technical line shown under a collapsed "Details" disclosure (still in `text`). */
+  detail?: true;
 }
 
 export const SUBJECT_HEADING = "From the dashboard (not part of the signature)";
@@ -135,10 +137,10 @@ function body(d: DecodedOp, ctx: DescribeContext): { headline: string; lines: Su
           amount("Max per purchase", d.maxPerPurchase, ctx.usdMaxPerPurchase ? `${groupUsd(ctx.usdMaxPerPurchase)}` : undefined),
           { label: "Task expires", value: `${utc(d.expiry)}${inMin}`, kind: "time" },
           ...merchants,
-          addr("Session key", d.sessionKey, ctx),
-          amount("Hot allowance", d.hotAllowance),
-          { label: "Task ID", value: d.taskId, kind: "text" },
-          { label: "Constraints hash", value: d.constraintsHash, kind: "text" },
+          { ...addr("Session key", d.sessionKey, ctx), detail: true },
+          { ...amount("Hot allowance", d.hotAllowance), detail: true },
+          { label: "Task ID", value: d.taskId, kind: "text", detail: true },
+          { label: "Constraints hash", value: d.constraintsHash, kind: "text", detail: true },
         ],
       };
     }

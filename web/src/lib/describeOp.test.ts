@@ -89,10 +89,11 @@ describe("describeOp", () => {
       { label: "Task expires", value: "2030-01-01 00:00 UTC (in 30 min)", kind: "time" },
       { label: "Merchant 1", value: A, kind: "address", note: 'labelled "Aevum Air" by the directory' },
       { label: "Merchant 2", value: B, kind: "address" },
-      { label: "Session key", value: B, kind: "address" },
-      { label: "Hot allowance", value: "0.50 tUSD8", kind: "amount" },
-      { label: "Task ID", value: H, kind: "text" },
-      { label: "Constraints hash", value: H, kind: "text" },
+      // Technical lines go under the collapsed "Details" (still part of the text version).
+      { label: "Session key", value: B, kind: "address", detail: true },
+      { label: "Hot allowance", value: "0.50 tUSD8", kind: "amount", detail: true },
+      { label: "Task ID", value: H, kind: "text", detail: true },
+      { label: "Constraints hash", value: H, kind: "text", detail: true },
       expiry,
     ]);
   });
