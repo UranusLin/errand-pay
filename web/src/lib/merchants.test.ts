@@ -18,7 +18,7 @@ function mk(res: Response | Error) {
 describe("fetchKnownMerchants", () => {
   it("returns validated items and drops malformed ones", async () => {
     const out = await fetchKnownMerchants(mk(new Response(JSON.stringify(ok), { status: 200 })));
-    expect(out).toEqual([ok.items[0]]);
+    expect(out).toEqual([{ ...ok.items[0], rateMismatch: false }]);
   });
 
   it.each([404, 503, 500, 401])("hides the strip (null) on %i", async (status) => {

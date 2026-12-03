@@ -7,6 +7,8 @@ export interface KnownMerchant {
   merchant: `0x${string}`;
   rate: string;
   allowlisted: boolean;
+  /** The merchant's rate differs from the server's demo rate. */
+  rateMismatch?: boolean;
 }
 
 function isMerchant(v: unknown): v is KnownMerchant {
@@ -36,6 +38,7 @@ export async function fetchKnownMerchants(fetchImpl: typeof fetch = globalThis.f
       merchant: m.merchant,
       rate: m.rate,
       allowlisted: m.allowlisted,
+      rateMismatch: (m as { rateMismatch?: unknown }).rateMismatch === true,
     }));
   } catch {
     return null;
