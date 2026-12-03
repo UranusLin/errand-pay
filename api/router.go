@@ -114,6 +114,7 @@ type Server struct {
 	events      EventSource
 	log         *slog.Logger
 	now         func() time.Time
+	headCache   headCache // /healthz reuses the chain head for headCacheTTL
 	heartbeat   time.Duration
 	ipLim       *limiter
 	taskLim     *limiter

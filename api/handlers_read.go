@@ -1,10 +1,13 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/go-chi/chi/v5"
@@ -34,8 +37,34 @@ func (s *Server) listVault(w http.ResponseWriter, r *http.Request) (common.Addre
 	return common.Address{}, false
 }
 
+// headCacheTTL: /healthz is unauthenticated and not rate limited, so it reads
+// the chain head at most once a second.
+const headCacheTTL = time.Second
+
+type headCache struct {
+	mu   sync.Mutex
+	at   time.Time
+	head uint64
+}
+
+func (s *Server) cachedHead(ctx context.Context) (uint64, error) {
+	c := &s.headCache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := s.now()
+	if !c.at.IsZero() && now.Sub(c.at) < headCacheTTL && !now.Before(c.at) {
+		return c.head, nil
+	}
+	head, err := s.chain.Head(ctx)
+	if err != nil {
+		return 0, err
+	}
+	c.at, c.head = now, head
+	return head, nil
+}
+
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	head, err := s.chain.Head(r.Context())
+	head, err := s.cachedHead(r.Context())
 	if err != nil {
 		s.log.ErrorContext(r.Context(), "healthz head", "request_id", requestID(r.Context()), "err", err)
 		problem(w, r, http.StatusServiceUnavailable, "unavailable", "Service Unavailable", "chain RPC is unreachable")
