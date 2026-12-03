@@ -37,6 +37,7 @@ type RunStore interface {
 	MarkRunning(ctx context.Context, id uuid.UUID, chainTaskID common.Hash, sessionAddr common.Address) error
 	FailUnstarted(ctx context.Context, id uuid.UUID, failure string, secrets ...[]byte) error
 	SetStatus(ctx context.Context, id uuid.UUID, to Status, failure string, secrets ...[]byte) error
+	SetStatusWithStep(ctx context.Context, id uuid.UUID, to Status, failure string, kind StepKind, payload any, secrets ...[]byte) error
 	SetResult(ctx context.Context, id uuid.UUID, result json.RawMessage, secrets ...[]byte) error
 	AppendStepWithSecrets(ctx context.Context, id uuid.UUID, kind StepKind, payload any, secrets ...[]byte) (int, error)
 	AppendStepIfLive(ctx context.Context, id uuid.UUID, kind StepKind, payload any) (bool, error)
@@ -558,8 +559,10 @@ func (s *Service) markResume(ctx context.Context, id uuid.UUID) {
 // While a submission is not yet matched to a relay row ("submitting" or
 // "unknown"), <uuid> is the word "pending" (the structured payment field
 // carries the idempotency key).
-func (rn *run) paymentNote() string {
-	ref := rn.paymentRef()
+func (rn *run) paymentNote() string { return rn.st.paymentNote() }
+
+func (s *runState) paymentNote() string {
+	ref := s.paymentRef()
 	if ref == nil {
 		return ""
 	}
@@ -590,23 +593,73 @@ func (r *stepPaymentRef) relay() string {
 }
 
 // paymentRef describes the run's payment, or nil when there is none.
-func (rn *run) paymentRef() *stepPaymentRef {
-	if p := rn.st.paid; p != nil {
+func (rn *run) paymentRef() *stepPaymentRef { return rn.st.paymentRef() }
+
+func (s *runState) paymentRef() *stepPaymentRef {
+	if p := s.paid; p != nil {
 		return &stepPaymentRef{State: "paid", OrderKey: p.OrderKey.Hex()}
 	}
-	q := rn.st.unresolvedQuote()
+	q := s.unresolvedQuote()
 	if q == "" {
 		return nil
 	}
-	ps := rn.st.pays[q]
+	ps := s.pays[q]
 	ref := &stepPaymentRef{State: "in_flight", IdempotencyKey: ps.Key}
 	if ps.RelayID != uuid.Nil {
 		ref.RelayTxID = ps.RelayID.String()
 	}
-	if ps.Status == "needs_approval" && rn.st.pending != nil {
-		ref.State, ref.ApprovalID = "needs_approval", rn.st.pending.ApprovalID
+	if ps.Status == "needs_approval" && s.pending != nil {
+		ref.State, ref.ApprovalID = "needs_approval", s.pending.ApprovalID
 	}
 	return ref
+}
+
+// storedState replays a task's stored steps into a run state, for writers
+// that have no live run (the canceller after the run stopped, a run that
+// cannot open its key). Steps hold no key material.
+func (s *Service) storedState(ctx context.Context, id uuid.UUID) (runState, error) {
+	st := newRunState()
+	after := 0
+	for {
+		steps, err := s.r.d.Store.ListSteps(ctx, id, after, 1000)
+		if err != nil {
+			return runState{}, err
+		}
+		for _, x := range steps {
+			st.replay(x)
+			after = x.Seq
+		}
+		if len(steps) < 1000 {
+			return st, nil
+		}
+	}
+}
+
+// approvalRejectHint tells the owner how to release a pending approval's
+// reservation that no run will resolve any more.
+const approvalRejectHint = "Reject it from the Approvals page to release the reserved budget."
+
+// endStopped writes the terminal status of a task whose run was stopped from
+// outside (or never got its key). Without a payment it is a plain status
+// write with base as the failure text. With one, the failure text is base
+// plus the payment note (and, for a pending approval, how to release it), and
+// a terminal status step with the structured payment is written in the same
+// transaction (nothing is written when another terminal status won).
+func (s *Service) endStopped(ctx context.Context, id uuid.UUID, to Status, base string) error {
+	st, err := s.storedState(ctx, id)
+	if err != nil {
+		return err
+	}
+	ref := st.paymentRef()
+	if ref == nil {
+		return s.r.d.Store.SetStatus(ctx, id, to, base)
+	}
+	failure := base + st.paymentNote()
+	if ref.State == "needs_approval" {
+		failure += ". " + approvalRejectHint
+	}
+	event := map[Status]string{StatusFailed: "failed", StatusCancelled: "cancelled", StatusExpired: "expired"}[to]
+	return s.r.d.Store.SetStatusWithStep(ctx, id, to, failure, StepStatus, stepStatus{Event: event, Message: failure, Payment: ref})
 }
 
 // loadRun reads the task, opens the session key and rebuilds the run state.

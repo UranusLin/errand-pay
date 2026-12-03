@@ -144,7 +144,7 @@ func (s *Service) Cancel(ctx context.Context, owner common.Address, taskID uuid.
 		return ErrBadTransition
 	}
 	s.stopRun(taskID, errStopOwner)
-	return s.r.d.Store.SetStatus(ctx, taskID, StatusCancelled, failOwnerCancelled)
+	return s.endStopped(ctx, taskID, StatusCancelled, failOwnerCancelled)
 }
 
 func (s *Service) handleEvent(ctx context.Context, ev store.Event) {
@@ -220,7 +220,7 @@ func (s *Service) taskOf(ctx context.Context, vault common.Address, chainTask co
 
 func (s *Service) closeOnChain(ctx context.Context, task Task) {
 	s.stopRun(task.ID, errStopChain)
-	if err := s.r.d.Store.SetStatus(ctx, task.ID, StatusCancelled, failClosedOnChain); err != nil && !errors.Is(err, ErrBadTransition) {
+	if err := s.endStopped(ctx, task.ID, StatusCancelled, failClosedOnChain); err != nil && !errors.Is(err, ErrBadTransition) {
 		s.d.Log.Error("agent: cancel closed task", "task", task.ID, "err", err)
 	}
 }

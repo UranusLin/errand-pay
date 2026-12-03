@@ -1261,7 +1261,7 @@ func (rn *run) park(ctx context.Context) toolOutcome {
 // approvalExpiredHint tells the owner how to release a reservation nobody
 // expired on chain (the vault's expireApproval is permissionless but no one
 // calls it automatically yet).
-const approvalExpiredHint = "The approval request expired. Reject it from the Approvals page to release the reserved budget."
+const approvalExpiredHint = "The approval request expired. " + approvalRejectHint
 
 func (rn *run) unpark(ctx context.Context, vq verifiedQuote, pend *pendingApproval, approved bool) toolOutcome {
 	d := rn.s.r.d

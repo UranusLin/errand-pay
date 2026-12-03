@@ -272,6 +272,10 @@ func TestFix2_closeDuringFinishKeepsBooking(t *testing.T) {
 	if len(tk.Result) == 0 {
 		t.Fatal("result missing")
 	}
+	// The losing cancel (the run had paid) leaves no terminal step behind.
+	if n := h.countEvent("cancelled"); n != 0 {
+		t.Fatalf("%d cancelled steps on a succeeded task: %v", n, h.kinds())
+	}
 }
 
 func TestFix2_closeBeforeFinishLeavesNoResult(t *testing.T) {

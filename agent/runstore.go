@@ -123,3 +123,52 @@ func (s *Store) AppendStatusOnce(ctx context.Context, id uuid.UUID, event string
 	}
 	return true, nil
 }
+
+// SetStatusWithStep is SetStatus plus a timeline step, in one transaction:
+// the step is written only when the status transition is (a terminal write
+// that loses to another terminal status leaves no step behind). The step is
+// redacted like AppendStepWithSecrets.
+func (s *Store) SetStatusWithStep(ctx context.Context, id uuid.UUID, to Status, failure string, kind StepKind, payload any, secrets ...[]byte) error {
+	failure = RedactString(failure, secrets...)
+	from, ok := allowedFrom[to]
+	if !ok {
+		return ErrBadTransition
+	}
+	if !kind.valid() {
+		return fmt.Errorf("agent: unknown step kind %q", string(kind))
+	}
+	body := Redact(payload, secrets...)
+	if body == nil {
+		body = map[string]any{}
+	}
+	b, err := capPayload(body)
+	if err != nil {
+		return fmt.Errorf("agent: marshal step: %w", err)
+	}
+	tx, err := s.db.Pool().Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("agent: set status: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx, `UPDATE agent_tasks SET status = $2,
+		session_key_enc = CASE WHEN $3 THEN NULL ELSE session_key_enc END,
+		run_ended_at = CASE WHEN $3 THEN now() ELSE run_ended_at END,
+		failure = CASE WHEN $4 <> '' THEN $4 ELSE failure END,
+		updated_at = now()
+		WHERE id = $1 AND status = ANY($5)`, id, string(to), to.Terminal(), failure, from)
+	if err != nil {
+		return fmt.Errorf("agent: set status: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		_ = tx.Rollback(ctx)
+		return s.transitionResult(ctx, tag, id)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO agent_steps (task, seq, kind, payload)
+		SELECT $1, COALESCE(MAX(seq), 0) + 1, $2, $3 FROM agent_steps WHERE task = $1`, id, string(kind), b); err != nil {
+		return fmt.Errorf("agent: append step: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("agent: set status: %w", err)
+	}
+	return nil
+}
