@@ -274,6 +274,8 @@ export interface OwnerOpRequest {
   subject?: { lines: SummaryLine[] };
   /** createTask: the vault's payee allowlist as read by the client (lower-case address → allowed). */
   allowlist?: Record<string, boolean>;
+  /** setRules: the paused state the page showed (the summary says so when the calldata differs). */
+  shownPaused?: boolean;
 }
 
 const IDLE: OwnerOpState = { state: "idle" };
@@ -329,6 +331,7 @@ export async function runOwnerOp(req: OwnerOpRequest, deps: OwnerOpDeps): Promis
       names: req.names,
       subject: req.subject,
       allowlist: req.allowlist,
+      shownPaused: req.shownPaused,
       deadline,
       now: nowS,
       vaultUnverified: vaultCheck === "unverified",

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { pauseIntent, pauseIntentOnState } from "@/lib/pauseIntent";
 import { VAULT_KEY, type Vault } from "@/lib/queries";
 import { useOwnerOp } from "@/lib/useOwnerOp";
 import { OpStatus } from "../OpStatus";
@@ -22,11 +23,15 @@ export function PauseControl({ vault }: { vault: Vault }) {
   const run = async () => {
     setConfirming(false);
     setLastTarget(target);
-    await op.run({
-      op: "setPaused",
-      params: { paused: target },
-      confirm: { path: "/api/v1/vault", predicate: (b) => (b as Partial<Vault> | null)?.paused === target },
-    });
+    await op.run(
+      {
+        op: "setPaused",
+        params: { paused: target },
+        confirm: { path: "/api/v1/vault", predicate: (b) => (b as Partial<Vault> | null)?.paused === target },
+      },
+      // Once relayed, the rules form must not sign a stale paused flag (see lib/pauseIntent).
+      { onState: (s) => pauseIntent.set(pauseIntentOnState(pauseIntent.get(), vault.vault, target, s.state, Date.now())) },
+    );
   };
 
   return (

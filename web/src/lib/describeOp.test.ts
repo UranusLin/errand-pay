@@ -80,13 +80,15 @@ describe("describeOp", () => {
       usdMaxPerPurchase: "100.00",
       rate: "0.01",
       names: { [A.toLowerCase()]: "Aevum Air" },
+      timeZone: "Asia/Taipei",
     });
     expect(s.headline).toBe("You are authorising up to $268.00 (= 2.68 tUSD8) for this task.");
     // Budget first, then max per purchase, expiry (absolute + relative), merchants, session key.
     expect(s.lines).toEqual([
-      { label: "Budget", value: "2.68 tUSD8", kind: "amount", note: "$268.00 at demo rate 0.01" },
+      { label: "Budget", value: "2.68 tUSD8", kind: "amount", note: "$268.00 at 1 USD = 0.01 tUSD8 (demo rate 1:100)" },
       { label: "Max per purchase", value: "1.00 tUSD8", kind: "amount", note: "$100.00" },
-      { label: "Task expires", value: "2030-01-01 00:00 UTC (in 30 min)", kind: "time" },
+      // Local time first (the device's zone; pinned here), the UTC value under Details.
+      { label: "Task expires", value: "2030-01-01 08:00 GMT+8 (in 30 min)", kind: "time" },
       { label: "Merchant 1", value: A, kind: "address", note: 'labelled "Aevum Air" by the directory' },
       { label: "Merchant 2", value: B, kind: "address" },
       // Technical lines go under the collapsed "Details" (still part of the text version).
@@ -94,8 +96,19 @@ describe("describeOp", () => {
       { label: "Hot allowance", value: "0.50 tUSD8", kind: "amount", detail: true },
       { label: "Task ID", value: H, kind: "text", detail: true },
       { label: "Constraints hash", value: H, kind: "text", detail: true },
+      { label: "Task expires (UTC)", value: "2030-01-01 00:00 UTC", kind: "time", detail: true },
       expiry,
     ]);
+  });
+
+  it("createTask expiry in other zones, and the rate wording is the same everywhere (W10)", () => {
+    const now = 1_893_456_000 - 30 * 60;
+    const at = (timeZone: string) => describeOp(task, { now, timeZone }).lines.find((l) => l.label === "Task expires")!.value;
+    expect(at("UTC")).toBe("2030-01-01 00:00 UTC (in 30 min)");
+    expect(at("America/New_York")).toBe("2029-12-31 19:00 EST (in 30 min)");
+    const s = describeOp(task, { now, timeZone: "UTC", usdBudget: "268.00", rate: "0.02" });
+    expect(s.lines[0]!.note).toBe("$268.00 at 1 USD = 0.02 tUSD8 (demo rate 1:50)");
+    expect(s.text).toContain("Task expires (UTC): 2030-01-01 00:00 UTC.");
   });
 
   it("createTask states each merchant's allowlist state and leads with a demo line when one is off-list", () => {
@@ -118,6 +131,23 @@ describe("describeOp", () => {
     const s = describeOp({ ...task, merchants: [] } as DecodedOp);
     expect(s.headline).toBe("You are authorising up to 2.68 tUSD8 for this task.");
     expect(s.lines).toContainEqual({ label: "Merchants", value: "any allowed payee", kind: "text" });
+  });
+
+  it("setRules states the paused flag prominently when it differs from what the page shows (W9)", () => {
+    const rules = (paused: boolean): DecodedOp => ({ op: "setRules", dailyLimit: 50_000_000n, autoApproveThreshold: 5_500_000n, paused });
+    const unpause = describeOp(rules(false), { shownPaused: true });
+    expect(unpause.headline).toBe("You are signing new rules for your vault. This will UNPAUSE your vault.");
+    expect(unpause.lines).toContainEqual({ label: "Paused", value: "No", kind: "text" });
+    const pause = describeOp(rules(true), { shownPaused: false });
+    expect(pause.headline).toBe("You are signing new rules for your vault. This will PAUSE your vault.");
+    const keep = describeOp(rules(true), { shownPaused: true });
+    expect(keep.headline).toBe("You are signing new rules for your vault.");
+    expect(keep.lines).toContainEqual({ label: "Paused", value: "Yes (keeps your vault paused)", kind: "text" });
+    const same = describeOp(rules(false), { shownPaused: false });
+    expect(same.headline).toBe("You are signing new rules for your vault.");
+    expect(same.lines).toContainEqual({ label: "Paused", value: "No", kind: "text" });
+    // The flag always comes from the calldata, never from the page.
+    expect(describeOp(rules(true), {}).lines).toContainEqual({ label: "Paused", value: "Yes", kind: "text" });
   });
 
   it("notes an unverified vault address", () => {

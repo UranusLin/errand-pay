@@ -1,5 +1,5 @@
 import { getAddress } from "viem";
-import { formatToken, formatUnits } from "./amount";
+import { formatToken, formatUnits, rateLine } from "./amount";
 import { cleanLabel } from "./text";
 import type { DecodedOp } from "./verifyPrepared";
 
@@ -23,6 +23,13 @@ export interface DescribeContext {
    * of the indexed payees (lower-case address → allowed). Shown on each merchant line.
    */
   allowlist?: Record<string, boolean>;
+  /**
+   * setRules: the paused state the page showed when the owner pressed Save. When the calldata's
+   * flag differs, the headline says so ("This will UNPAUSE your vault").
+   */
+  shownPaused?: boolean;
+  /** IANA zone for local times (display only; the device's zone when absent). */
+  timeZone?: string;
   /**
    * For id-only ops (approve, reject, confirmOrder, disputeOrder, closeTask, revokeTask,
    * requestCloseChannel): what the dashboard's INDEXED record says the id refers to. Shown under
@@ -89,17 +96,43 @@ function utc(seconds: bigint) {
   return Number.isNaN(d.getTime()) ? `${seconds}` : `${d.toISOString().slice(0, 16).replace("T", " ")} UTC`;
 }
 
+function local(seconds: bigint, timeZone?: string) {
+  // Display only: the same instant in the device's zone → "YYYY-MM-DD HH:MM GMT+8".
+  const d = new Date(Number(seconds) * 1000);
+  if (Number.isNaN(d.getTime())) return `${seconds}`;
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+      timeZoneName: "short",
+    }).formatToParts(d);
+    const p = (t: Intl.DateTimeFormatPartTypes) => parts.find((x) => x.type === t)?.value ?? "";
+    return `${p("year")}-${p("month")}-${p("day")} ${p("hour")}:${p("minute")} ${p("timeZoneName")}`.trim();
+  } catch {
+    return utc(seconds);
+  }
+}
+
 function body(d: DecodedOp, ctx: DescribeContext): { headline: string; lines: SummaryLine[] } {
   switch (d.op) {
-    case "setRules":
+    case "setRules": {
+      // The flag is the calldata's; the page's state only decides how loudly it is said.
+      const change = ctx.shownPaused === undefined || ctx.shownPaused === d.paused ? "" : d.paused ? " This will PAUSE your vault." : " This will UNPAUSE your vault.";
+      const keeps = d.paused && ctx.shownPaused === true;
       return {
-        headline: "You are signing new rules for your vault.",
+        headline: `You are signing new rules for your vault.${change}`,
         lines: [
           amount("Daily limit", d.dailyLimit),
           amount("Auto-approve up to", d.autoApproveThreshold),
-          { label: "Paused", value: d.paused ? "Yes" : "No", kind: "text" },
+          { label: "Paused", value: d.paused ? (keeps ? "Yes (keeps your vault paused)" : "Yes") : "No", kind: "text" },
         ],
       };
+    }
     case "setPayee":
       return {
         headline: d.allowed ? "You are allowing your agents to pay this address." : "You are removing this address from your payees.",
@@ -134,14 +167,15 @@ function body(d: DecodedOp, ctx: DescribeContext): { headline: string; lines: Su
           ...(offList
             ? [{ label: "Demo", value: "this task names a merchant your vault does not allow. Nothing can be paid to it.", kind: "sentence" as const }]
             : []),
-          amount("Budget", d.budget, ctx.usdBudget ? `${groupUsd(ctx.usdBudget)} at demo rate ${ctx.rate}` : undefined),
+          amount("Budget", d.budget, ctx.usdBudget && ctx.rate ? `${groupUsd(ctx.usdBudget)} at ${rateLine(ctx.rate)}` : undefined),
           amount("Max per purchase", d.maxPerPurchase, ctx.usdMaxPerPurchase ? `${groupUsd(ctx.usdMaxPerPurchase)}` : undefined),
-          { label: "Task expires", value: `${utc(d.expiry)}${inMin}`, kind: "time" },
+          { label: "Task expires", value: `${local(d.expiry, ctx.timeZone)}${inMin}`, kind: "time" },
           ...merchants,
           { ...addr("Session key", d.sessionKey, ctx), detail: true },
           { ...amount("Hot allowance", d.hotAllowance), detail: true },
           { label: "Task ID", value: d.taskId, kind: "text", detail: true },
           { label: "Constraints hash", value: d.constraintsHash, kind: "text", detail: true },
+          { label: "Task expires (UTC)", value: utc(d.expiry), kind: "time", detail: true },
         ],
       };
     }

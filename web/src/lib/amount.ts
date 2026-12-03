@@ -100,6 +100,13 @@ function formatRate(rate: string): string {
   return rate;
 }
 
+/** "1 USD = 0.01 tUSD8 (demo rate 1:100)" — the one way the signing summary states the rate. */
+export function rateLine(rate: string): string {
+  const micro = rateMicro(rate);
+  const perUsd = micro === null ? rate : formatUnits(micro, { decimals: 6 });
+  return `1 USD = ${perUsd} ${TOKEN_SYMBOL} (demo rate ${formatRate(rate)})`;
+}
+
 /** "$268.00 → 2.68 tUSD8 (demo rate 1:100)" — identical to core/commerce FormatDual. */
 export function formatDual(usd: string, base: string | bigint, rate: string): string {
   let token: string;
@@ -171,4 +178,10 @@ export function canonicalUsd(usd: string): string {
 /** "$2,000.00" from a USD decimal string (display only). */
 export function formatUsd(usd: string): string {
   return `$${groupUSD(usd)}`;
+}
+
+/** "≈ $5,000.00" for a tUSD8 amount at the demo rate (display only), or null without a usable rate. */
+export function approxUsd(base: string | bigint, rate: string | null | undefined): string | null {
+  const usd = rate ? baseToUsd(base, rate) : null;
+  return usd === null ? null : `≈ ${formatUsd(usd)}`;
 }

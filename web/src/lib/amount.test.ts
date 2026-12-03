@@ -161,3 +161,22 @@ describe("baseToUsd / formatDualFromBase / canonicalUsd", () => {
     expect(canonicalUsd("0300.1")).toBe("300.10");
   });
 });
+
+describe("rate line and approximate USD (W10, W12)", () => {
+  it("states the rate one way", async () => {
+    const { rateLine } = await import("./amount");
+    expect(rateLine("0.01")).toBe("1 USD = 0.01 tUSD8 (demo rate 1:100)");
+    expect(rateLine("1")).toBe("1 USD = 1.00 tUSD8 (demo rate 1:1)");
+    expect(rateLine("0.03")).toBe("1 USD = 0.03 tUSD8 (demo rate 0.03)");
+  });
+
+  it("≈ $X next to a tUSD8 figure at the demo rate, or nothing without a usable rate", async () => {
+    const { approxUsd } = await import("./amount");
+    expect(approxUsd("50000000", "0.01")).toBe("≈ $5,000.00");
+    expect(approxUsd(5_500_000n, "0.01")).toBe("≈ $550.00");
+    expect(approxUsd("0", "0.01")).toBe("≈ $0.00");
+    expect(approxUsd("1", null)).toBeNull();
+    expect(approxUsd("1", "0")).toBeNull();
+    expect(approxUsd("x", "0.01")).toBeNull();
+  });
+});

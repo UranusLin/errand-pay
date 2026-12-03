@@ -1,10 +1,12 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useReducer, useState } from "react";
+import { useEffect, useId, useReducer, useState, useSyncExternalStore } from "react";
 import { NOTICE_COPY, initSync, syncReducer } from "@/lib/formSync";
-import { formatUnits } from "@/lib/amount";
-import { VAULT_KEY, type Vault } from "@/lib/queries";
+import { approxUsd, formatUnits, tryParseUnits } from "@/lib/amount";
+import { useNow } from "@/lib/agentQueries";
+import { pauseIntent, rulesPauseGuard } from "@/lib/pauseIntent";
+import { VAULT_KEY, useDemoRate, type Vault } from "@/lib/queries";
 import { checkRules } from "@/lib/rules";
 import { useOwnerOp } from "@/lib/useOwnerOp";
 import { OpStatus } from "../OpStatus";
@@ -16,6 +18,7 @@ function AmountField({
   label,
   hint,
   value,
+  usd,
   onChange,
   error,
   disabled,
@@ -25,6 +28,8 @@ function AmountField({
   label: string;
   hint: string;
   value: string;
+  /** "≈ $X" at the demo rate, when the value parses and the rate is known. */
+  usd: string | null;
   onChange: (v: string) => void;
   error?: string;
   disabled?: boolean;
@@ -62,6 +67,11 @@ function AmountField({
         />
         <span className="num shrink-0 pr-3 text-sm text-ink-2">tUSD8</span>
       </div>
+      {usd ? (
+        <p className="num mt-1 text-xs text-ink-2" data-testid={`${testId}-usd`}>
+          {usd} at the demo rate
+        </p>
+      ) : null}
       {error ? (
         <p id={`${id}-err`} className="mt-1.5 text-sm text-fail">
           {error}
@@ -79,9 +89,19 @@ const sameRules = (a: Draft, b: Draft) => {
 };
 const reduce = syncReducer<Draft>(sameRules);
 
-/** Daily limit and auto-approve threshold, sent with setRules keeping the current paused value. */
+/**
+ * Daily limit and auto-approve threshold. setRules also carries the paused flag: it is the one
+ * shown, except while this session's own pause change is not indexed yet (lib/pauseIntent).
+ */
 export function RulesForm({ vault }: { vault: Vault }) {
   const qc = useQueryClient();
+  const rate = useDemoRate();
+  const clock = useNow(5000);
+  const intent = useSyncExternalStore(pauseIntent.subscribe, pauseIntent.get, () => null);
+  const guard = rulesPauseGuard(intent, vault, clock);
+  useEffect(() => {
+    if (guard.settled) pauseIntent.clear();
+  }, [guard.settled]);
   const server: Draft = { dailyLimit: formatUnits(vault.dailyLimit), autoApproveThreshold: formatUnits(vault.autoApproveThreshold) };
   const [sync, dispatch] = useReducer(reduce, server, initSync);
   const op = useOwnerOp(REFRESH);
@@ -115,14 +135,15 @@ export function RulesForm({ vault }: { vault: Vault }) {
 
   const submit = async () => {
     if (!sync.editing) dispatch({ type: "edit", draft: form });
-    if (!check.ok || unchanged || awaiting) return;
+    if (!check.ok || unchanged || awaiting || guard.saveDisabled) return;
     const submitted = form;
     const snapshot = server;
     const dailyLimit = check.dailyLimit.toString();
     const autoApproveThreshold = check.autoApproveThreshold.toString();
     const out = await op.run({
       op: "setRules",
-      params: { dailyLimit, autoApproveThreshold, paused: vault.paused },
+      params: { dailyLimit, autoApproveThreshold, paused: guard.sendPaused },
+      shownPaused: vault.paused,
       confirm: {
         path: "/api/v1/vault",
         predicate: (b) => {
@@ -145,6 +166,10 @@ export function RulesForm({ vault }: { vault: Vault }) {
     });
   };
 
+  const usdOf = (v: string) => {
+    const p = tryParseUnits(v);
+    return p.ok ? approxUsd(p.value, rate) : null;
+  };
   const set = (k: keyof Draft) => (v: string) => dispatch({ type: "edit", draft: { ...form, [k]: v } });
 
   return (
@@ -161,6 +186,7 @@ export function RulesForm({ vault }: { vault: Vault }) {
             label="Daily limit"
             hint="The most agents can spend from this vault per day."
             value={form.dailyLimit}
+            usd={usdOf(form.dailyLimit)}
             onChange={set("dailyLimit")}
             error={errors.dailyLimit}
             disabled={op.busy}
@@ -171,6 +197,7 @@ export function RulesForm({ vault }: { vault: Vault }) {
             label="Auto-approve up to"
             hint="Payments above this wait for your approval."
             value={form.autoApproveThreshold}
+            usd={usdOf(form.autoApproveThreshold)}
             onChange={set("autoApproveThreshold")}
             error={errors.autoApproveThreshold}
             disabled={op.busy}
@@ -181,9 +208,9 @@ export function RulesForm({ vault }: { vault: Vault }) {
         <div className="mt-5 flex flex-wrap items-center gap-3">
           <Button
             type="submit"
-            variant={(unchanged || awaiting) && !op.busy ? "secondary" : "primary"}
+            variant={(unchanged || awaiting || guard.saveDisabled) && !op.busy ? "secondary" : "primary"}
             busy={op.busy}
-            disabled={(unchanged || awaiting) && !op.busy}
+            disabled={(unchanged || awaiting || guard.saveDisabled) && !op.busy}
           >
             {op.busy ? "Saving rules" : "Save rules"}
           </Button>
@@ -209,7 +236,9 @@ export function RulesForm({ vault }: { vault: Vault }) {
             </button>
           ) : null}
           <span className="text-xs text-ink-2" data-testid="rules-note">
-            {awaiting
+            {guard.note && !op.busy
+              ? guard.note
+              : awaiting
               ? "On chain. Waiting for the indexer to show these values."
               : unchanged && !op.busy
                 ? "These are the rules on chain now."
