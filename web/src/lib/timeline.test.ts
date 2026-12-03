@@ -1,14 +1,17 @@
 import { describe, expect, it } from "vitest";
 import fixture from "../../e2e/fixtures/agent-steps.json";
+import { lookupCopy } from "./copy";
 import {
   buildTimeline,
   finalPaymentRef,
   initialTimeline,
   lookOf,
+  orderSeq,
   parseStep,
   pendingApprovals,
   timelineReducer,
   toolErrorCopy,
+  TOOL_ERROR_COPY,
   type PaymentItem,
   type RawStep,
   type TimelineItem,
@@ -103,6 +106,30 @@ describe("projection of the scripted run", () => {
     if (last.type !== "status") throw new Error("last item is not a status group");
     expect(last.lines.map((l) => l.event)).toEqual(["finish", "succeeded"]);
     expect(finalPaymentRef(items)).toEqual({ state: "paid", orderKey: `0x${"5e".repeat(32)}` });
+  });
+
+  it("reads top to bottom in the order things happened: approval lines before the Paid card (W11)", () => {
+    const label = (i: TimelineItem) =>
+      i.type === "status" ? `status:${i.lines.map((l) => l.event).join("+")}` : i.type === "payment" ? `payment:${i.look}` : i.type === "tool" ? `tool:${i.name}` : i.type;
+    // Approval scene: the card asks first, then the line says the run waits.
+    const waiting = buildTimeline(upTo(fixture.scenes.approval)).map(label);
+    expect(waiting.slice(-2)).toEqual(["payment:needs-approval", "status:waiting_approval"]);
+    // Succeeded: blocked → … → waiting/approved → paid → order status → finish.
+    const done = buildTimeline(steps);
+    const order = done.map(label);
+    const iApproval = order.indexOf("status:waiting_approval+approval_resolved");
+    const iPaid = order.indexOf("payment:paid");
+    expect(iApproval).toBeGreaterThan(order.indexOf("payment:blocked"));
+    expect(iPaid).toBe(iApproval + 1);
+    expect(order[iPaid + 1]).toBe("tool:order_status");
+    // Every row sits at the seq of the event that produced what it shows (a payment: its latest state).
+    const seqs = done.map(orderSeq);
+    expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
+    expect(orderSeq(done[iPaid]!)).toBe(26);
+    expect(orderSeq(done[iApproval]!)).toBe(24);
+    // The row keeps its key (the inline approval control is not remounted when it moves).
+    const row = payments(buildTimeline(upTo(fixture.scenes.approval))).find((p) => p.merchant === "Aevum Air")!;
+    expect(done[iPaid]!.key).toBe(row.key);
   });
 
   it("needs approval → declined (owner rejected)", () => {
@@ -267,5 +294,11 @@ describe("payment steps with and without the new fields", () => {
     const items = buildTimeline([{ seq: 1, kind: "status", payload: { event: "chain_task_open", chainTaskOpen: true, message: "x" }, createdAt: "" }]);
     expect(items[0]).toMatchObject({ type: "status", lines: [{ tone: "notice" }] });
     expect(toolErrorCopy("merchant_busy")).toBe("The merchant is busy. The agent will try again.");
+  });
+
+  it("bad_fulfil_window has its own sentence (C5), looked up as an own key only", () => {
+    expect(toolErrorCopy("bad_fulfil_window")).toBe("The merchant's quote had an unusable deadline. The agent skipped it.");
+    expect(lookupCopy(TOOL_ERROR_COPY, "bad_fulfil_window", "x")).toBe("The merchant's quote had an unusable deadline. The agent skipped it.");
+    expect(toolErrorCopy("items_hash_mismatch")).toBe("The merchant's quote failed our checks and was discarded.");
   });
 });

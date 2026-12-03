@@ -466,7 +466,30 @@ export function buildTimeline(steps: readonly RawStep[]): TimelineItem[] {
     }
   }
   // A successful pay call is told by its payment row; keep only failed pay calls.
-  return items.filter((it) => !(it.type === "tool" && it.name === "pay" && (it.ok || it.pending)));
+  const visible = items.filter((it) => !(it.type === "tool" && it.name === "pay" && (it.ok || it.pending)));
+  // Read top to bottom in the order things happened (stable: ties keep build order).
+  return visible
+    .map((it, i) => ({ it, i, k: orderSeq(it) }))
+    .sort((a, b) => a.k - b.k || a.i - b.i)
+    .map((x) => x.it);
+}
+
+/**
+ * Ordering rule: every row sits at the seq of the event that produced what it SHOWS. A status
+ * group, thought, tool card or error shows its first step; a merged payment row shows its
+ * LATEST state, so it sits at that state's seq. The blocked → approval → paid story then reads
+ * top to bottom: "Waiting for your approval" (24) and "You approved" (25) come before the Paid
+ * card (26), whose row was created at "submitting" (21). The rail prints this same number.
+ */
+export function orderSeq(it: TimelineItem): number {
+  switch (it.type) {
+    case "status":
+      return it.lines[0]!.seq;
+    case "payment":
+      return it.updatedSeq;
+    default:
+      return it.seq;
+  }
 }
 
 /** The payment rows that wait for the owner (newest first). */
@@ -516,6 +539,7 @@ export const TOOL_ERROR_COPY: Record<string, string> = {
   concluding_only: "The run is wrapping up after the payment; no more searching, quoting or paying.",
   internal_error: "A tool failed with an internal error.",
   merchant_busy: "The merchant is busy. The agent will try again.",
+  bad_fulfil_window: "The merchant's quote had an unusable deadline. The agent skipped it.",
   over_max_per_purchase: "The quote is above the task's max per purchase.",
   over_budget: "The quote is above what is left of the budget.",
   quote_expired: "The quote had expired.",
@@ -526,7 +550,7 @@ export const TOOL_ERROR_COPY: Record<string, string> = {
   bad_signature: "The merchant's signature on the quote did not verify; refused.",
 };
 
-const VERIFY_CODES = ["bad_quote_id", "task_mismatch", "intent_mismatch", "order_id_mismatch", "item_invalid", "items_hash_mismatch", "bad_fulfil_window", "bad_cart"];
+const VERIFY_CODES = ["bad_quote_id", "task_mismatch", "intent_mismatch", "order_id_mismatch", "item_invalid", "items_hash_mismatch", "bad_cart"];
 
 export function toolErrorCopy(code: string | null): string {
   if (!code) return "The tool call failed.";

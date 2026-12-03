@@ -241,7 +241,7 @@ function PaymentRow({
     case "blocked":
       // The guardrail moment: calm, unmistakable, not an error.
       return (
-        <Rail seq={p.seq} tone="loud">
+        <Rail seq={p.updatedSeq} tone="loud">
           <div data-testid="payment-blocked" data-look="blocked" className="relative overflow-hidden rounded-md border border-ink bg-sheet">
             <span aria-hidden className="hatch absolute inset-y-0 left-0 w-3 border-r border-ink" />
             <div className="py-3 pr-4 pl-7">
@@ -262,7 +262,7 @@ function PaymentRow({
       );
     case "needs-approval":
       return (
-        <Rail seq={p.seq} tone="loud" id={p.key} className="scroll-mt-24">
+        <Rail seq={p.updatedSeq} tone="loud" id={p.key} className="scroll-mt-24">
           <div data-testid="payment-needs-approval" data-look="needs-approval" className={cx(base, "border-pending bg-pending-soft")}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-lg font-semibold text-ink">Needs your approval</p>
@@ -296,7 +296,7 @@ function PaymentRow({
       );
     case "paid":
       return (
-        <Rail seq={p.seq} tone="loud">
+        <Rail seq={p.updatedSeq} tone="loud">
           <div data-testid="payment-paid" data-look="paid" className={cx(base, "border-leash/50 bg-leash-soft")}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="font-semibold text-ink">
@@ -324,7 +324,7 @@ function PaymentRow({
     case "checking":
     case "pending":
       return (
-        <Rail seq={p.seq}>
+        <Rail seq={p.updatedSeq}>
           <div data-testid="payment-pending" data-look={p.look} className={cx(base, "border-rule bg-sheet")}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="font-medium text-ink">
@@ -346,7 +346,7 @@ function PaymentRow({
       );
     case "rejected":
       return (
-        <Rail seq={p.seq}>
+        <Rail seq={p.updatedSeq}>
           <div data-testid="payment-rejected" data-look="rejected" className={cx(base, "border-fail/40 bg-fail-soft")}>
             <p className="font-medium text-ink">The payment to {p.merchant || "the merchant"} did not go through</p>
             <p className="mt-0.5 text-sm text-ink">{blockedCopy(p.errorName)} No money moved.</p>
@@ -356,7 +356,7 @@ function PaymentRow({
       );
     case "declined":
       return (
-        <Rail seq={p.seq}>
+        <Rail seq={p.updatedSeq}>
           <div data-testid="payment-declined" data-look="declined" className={cx(base, "border-rule bg-sunk")}>
             <p className="font-medium text-ink">Not approved: {p.merchant || "the merchant"}</p>
             <p className="mt-0.5 text-sm text-ink-2">Rejected by you, or the request expired. The reserved amount is back in the budget.</p>
@@ -365,7 +365,7 @@ function PaymentRow({
       );
     case "not-submitted":
       return (
-        <Rail seq={p.seq}>
+        <Rail seq={p.updatedSeq}>
           <p className="text-xs text-ink-2" data-look="not-submitted">
             A payment to {p.merchant || "the merchant"} was not sent; nothing left the vault.
           </p>
