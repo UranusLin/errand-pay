@@ -2,7 +2,7 @@
 
 JSON over HTTP. Amounts are **decimal strings** (token units, 6 decimals; at most 40 characters, `0..2^128-1`; nonces up to `2^256-1`). Addresses are 0x hex and checksummed in responses. `bytes32` values are `0x` + 64 hex. Byte strings (`data`, signatures) are `0x` hex.
 
-Configuration: see the `ERRAND_*` list in the README. The ones that shape this API: `ERRAND_MAX_VAULTS_PER_DAY` (default 200) and `ERRAND_MAX_RELAYS_PER_DAY` (default 5000) cap sponsored transactions, `ERRAND_PUBLIC_ORIGIN` (SIWE domain/URI, CORS and CSRF origin), `ERRAND_SESSION_SECRET` (cookie HMAC), `ERRAND_TRUST_PROXY` (default `false`: the client IP is the connection's remote address; when `true` the rightmost `X-Forwarded-For` entry is used, only set it behind a proxy that appends it).
+Configuration: see the `ERRAND_*` list in the README. The ones that shape this API: `ERRAND_MAX_VAULTS_PER_DAY` (default 200) and `ERRAND_MAX_RELAYS_PER_DAY` (default 5000) cap sponsored transactions, `ERRAND_PUBLIC_ORIGIN` (SIWE domain/URI, CORS and CSRF origin), `ERRAND_SESSION_SECRET` (cookie HMAC), `ERRAND_TRUST_PROXY` (default `false`: the client IP is the connection's remote address; when `true` the rightmost `X-Forwarded-For` entry is used, only set it behind a reverse proxy that is the sole ingress and appends it; the dashboard's Next `/api` rewrite does not, see `docs/demo-runbook.md` §1.1a).
 
 ## Conventions
 

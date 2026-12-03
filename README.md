@@ -101,7 +101,7 @@ A merchant database with no cursor and no quotes starts its escrow-log cursor at
 
 A booking the merchant will not be paid for is cancelled at Duffel only after the escrow is refunded; a failed cancel is retried by the follow-up sweep (5 min, backoff to 1 h, ERROR per failure) for 24 h, then the row shows `failure: unpaid_booking_needs_manual_cancel`. Logs never contain the Duffel token, the merchant key or a database password of 8+ characters. Demo chains must produce blocks on their own (e.g. `anvil --block-time 1`): several decisions wait for the chain head or chain time to advance (confirmations, the two-height check of an unexpected escrow status, deadlines, the dispute window).
 
-API: `GET /air/info`, `POST /air/search`, `POST /air/quote`, `GET /air/orders/{orderKey}`, `GET /healthz`; errors are `application/problem+json` with `type` `urn:aevumair:problem:*`. A Go client is `aevumair.NewClient`.
+API: `GET /air/info`, `POST /air/search`, `POST /air/quote`, `GET /air/orders/{orderKey}`, `GET /healthz`. All are unauthenticated: `GET /air/orders/{orderKey}` shows an order's booking reference and status to anyone who knows the order key, which is acceptable for the Duffel sandbox only (keep the merchant on loopback or behind a firewall); errors are `application/problem+json` with `type` `urn:aevumair:problem:*`. A Go client is `aevumair.NewClient`.
 
 ### End-to-end test
 

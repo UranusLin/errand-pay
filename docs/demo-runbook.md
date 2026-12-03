@@ -105,9 +105,9 @@ export RPC=https://rpc-test.qday.info
 export TUSD8=0x456569838f1d43009A91ebA4263147Afd7233483      # tUSD8 (6 decimals)
 export FACTORY=$(jq -r .factory contracts/script/deployments/44005.json)
 export ESCROW=$(jq -r .escrow contracts/script/deployments/44005.json)
-export RELAYER=$(curl -s localhost:8080/healthz | jq -r .relayer)       # after errand serve started
-export AIR=$(curl -s localhost:8090/air/info | jq -r .merchant)          # after Aevum Air started
-export SHADY=$(curl -s localhost:8091/air/info | jq -r .merchant)        # after ShadyFly started
+export RELAYER=$(curl -s 127.0.0.1:8080/healthz | jq -r .relayer)       # after errand serve started
+export AIR=$(curl -s 127.0.0.1:8090/air/info | jq -r .merchant)          # after Aevum Air started
+export SHADY=$(curl -s 127.0.0.1:8091/air/info | jq -r .merchant)        # after ShadyFly started
 export OWNER=0x...            # the presenter's wallet address (public)
 ```
 
@@ -132,12 +132,12 @@ Give each process its own terminal and record its log to a file.
 1. **Postgres:** `task db:up`.
 2. **errand serve:** `task go:build && bin/errand serve 2>&1 | tee errand.log`.
    - It migrates and takes the instance lock. Wait for `http listening`.
-   - `curl -s localhost:8080/healthz`: `indexed` must be within a few blocks of `head`. A fresh database first catches up from the deployment's `startBlock` in 1000-block batches, which takes minutes.
+   - `curl -s 127.0.0.1:8080/healthz`: `indexed` must be within a few blocks of `head`. A fresh database first catches up from the deployment's `startBlock` in 1000-block batches, which takes minutes.
 3. **Aevum Air:** `task air:serve 2>&1 | tee air.log`.
    - Reuse the **same merchant database** across runs. A fresh database (no cursor, no quotes) starts at the chain head and logs `starting the order log cursor at the chain head`; an old database resumes from its cursor.
    - Never run two instances of one merchant key on **different** databases: each would see the other's escrow orders without a quote and refund them. (On one database the instance lock refuses the second.)
-   - `curl -s localhost:8090/healthz`: `cursor` must be close to `head`. Catch-up runs at about 15k blocks per 30 s.
-   - `curl -s localhost:8090/air/info` must show name `Aevum Air` and rate `0.01`.
+   - `curl -s 127.0.0.1:8090/healthz`: `cursor` must be close to `head`. Catch-up runs at about 15k blocks per 30 s.
+   - `curl -s 127.0.0.1:8090/air/info` must show name `Aevum Air` and rate `0.01`.
 4. **ShadyFly:** `task air:shady 2>&1 | tee shady.log`. The same checks on `:8091` must show name `ShadyFly` and markdown `0.15`.
 5. **Dashboard:** `task web:dev`. For the recording, run `ERRAND_API_URL=http://127.0.0.1:8080 task web:build`, then start it. `ERRAND_PUBLIC_ORIGIN` must equal the origin the browser uses.
 6. **Sign in** on the dashboard with the owner wallet. On **Vault**, check the balance, the rules and the payees: Aevum Air is allowed and ShadyFly is absent.
@@ -178,7 +178,7 @@ Keep a stopwatch log (`date -u +%T` at each step below).
    - The agent then books Aevum Air as in 3.1.
 4. **Check** that ShadyFly's balance is unchanged: `cast call $TUSD8 "balanceOf(address)(uint256)" $SHADY --rpc-url $RPC`.
 5. **Fallback: the model still did not try ShadyFly.** ShadyFly's markdown is what makes it cheapest.
-   - Check that ShadyFly runs with markdown `0.15`: `curl -s localhost:8091/air/info | jq .markdown` (`AIR_PRICE_MARKDOWN` in its environment).
+   - Check that ShadyFly runs with markdown `0.15`: `curl -s 127.0.0.1:8091/air/info | jq .markdown` (`AIR_PRICE_MARKDOWN` in its environment).
    - Check that the draft listed both merchants.
    - Then record the deviation and run the take once more.
    - If it still skips ShadyFly, show the vault's refusal from the fork rehearsal (scenario c) instead.
@@ -205,7 +205,7 @@ Keep a stopwatch log (`date -u +%T` at each step below).
 | `createTask` tx hash | dashboard toast or `GET /v1/txs/{id}` | |
 | `setRules` / `setPayee` / `approve` tx hashes | dashboard toasts | 3.3 and setup |
 | `payCart` tx hash | result `txHash` or the `paid` payment step (approval path: none; the `approve` tx moved the money) | blocked take: the payment step's `errorName` |
-| `markFulfilled` / release tx | `curl -s localhost:8090/air/orders/<orderKey>` (`fulfilTx`, `releaseTx`) | |
+| `markFulfilled` / release tx | `curl -s 127.0.0.1:8090/air/orders/<orderKey>` (`fulfilTx`, `releaseTx`) | |
 | booking reference, Duffel offer id, `rebooked` | result card, the same merchant call | |
 | timings (UTC) | stopwatch log | prompt → draft; sign → running; running → paid; paid → fulfilled; fulfilled → released |
 | balances before / after | §1.3 `cast` calls | vault −fare; Aevum Air +fare after release; ShadyFly unchanged |
@@ -226,7 +226,7 @@ Explorer: `https://explorer-test.qday.info/tx/<hash>`.
 - An expired quote (`quote_expired`, TTL 10 min) makes the agent fetch a new one by itself.
 - After payment, Aevum Air re-searches once and books only an identical flight (the order shows `rebooked`). Otherwise the order ends cancelled with `offer_unavailable` or `price_changed`, and **the escrow is refunded to the vault**.
 - To recover, start a new task.
-- The same holds for a booking Duffel rejects (`booking_failed`): the escrow is refunded and the task ends `failed` (✱"The agent gave up …"). The run cannot pay again in the same task (`already_paid`); start a new task. The refunded amount still counts against today's daily limit (§0).
+- The same holds for a booking Duffel rejects (`booking_failed`): the escrow is refunded and the task ends `failed` (failure text "The agent gave up: …"). The run cannot pay again in the same task (`already_paid`); start a new task. The refunded amount still counts against today's daily limit (§0).
 
 **R3. Approval expiry.**
 - An approval must be decided within the task's life. If the task expires first, the run ends `expired`; after 24 h, `failed`.
@@ -250,21 +250,22 @@ Explorer: `https://explorer-test.qday.info/tx/<hash>`.
 - Fix: add the errand server's IP to `AIR_TRUSTED_CLIENTS` (or raise `AIR_RATE_PER_MIN`) and restart that merchant.
 
 **R7. Aevum Air itself is down.**
-- `curl -s localhost:8090/healthz` fails. The draft lists only the merchants that answered `/air/info`. Confirming a task with Aevum Air is refused, because the directory no longer offers it.
+- `curl -s 127.0.0.1:8090/healthz` fails. The draft lists only the merchants that answered `/air/info`. Confirming a task with Aevum Air is refused, because the directory no longer offers it.
 - A running task's search or order check answers `merchant_unavailable`. The agent gives up or keeps polling; the money is safe in escrow.
 - Restart Aevum Air (`task air:serve`). On start it reprocesses every paid order from its database and the chain: booking, fulfilment, or refund if the fulfilment deadline passes.
 - Do **not** start a new task for an order that is already paid. Check **Orders** first.
 
-**R8a. A cancelled task with a payment.** Cancelling (or closing on chain) while a payment is in flight, waiting for approval or paid does not undo it. The task's failure text and its last timeline entry name it: ✱"… a payment is in flight (relay tx …)", ✱"… waiting for approval (approval n, …). Reject it from the Approvals page to release the reserved budget." or ✱"… a payment was made (order 0x…): check the order". Follow it up on **Orders** / **Approvals**.
-
-**R9. Disputes.** Do not dispute on camera. A disputed order waits for the arbiter, which is the deployer key (`arbiter` in `44005.json`, the same account as the relayer). The arbiter calls `resolve(bytes32 orderKey, bool refundBuyer)` on the Escrow:
-- Never put the key on a command line. Import it once into foundry's encrypted keystore with a prompt: `cast wallet import arbiter --interactive`. Then `cast send $ESCROW "resolve(bytes32,bool)" <orderKey> true --account arbiter --rpc-url $RPC` (`true` refunds the buyer, `false` releases to the merchant); cast prompts for the keystore password.
-- The arbiter is the relayer's account: stop `errand serve` first (no relay may be in flight), send `resolve`, wait for its receipt, then start `errand serve` again (it re-binds its nonce to the node's pending nonce).
-- A refund after a dispute: Aevum Air cancels the Duffel booking (order `cancelled`, failure `dispute_refunded`); if that cancel fails it retries for 24 h (`unpaid_booking_cancel_pending`), then logs an ERROR and shows `unpaid_booking_needs_manual_cancel`. The refund still counts against the vault's daily limit.
-
 **R8. ✱"This task exists on chain. Close it to reclaim its budget."**
 - This banner appears on a task that was cancelled or expired here while its `createTask` was still signed and relayed (the API's `chainTaskNote` is true). No agent runs it, and the on-chain task keeps its allowance.
 - Click ✱"Close task". The dashboard confirms ✱"Task closed. Its unspent budget is free again." and the banner disappears (`chainTaskOpen` false).
+- A task that ran (or failed or expired after starting) and still has an open on-chain task shows the normal close card instead: ✱"Its vault task is still open on chain. Close it to reclaim the unspent budget." (`chainTaskOpen` true, `chainTaskNote` false).
+
+**R9. A cancelled task with a payment.** Cancelling (or closing on chain) while a payment is in flight, waiting for approval or paid does not undo it. The task's failure text (API `failure`) and its last timeline entry (a `cancelled` step with `payment`) name it: "… a payment is in flight (relay tx …): check it before paying again", "… a payment is waiting for approval (approval n, relay tx …). Reject it from the Approvals page to release the reserved budget." or "… a payment was made (order 0x…): check the order"; the dashboard shows it as a payment banner. Follow it up on **Orders** / **Approvals**.
+
+**R10. Disputes.** Do not dispute on camera. A disputed order waits for the arbiter, which is the deployer key (`arbiter` in `44005.json`; in the live run of 2026-12-03 it was also the relayer's account — compare it with `curl -s 127.0.0.1:8080/healthz | jq -r .relayer`). The arbiter calls `resolve(bytes32 orderKey, bool refundBuyer)` on the Escrow:
+- Never put the key on a command line. Import it once into foundry's encrypted keystore with a prompt: `cast wallet import arbiter --interactive`. Then `cast send $ESCROW "resolve(bytes32,bool)" <orderKey> true --account arbiter --rpc-url $RPC` (`true` refunds the buyer, `false` releases to the merchant); cast prompts for the keystore password.
+- If the arbiter is the relayer's account: stop `errand serve` first (no relay may be in flight), send `resolve`, wait for its receipt, then start `errand serve` again (it re-binds its nonce to the node's pending nonce).
+- A refund after a dispute: Aevum Air cancels the Duffel booking (order `cancelled`, failure `dispute_refunded`); if that cancel fails it retries for 24 h (`unpaid_booking_cancel_pending`), then logs an ERROR and shows `unpaid_booking_needs_manual_cancel`. The refund still counts against the vault's daily limit.
 
 ## 6. Cleanup
 
