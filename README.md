@@ -123,3 +123,28 @@ task web:e2e              # Playwright smoke; starts e2e:stack itself when :3100
 - **Public env.** `NEXT_PUBLIC_WC_PROJECT_ID` (optional) enables WalletConnect; without it only injected wallets are offered. Contract addresses on the landing page come from `contracts/script/deployments/44005.json` at build time (`ERRAND_WEB_DEPLOYMENTS` overrides the path). No secret reaches the client bundle; `localStorage` holds only the theme preference (wagmi's reconnect state is a non-auth cookie, the session cookie is HttpOnly).
 - **Content-Security-Policy** (per request, `web/src/proxy.ts`, nonce-based, so every page renders dynamically): `default-src 'self'; script-src 'self' 'nonce-…' 'strict-dynamic'` (+ `'unsafe-eval'` in dev only); `style-src 'self' 'nonce-…'` (dev: `'self' 'unsafe-inline'` for the dev overlay); `style-src-attr 'unsafe-inline'` (React style attributes for meters); `img-src 'self' data: blob:`; `font-src 'self'` (fonts self-hosted by `next/font`); `connect-src 'self' https://rpc-test.qday.info` (+ WalletConnect relay/RPC hosts when the project id is set, + `ws:` in dev); `frame-src 'none'` (WalletConnect verify hosts when enabled); `object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'`. Injected wallets work because extensions inject their provider from content scripts, outside page CSP. Static headers from `next.config.ts`: `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy: same-origin-allow-popups`, `Permissions-Policy`, `Strict-Transport-Security`.
 - **E2E stack** (`scripts/demo-stack.sh`): anvil `--chain-id 44005` on a free port; `forge create` of `MockTUSD8`, `PaymentChannel`, `Escrow` and `AgentVaultFactory` (same constructor args as `Deploy.s.sol`, no Solidity changes) with a temp deployments file; drops and recreates database `errand_e2e_web` in the compose Postgres; builds `errand` and runs `serve` with `ERRAND_PUBLIC_ORIGIN=http://localhost:3100`, `ERRAND_CONFIRMATIONS=0`, `ERRAND_POLL_INTERVAL=500ms`, `ERRAND_AGENT_ENABLED=false` and anvil's first dev key as relayer; then `next build` + `next start` on :3100 (`WEB_MODE=dev` for `next dev`). If the Go tree does not build, it stops unless `E2E_ALLOW_FALLBACK=1`, in which case it builds from a worktree of `c7d8099` and prints a loud warning. The web build gets explicit env only (`ERRAND_API_URL`, `ERRAND_WEB_DEPLOYMENTS`, an empty `NEXT_PUBLIC_WC_PROJECT_ID`), which overrides anything in `web/.env*`. Everything stops on exit. The Playwright spec injects an EIP-1193 test wallet that refuses `eth_sendTransaction` and asserts it was never asked; with `E2E_SCREENSHOTS=1` it rewrites the committed screenshots in `web/e2e/screenshots/` (off by default so runs don't dirty the tree). A second test runs with the wallet on chain 1: the network badge is informational, sign-in and owner ops still work, and the dashboard never asks to switch chains.
+- **Pages.**
+  - `/vault`: funds, rules, payees, pause.
+  - `/tasks`: the owner's agent tasks with their status.
+  - `/tasks/new`: one sentence → the AI's draft as an editable form → sign once.
+    - Budget first; every USD figure has its tUSD8 equivalent at the demo rate.
+    - Merchants show their state from the vault's indexed payee list.
+    - An optional "blocked-purchase demo" lets the agent try a non-allowlisted merchant.
+  - `/tasks/[id]`: the live console.
+    - The steps come from `/steps`, then the `/stream` SSE; the client backs off and resumes from the last seq.
+    - Search and quote cards; payment rows: paid, needs approval (inline Approve/Reject), blocked by your vault.
+    - The task's budget meter (committed vs remaining); the booking result; cancel and close task.
+  - `/approvals`: one-handed approve/reject cards and a decided history.
+  - `/orders`: escrow orders joined with the merchant's status; confirm receipt or dispute.
+- **Creating a task is verified like any owner op.** The confirm response (`POST /v1/agent/tasks/{id}/confirm`) is injected into `runOwnerOp` and checked against what the owner confirmed:
+  - USD → tUSD8 at the shown rate, which must be at most 1 tUSD8 per USD;
+  - merchants sorted bytewise; `hotAllowance` 0; the expiry window;
+  - the constraints hash recomputed from the confirmed constraints (`core/commerce` canonical JSON);
+  - the intent struct hash recomputed from the verified fields.
+  It is then verified with `verifyPrepared`, including the USD cross-check.
+  Approvals, orders and close task are id-only ops. Their summaries show the dashboard's indexed record under "From the dashboard (not part of the signature)".
+- **Agent off.** With `ERRAND_AGENT_ENABLED=false` (the e2e stack), `/tasks` and drafting show "The agent is not configured on this server." without technical detail; approvals and orders work.
+- **Fixture mode** (`web/e2e/agent.spec.ts`, `web/e2e/fixtures/`): a real sign-in and a real vault on the stack.
+  - Playwright `page.route` serves recorded agent JSON shaped like `docs/api.md` and a scripted step stream: search → blocked at ShadyFly → quote at Aevum Air → needs approval → approved inline by the test wallet → paid → booked.
+  - This lets the console be exercised and screenshotted without an LLM or a merchant.
+  - Run `task web:e2e` (or `cd web && E2E_SCREENSHOTS=1 pnpm e2e e2e/agent.spec.ts` to rewrite the screenshots).
