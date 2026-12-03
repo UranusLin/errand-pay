@@ -52,9 +52,11 @@
      "rateMismatch": false
     }
    ],
-   "questions": [],
+   "questions": [
+    "Assumed: up to 1 stop — change if needed"
+   ],
    "warnings": [
-    "Assumed: economy, 1 adult, up to 1 stop - change if needed"
+    "Assumed: economy, 1 adult - change if needed"
    ],
    "rate": "0.01"
   }

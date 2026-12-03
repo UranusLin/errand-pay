@@ -365,7 +365,7 @@ export type FormErrors = Partial<Record<FormField, string>>;
 
 export const EXPIRY_MIN = 15;
 export const EXPIRY_MAX = 120;
-export const EXPIRY_DEFAULT = 30;
+export const EXPIRY_DEFAULT = 60;
 export const MAX_BUDGET_USD = "100000.00";
 export const MAX_TASK_MERCHANTS = 8;
 export const PROMPT_MAX = 500;
@@ -750,3 +750,26 @@ export const EXAMPLE_PROMPTS = [
   "Fly me from Taipei to Osaka next Friday, nonstop, under $250",
   "Two adults, business class SFO to Tokyo on 12/22, budget 2000",
 ] as const;
+
+/* ------------------------------------------------------------------ draft notes */
+
+const ASSUMED = /^assumed:\s*/i;
+
+/**
+ * The draft's `questions` mix genuine unknowns with the AI's assumptions ("Assumed: up to 1
+ * stop — change if needed"). Assumptions (from questions or warnings) are shown calmly as plain
+ * lines, without the prefix; genuine unknowns keep the "could not determine" treatment.
+ */
+export function splitDraftNotes(questions: readonly string[], warnings: readonly string[]): { assumptions: string[]; questions: string[]; warnings: string[] } {
+  const assumptions: string[] = [];
+  const take = (list: readonly string[]) =>
+    list.filter((q) => {
+      if (!ASSUMED.test(q)) return true;
+      const rest = q.replace(ASSUMED, "").trim();
+      if (rest) assumptions.push(rest.charAt(0).toUpperCase() + rest.slice(1));
+      return false;
+    });
+  const q = take(questions);
+  const w = take(warnings);
+  return { assumptions, questions: q, warnings: w };
+}

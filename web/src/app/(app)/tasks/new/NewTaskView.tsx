@@ -16,6 +16,7 @@ import {
   fieldErrorsFromProblem,
   merchantsInProblem,
   parseDraftResponse,
+  splitDraftNotes,
   toConfirmInput,
   validateForm,
   type Draft,
@@ -60,6 +61,7 @@ export function NewTaskView() {
   const disagreements = draftRaw && onChain ? draftRaw.merchants.filter((m) => (onChain.get(m.merchant.toLowerCase()) ?? false) !== m.allowlisted) : [];
   const draft = draftRaw && onChain ? { ...draftRaw, merchants: draftRaw.merchants.map((m) => ({ ...m, allowlisted: onChain.get(m.merchant.toLowerCase()) ?? false })) } : draftRaw;
   const rate = draft ? draftRate(draft) : null;
+  const notes = splitDraftNotes(draft?.questions ?? [], draft?.warnings ?? []);
   const st = op.state.state;
   const locked = op.busy || st === "indexed" || st === "mined-not-indexed";
 
@@ -182,11 +184,21 @@ export function NewTaskView() {
             ) : null}
           </div>
 
-          {draft!.questions.length ? (
+          {notes.assumptions.length ? (
+            <div className="rounded-md border border-rule bg-sheet px-4 py-3" data-testid="draft-assumptions">
+              <p className="text-sm font-medium text-ink">Assumptions the AI made</p>
+              <ul className="mt-1.5 list-disc space-y-0.5 pl-5 text-sm text-ink-2">
+                {notes.assumptions.map((a) => (
+                  <li key={a}>{a}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+          {notes.questions.length ? (
             <div className="rounded-md border border-pending/40 bg-pending-soft px-4 py-3" data-testid="draft-questions">
               <p className="font-medium text-ink">The AI could not determine:</p>
               <ul className="mt-2 space-y-1">
-                {draft!.questions.map((q) => (
+                {notes.questions.map((q) => (
                   <li key={q} className="flex gap-2 text-sm text-ink">
                     <span aria-hidden className="mt-1 inline-block size-3 shrink-0 rounded-[2px] border border-pending" />
                     {q}
@@ -196,9 +208,9 @@ export function NewTaskView() {
               <p className="mt-2 text-xs text-ink-2">Fill these in below before you sign.</p>
             </div>
           ) : null}
-          {draft!.warnings.length ? (
+          {notes.warnings.length ? (
             <ul className="space-y-1" data-testid="draft-warnings">
-              {draft!.warnings.map((w) => (
+              {notes.warnings.map((w) => (
                 <li key={w} className="flex gap-2 text-sm text-ink-2">
                   <span aria-hidden className="text-ink-3">
                     Note

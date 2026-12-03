@@ -44,9 +44,9 @@ const draft: Draft = {
 };
 
 describe("draft → form → confirm body", () => {
-  it("defaults: upper-cased route, max per purchase = budget, 30 min, allowlisted merchants only", () => {
+  it("defaults: upper-cased route, max per purchase = budget, 60 min, allowlisted merchants only", () => {
     const v = draftToForm(draft);
-    expect(v).toMatchObject({ origin: "TPE", destination: "NRT", maxPerPurchaseUsd: "300.00", expiryMinutes: "30", merchants: [AEVUM], allowBlockedDemo: false });
+    expect(v).toMatchObject({ origin: "TPE", destination: "NRT", maxPerPurchaseUsd: "300.00", expiryMinutes: "60", merchants: [AEVUM], allowBlockedDemo: false });
   });
 
   it("the blocked-purchase demo pre-selects non-allowlisted merchants and unticks them when off", () => {
@@ -423,5 +423,20 @@ describe("draft rate", () => {
     expect(without.draft.rate).toBeUndefined();
     expect(draftRate(without.draft)).toBe("0.01");
     expect(draftRate({ merchants: [{ ...draft.merchants[0]!, rateMismatch: true }] })).toBeNull();
+  });
+});
+
+describe("draft questions: assumptions vs genuine unknowns", () => {
+  it("items starting with 'Assumed:' are assumptions (prefix stripped, capitalised); the rest stay questions", async () => {
+    const { splitDraftNotes } = await import("./agent");
+    expect(
+      splitDraftNotes(["Assumed: up to 1 stop — change if needed", "What date do you want to fly?", "assumed:economy"], ["Assumed: 1 adult", "Prices may change"]),
+    ).toEqual({
+      assumptions: ["Up to 1 stop — change if needed", "Economy", "1 adult"],
+      questions: ["What date do you want to fly?"],
+      warnings: ["Prices may change"],
+    });
+    expect(splitDraftNotes([], [])).toEqual({ assumptions: [], questions: [], warnings: [] });
+    expect(splitDraftNotes(["Assumed:   "], []).assumptions).toEqual([]);
   });
 });

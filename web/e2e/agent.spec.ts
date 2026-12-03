@@ -424,6 +424,12 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   const form = page.getByTestId("intent-form");
   await expect(form).toBeVisible();
   await expect(page.getByTestId("budget-input")).toHaveValue("300.00");
+  // The AI's assumptions read as a calm list, not as unanswered questions.
+  await expect(page.getByTestId("draft-assumptions")).toContainText("Assumptions the AI made");
+  await expect(page.getByTestId("draft-assumptions")).toContainText("Up to 1 stop — change if needed");
+  await expect(page.getByTestId("draft-assumptions")).toContainText("Economy, 1 adult - change if needed");
+  await expect(page.getByTestId("draft-questions")).toHaveCount(0);
+  await expect(page.getByTestId("expiry-input")).toHaveValue("60");
   await expect(page.getByTestId("origin-input")).toHaveValue("TPE");
   await expect(form.getByText("$300.00 → 3.00 tUSD8 (demo rate 1:100)").first()).toBeVisible();
   await expect(page.getByTestId("merchant-ShadyFly")).toBeDisabled();
@@ -457,7 +463,7 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await expect(summary).toContainText('labelled "Aevum Air" by the directory; on your allowlist');
   await expect(summary).toContainText("$300.00 at 1 USD = 0.01 tUSD8 (demo rate 1:100)");
   // The task's expiry in local time (the test browser's zone), the UTC value under Details.
-  await expect(summary).toContainText(/Task expires\s*\d{4}-\d{2}-\d{2} \d{2}:\d{2} \S+ \(in 30 min\)/);
+  await expect(summary).toContainText(/Task expires\s*\d{4}-\d{2}-\d{2} \d{2}:\d{2} \S+ \(in 60 min\)/);
   await expect(page.getByTestId("op-summary-details").locator("summary")).toHaveText("Details: session key, hot allowance, IDs, UTC expiry");
   await expect(page.getByTestId("op-summary-details")).toContainText(/Task expires \(UTC\)\s*\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC/);
   await expect(page.getByTestId("op-summary-text")).toHaveCount(0);

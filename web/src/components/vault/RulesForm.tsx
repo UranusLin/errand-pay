@@ -205,6 +205,9 @@ export function RulesForm({ vault }: { vault: Vault }) {
             testId="rules-threshold"
           />
         </div>
+        <p className="mt-4 text-xs text-ink-2" data-testid="rules-per-task">
+          Max per purchase and budget are set per task when you create one.
+        </p>
         <div className="mt-5 flex flex-wrap items-center gap-3">
           <Button
             type="submit"
