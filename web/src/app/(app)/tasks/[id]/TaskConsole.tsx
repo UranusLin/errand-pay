@@ -2,14 +2,14 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQueries } from "@tanstack/react-query";
 import { useQueryClient } from "@tanstack/react-query";
 import { ListError, PrimaryLink, TaskStatusPill, formatWhen } from "@/components/agent/bits";
 import { StepTimeline } from "@/components/agent/StepTimeline";
 import { TaskMeter } from "@/components/agent/TaskMeter";
 import { OpStatus } from "@/components/OpStatus";
 import { Button, Card, CopyButton, ErrorPanel, ExternalLink, Skeleton, Tick, cx } from "@/components/ui";
-import { confirmAndPrepare, consoleMode, signedStateOf, constraintsLine, countdown, demoRateOf, effectiveStatus, failureRefs, isTaskUuid, isTerminal, type AgentTask } from "@/lib/agent";
+import { consoleMode, constraintsLine, countdown, demoRateOf, effectiveStatus, failureRefs, isTaskUuid, isTerminal, type AgentTask } from "@/lib/agent";
 import {
   AGENT_TASKS_KEY,
   agentTaskKey,
@@ -28,6 +28,7 @@ import { useKnownMerchants } from "@/lib/queries";
 import type { Approval } from "@/lib/approvals";
 import { buildTimeline, finalPaymentRef, pendingApprovals } from "@/lib/timeline";
 import { signedTasks } from "@/lib/signedTasks";
+import { useSessionOwner } from "@/lib/session";
 import { useOwnerOp } from "@/lib/useOwnerOp";
 
 /** The stream client reports "retrying" only after 3 failed attempts and ≥ 10 s without data. */
@@ -125,78 +126,15 @@ function FailureCard({ t, status, paymentOrderKey }: { t: AgentTask; status: str
   );
 }
 
-/**
- * This tab KNOWS the createTask did not go out (declined, refused, failed or dropped): the only
- * place that says "Nothing is on chain". Sign again re-runs confirm → sign with the same values
- * when this tab still has them; Discard (cancel: deletes the session key) needs a confirm step.
- */
-function DeclinedBox({ id }: { id: string }) {
-  const qc = useQueryClient();
-  const again = signedTasks.input(id);
-  const op = useOwnerOp(useMemo(() => [agentTaskKey(id), AGENT_TASKS_KEY] as const, [id]));
-  const [confirming, setConfirming] = useState(false);
-  const [discard, setDiscard] = useState<"idle" | "busy" | "error">("idle");
-  useEffect(() => {
-    const known = signedStateOf(op.state);
-    if (known) signedTasks.mark(id, known, "txId" in op.state ? (op.state.txId ?? null) : null);
-    if (op.state.state === "indexed" || op.state.state === "mined-not-indexed") void qc.invalidateQueries({ queryKey: agentTaskKey(id) });
-  }, [op.state, id, qc]);
-  const signAgain = () =>
-    again &&
-    op.run({
-      op: "createTask",
-      prepare: confirmAndPrepare(id, again.input, again.rate),
-      confirm: { path: "/api/v1/tasks", predicate: () => false },
-      display: { usdBudget: again.input.budgetUsd, usdMaxPerPurchase: again.input.maxPerPurchaseUsd, rate: again.rate },
-      names: again.names,
-      allowlist: again.allowlist,
-    });
+/** " at <absolute time> (in N min)" for an expiry, or nothing when unknown. */
+function ExpiresAt({ at, left }: { at: string | null; left: string | null }) {
+  if (!at) return null;
   return (
-    <div className="mb-8 rounded-md border border-dashed border-rule-strong bg-sheet p-5" data-testid="task-declined">
-      <p className="font-medium text-ink">Not signed.</p>
-      <p className="mt-1 text-sm text-ink-2">Nothing is on chain and no budget is reserved.</p>
-      <div className="mt-4 flex flex-wrap items-center gap-3">
-        {again ? (
-          <Button variant="primary" busy={op.busy} onClick={() => void signAgain()}>
-            Sign again
-          </Button>
-        ) : (
-          <PrimaryLink href="/tasks/new">New task</PrimaryLink>
-        )}
-        {confirming ? (
-          <span className="inline-flex flex-wrap items-center gap-2 text-sm">
-            Discard this task? Its session key is deleted.
-            <Button
-              variant="danger"
-              busy={discard === "busy"}
-              onClick={async () => {
-                setDiscard("busy");
-                try {
-                  await apiFetch(`/api/v1/agent/tasks/${encodeURIComponent(id)}/cancel`, { method: "POST" });
-                  await qc.invalidateQueries({ queryKey: agentTaskKey(id) });
-                  await qc.invalidateQueries({ queryKey: AGENT_TASKS_KEY });
-                  setDiscard("idle");
-                  setConfirming(false);
-                } catch {
-                  setDiscard("error");
-                }
-              }}
-            >
-              Discard
-            </Button>
-            <Button variant="quiet" onClick={() => setConfirming(false)}>
-              Keep it
-            </Button>
-          </span>
-        ) : (
-          <Button variant="secondary" disabled={op.busy} onClick={() => setConfirming(true)}>
-            Discard task
-          </Button>
-        )}
-      </div>
-      {discard === "error" ? <p className="mt-2 text-sm text-fail">Could not discard it. Try again.</p> : null}
-      <OpStatus state={op.state} success="Signed and on chain. Starting…" onRetry={() => void signAgain()} focusSummary />
-    </div>
+    <>
+      {" "}
+      at <span className="num text-ink">{formatWhen(at)}</span>
+      {left && left !== "Expired" ? ` (${left})` : ""}
+    </>
   );
 }
 
@@ -272,20 +210,24 @@ function Console({ id }: { id: string }) {
   const status = t ? effectiveStatus(t, now) : null;
   const maybeLive = !!t && !isTerminal(t.displayStatus) && t.status !== "draft";
   const chain = useChainTask(t?.taskId ?? null, maybeLive);
-  const record = useSyncExternalStore(signedTasks.subscribe, () => signedTasks.get(id), () => null);
-  const mode = t ? consoleMode(t, now, { record: record?.state ?? null, chainTaskIndexed: !!chain.data }) : null;
-  // While starting from this tab's own op, follow the op: failed / dropped → declined.
-  const createTx = useQuery({
-    queryKey: ["create-tx", record?.txId ?? ""],
-    enabled: mode === "starting" && !chain.data && !!record?.txId,
-    queryFn: ({ signal }) => apiFetch<{ status?: string }>(`/api/v1/txs/${encodeURIComponent(record!.txId!)}`, { signal }),
-    refetchInterval: 3000,
-    retry: false,
+  const owner = useSessionOwner();
+  const signing = useSyncExternalStore(signedTasks.subscribe, () => signedTasks.get(owner, id), () => null);
+  const mode = t ? consoleMode(t, now, { signing: signing?.kind ?? null, chainTaskIndexed: !!chain.data }) : null;
+  // While starting from this tab's own attempts, watch each relayed tx: the relayer's terminal
+  // failed / dropped for one of them is recorded (not-started only when none may still land).
+  const watched = mode === "starting" && !chain.data && signing?.kind === "in-flight" ? signing.txIds : [];
+  const txs = useQueries({
+    queries: watched.map((txId) => ({
+      queryKey: ["create-tx", txId],
+      queryFn: ({ signal }: { signal: AbortSignal }) => apiFetch<{ status?: string }>(`/api/v1/txs/${encodeURIComponent(txId)}`, { signal }),
+      refetchInterval: 3000,
+      retry: false,
+    })),
   });
-  const txStatus = createTx.data?.status;
+  const failedTx = watched.find((txId, i) => txs[i]?.data?.status === "failed" || txs[i]?.data?.status === "dropped") ?? null;
   useEffect(() => {
-    if (record?.txId && (txStatus === "failed" || txStatus === "dropped")) signedTasks.mark(id, "failed", record.txId);
-  }, [txStatus, record?.txId, id]);
+    if (failedTx) signedTasks.relayerFailed(owner, id, failedTx);
+  }, [failedTx, owner, id]);
   // Stream only for a run that exists (or is starting); never for a draft or an unconfirmed task.
   const live = mode === "live" || mode === "starting";
   const steps = useTaskSteps(id, live, mode === "live" || mode === "starting" || mode === "terminal");
@@ -358,10 +300,47 @@ function Console({ id }: { id: string }) {
 
       {mode === "starting" && !c ? (
         <div className="mb-8 rounded-md border border-rule bg-sheet p-5" data-testid="task-starting-box" aria-live="polite">
-          <p className="flex items-center gap-2 font-medium text-ink">
-            <Tick /> Starting… your signature was sent; waiting for the chain.
+          {signing?.kind === "in-flight" && signing.ambiguous ? (
+            <>
+              <p className="flex items-center gap-2 font-medium text-ink">
+                <Tick /> Your signature may have been sent.
+              </p>
+              <p className="mt-1 text-sm text-ink-2">
+                This page updates when the transaction is indexed; otherwise the task expires
+                <ExpiresAt at={t.expiresAt} left={left} />.
+              </p>
+            </>
+          ) : (
+            <>
+              <p className="flex items-center gap-2 font-medium text-ink">
+                <Tick /> Starting… your signature was sent; waiting for the chain.
+              </p>
+              <p className="mt-1 text-sm text-ink-2">The console fills in as soon as the vault task is indexed.</p>
+            </>
+          )}
+        </div>
+      ) : null}
+
+      {mode === "not-started" ? (
+        <div className="mb-8 rounded-md border border-dashed border-rule-strong bg-sheet p-5" data-testid="task-not-started">
+          <p className="font-medium text-ink">The transaction did not go through. Nothing was created.</p>
+          <p className="mt-1 text-sm text-ink-2">Start a new task.</p>
+          <div className="mt-4">
+            <PrimaryLink href="/tasks/new">New task</PrimaryLink>
+          </div>
+        </div>
+      ) : null}
+
+      {mode === "not-signed-here" ? (
+        <div className="mb-8 rounded-md border border-dashed border-rule-strong bg-sheet p-5" data-testid="task-not-signed-here">
+          <p className="font-medium text-ink">You did not sign this task in this browser.</p>
+          <p className="mt-1 text-sm text-ink-2">
+            It expires on its own
+            <ExpiresAt at={t.expiresAt} left={left} />. Start a new task when you are ready.
           </p>
-          <p className="mt-1 text-sm text-ink-2">The console fills in as soon as the vault task is indexed.</p>
+          <div className="mt-4">
+            <PrimaryLink href="/tasks/new">New task</PrimaryLink>
+          </div>
         </div>
       ) : null}
 
@@ -370,19 +349,10 @@ function Console({ id }: { id: string }) {
           <p className="font-medium text-ink">No signature seen from this browser.</p>
           <p className="mt-1 text-sm text-ink-2">
             If you just signed, this page updates when the transaction is indexed. Otherwise this task expires on its own
-            {t.expiresAt ? (
-              <>
-                {" "}
-                at <span className="num text-ink">{formatWhen(t.expiresAt)}</span>
-                {left && left !== "Expired" ? ` (${left})` : ""}
-              </>
-            ) : null}
-            .
+            <ExpiresAt at={t.expiresAt} left={left} />.
           </p>
         </div>
       ) : null}
-
-      {mode === "declined" ? <DeclinedBox id={id} /> : null}
 
       {status === "draft" ? (
         <div className="mb-8 rounded-md border border-dashed border-rule-strong bg-sheet p-5">
@@ -407,7 +377,7 @@ function Console({ id }: { id: string }) {
               <FailureCard t={t} status={status} paymentOrderKey={ref?.orderKey ?? null} />
             </div>
           ) : null}
-          {mode === "unknown" || mode === "declined" ? null : (
+          {mode === "unknown" || mode === "not-started" || mode === "not-signed-here" ? null : (
             <>
           <h2 className="label mb-4">What the agent did</h2>
           {steps.status === "error" ? (
@@ -435,7 +405,7 @@ function Console({ id }: { id: string }) {
         </div>
 
         <aside className="order-1 space-y-6 lg:sticky lg:top-6 lg:order-2">
-          {mode === "unknown" || mode === "declined" ? null : (
+          {mode === "unknown" || mode === "not-started" || mode === "not-signed-here" ? null : (
           <Card label="Task budget">
             {!t.taskId ? (
               <p className="text-sm text-ink-2">Not on chain yet: sign the draft to create it.</p>

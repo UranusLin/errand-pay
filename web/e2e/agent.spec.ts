@@ -186,6 +186,9 @@ async function installFixtures(page: Page, fx: FixtureState) {
   await page.route(`**/api/v1/tasks/${unsigned.taskId}`, (r) => json(r, { type: "urn:errand:problem:not-found", title: "Not Found", status: 404, detail: "x" }, 404));
   await page.route(new RegExp(`/api/v1/agent/tasks/${unsigned.id}/(steps|stream)`), (r) => {
     fx.unsignedStreamed = true;
+    if (r.request().url().includes("/stream")) {
+      return r.fulfill({ status: 200, headers: { "content-type": "text/event-stream" }, body: ": connected\n\n" });
+    }
     return json(r, { items: [], next: 0 });
   });
   await page.route(`**/api/v1/agent/tasks/${id}/confirm`, (r) => {
@@ -309,6 +312,28 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await expect(page.getByText("Working")).toHaveCount(0);
   await expect(page.getByTestId("task-meter")).toHaveCount(0);
   expect(fx.unsignedStreamed ?? false).toBe(false);
+
+  // Every other awaiting_signature mode this tab can be in: honest copy, never a Discard control
+  // and never "Nothing is on chain" (an unsigned task expires on its own).
+  const seed = async (attempts: Record<string, { txId: string | null; stage: string }>) => {
+    await page.evaluate(
+      ([k, v]) => sessionStorage.setItem("errand.signedTasks.v2", JSON.stringify({ [k]: { at: Date.now(), attempts: v } })),
+      [`${wallet.address.toLowerCase()}|${FX.unsignedTask.id}`, attempts] as const,
+    );
+    await page.reload();
+  };
+  for (const [attempts, testId, text] of [
+    [{ a: { txId: null, stage: "stopped" } }, "task-not-signed-here", "You did not sign this task in this browser."],
+    [{ a: { txId: null, stage: "in-flight" } }, "task-starting-box", "Your signature may have been sent."],
+    [{ a: { txId: null, stage: "in-flight" }, b: { txId: null, stage: "stopped" } }, "task-starting-box", "Your signature may have been sent."],
+    [{ a: { txId: "fx-unsigned", stage: "failed" } }, "task-not-started", "The transaction did not go through. Nothing was created."],
+  ] as const) {
+    await seed(attempts);
+    await expect(page.getByTestId(testId)).toContainText(text);
+    await expect(page.getByRole("button", { name: /Discard|Sign again/ })).toHaveCount(0);
+    await expect(page.getByText("Nothing is on chain")).toHaveCount(0);
+  }
+  await page.evaluate(() => sessionStorage.removeItem("errand.signedTasks.v2"));
   await page.goto("/tasks");
 
   // Compose → draft.

@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { AgentOff, PageHeader } from "@/components/agent/bits";
 import { IntentForm } from "@/components/agent/IntentForm";
@@ -15,7 +15,6 @@ import {
   draftToForm,
   fieldErrorsFromProblem,
   merchantsInProblem,
-  signedStateOf,
   parseDraftResponse,
   toConfirmInput,
   validateForm,
@@ -27,7 +26,8 @@ import { AGENT_TASKS_KEY, isAgentUnavailable } from "@/lib/agentQueries";
 import { ApiError, apiFetch, problemKind } from "@/lib/api";
 import { formatDual, usdToBase } from "@/lib/amount";
 import { usePayees, useVault } from "@/lib/queries";
-import { signedTasks } from "@/lib/signedTasks";
+import { newAttemptId, signedTasks } from "@/lib/signedTasks";
+import { useSessionOwner } from "@/lib/session";
 import { useOwnerOp } from "@/lib/useOwnerOp";
 
 const REFRESH = [AGENT_TASKS_KEY] as const;
@@ -44,6 +44,7 @@ export function NewTaskView() {
   const qc = useQueryClient();
   const vault = useVault();
   const payees = usePayees();
+  const owner = useSessionOwner();
   const [phase, setPhase] = useState<Phase>({ kind: "compose" });
   const [draftError, setDraftError] = useState<unknown>(null);
   const [promptError, setPromptError] = useState<string | null>(null);
@@ -62,14 +63,14 @@ export function NewTaskView() {
   const locked = op.busy || st === "indexed" || st === "mined-not-indexed";
 
   // On chain → the console (it shows "starting…" until the indexer has the vault task).
-  // What this tab knows about the createTask op (pending once relayed; failed when it is known
-  // that nothing went out), so the console can tell starting / unknown / declined apart.
+  // What this tab knows about each signing attempt (stopped before the relay / may be in flight /
+  // reported failed), so the console can tell starting, not-signed-here and unknown apart.
+  const attempt = useRef<string | null>(null);
   useEffect(() => {
-    if (phase.kind !== "draft") return;
-    const known = signedStateOf(op.state);
-    if (known) signedTasks.mark(phase.id, known, "txId" in op.state ? (op.state.txId ?? null) : null);
+    if (phase.kind !== "draft" || !attempt.current) return;
+    signedTasks.update(owner, phase.id, attempt.current, { state: op.state.state, txId: "txId" in op.state ? (op.state.txId ?? null) : null });
     if (st === "indexed" || st === "mined-not-indexed") router.push(`/tasks/${phase.id}`);
-  }, [st, phase, router, op.state]);
+  }, [st, phase, router, op.state, owner]);
 
   // A refused merchant, named by address in the problem's field data.
   const notAllowed =
@@ -111,8 +112,7 @@ export function NewTaskView() {
     if (!onChain) return;
     const names = Object.fromEntries(draft.merchants.map((m) => [m.merchant.toLowerCase(), m.name]));
     const allowlist = Object.fromEntries(input.merchants.map((m) => [m.toLowerCase(), onChain.get(m.toLowerCase()) ?? false]));
-    // Kept in memory for "Sign again" on the console.
-    signedTasks.rememberInput(phase.id, { input, rate, names, allowlist });
+    attempt.current = newAttemptId();
     await op.run({
       allowlist,
       op: "createTask",
