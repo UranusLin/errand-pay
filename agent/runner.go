@@ -39,6 +39,7 @@ type RunStore interface {
 	SetStatus(ctx context.Context, id uuid.UUID, to Status, failure string, secrets ...[]byte) error
 	SetResult(ctx context.Context, id uuid.UUID, result json.RawMessage, secrets ...[]byte) error
 	AppendStepWithSecrets(ctx context.Context, id uuid.UUID, kind StepKind, payload any, secrets ...[]byte) (int, error)
+	AppendStepIfLive(ctx context.Context, id uuid.UUID, kind StepKind, payload any) (bool, error)
 	ListSteps(ctx context.Context, id uuid.UUID, afterSeq, limit int) ([]Step, error)
 	SaveQuote(ctx context.Context, id uuid.UUID, q Quote) error
 	GetQuote(ctx context.Context, id uuid.UUID, quoteID string) (Quote, error)
@@ -514,7 +515,9 @@ func (s *Service) markResume(ctx context.Context, id uuid.UUID) {
 	if err != nil || len(steps) == 0 {
 		return
 	}
-	_, _ = s.r.d.Store.AppendStepWithSecrets(wctx, id, StepStatus, stepStatus{Event: "resumed"})
+	// Only on a live task: a run that lost a race with a cancel or a terminal
+	// write must not leave a stray "resumed" step on the finished task.
+	_, _ = s.r.d.Store.AppendStepIfLive(wctx, id, StepStatus, stepStatus{Event: "resumed"})
 }
 
 // paymentNote tells the owner about a payment that exists or is in flight

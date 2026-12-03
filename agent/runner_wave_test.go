@@ -2,9 +2,12 @@ package agent_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/UranusLin/errand-pay/agent"
 	"github.com/UranusLin/errand-pay/core/vaultops"
@@ -119,5 +122,30 @@ func TestFailureText_inFlightWithoutRelayID(t *testing.T) {
 	}
 	if p := terminalPayment(t, h); p["state"] != "in_flight" || p["idempotencyKey"] != key || p["relayTxId"] != nil {
 		t.Fatalf("terminal payment = %v", p)
+	}
+}
+
+// Prelive wave F4: the "resumed" marker goes through AppendStepIfLive, which
+// never writes to a task that is not running or waiting_approval.
+func TestStore_appendStepIfLiveSkipsFinishedTasks(t *testing.T) {
+	s, v, ctx := newStore(t), newVault(t), context.Background()
+	live := running(t, s, v, ownerA)
+	ok, err := s.AppendStepIfLive(ctx, live, agent.StepStatus, map[string]any{"event": "resumed"})
+	if err != nil || !ok {
+		t.Fatalf("live task: %v %v", ok, err)
+	}
+	if err := s.SetStatus(ctx, live, agent.StatusCancelled, "cancelled by the owner"); err != nil {
+		t.Fatal(err)
+	}
+	ok, err = s.AppendStepIfLive(ctx, live, agent.StepStatus, map[string]any{"event": "resumed"})
+	if err != nil || ok {
+		t.Fatalf("cancelled task: %v %v", ok, err)
+	}
+	steps, err := s.ListSteps(ctx, live, 0, 10)
+	if err != nil || len(steps) != 1 {
+		t.Fatalf("steps = %d (%v), want only the one written while live", len(steps), err)
+	}
+	if _, err := s.AppendStepIfLive(ctx, uuid.New(), agent.StepStatus, map[string]any{}); !errors.Is(err, agent.ErrNotFound) {
+		t.Fatalf("unknown task: %v", err)
 	}
 }

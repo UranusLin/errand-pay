@@ -421,6 +421,24 @@ func (s *Store) AppendStep(ctx context.Context, id uuid.UUID, kind StepKind, pay
 // gapless without a counter column that could drift, and appends to different
 // tasks do not contend. The payload is capped at 32 KiB by truncating strings.
 func (s *Store) AppendStepWithSecrets(ctx context.Context, id uuid.UUID, kind StepKind, payload any, secrets ...[]byte) (int, error) {
+	return s.appendStep(ctx, id, kind, payload, false, secrets...)
+}
+
+// AppendStepIfLive appends a step only while the task is running or
+// waiting_approval (checked under the same row lock as the insert). A task in
+// any other status gets no step: ok is false and err nil. The runner uses it
+// for its "resumed" marker, which must never land on a finished task.
+func (s *Store) AppendStepIfLive(ctx context.Context, id uuid.UUID, kind StepKind, payload any) (ok bool, err error) {
+	_, err = s.appendStep(ctx, id, kind, payload, true)
+	if errors.Is(err, errNotLive) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+var errNotLive = errors.New("agent: task is not live")
+
+func (s *Store) appendStep(ctx context.Context, id uuid.UUID, kind StepKind, payload any, liveOnly bool, secrets ...[]byte) (int, error) {
 	if !kind.valid() {
 		return 0, fmt.Errorf("agent: unknown step kind %q", string(kind))
 	}
@@ -437,12 +455,15 @@ func (s *Store) AppendStepWithSecrets(ctx context.Context, id uuid.UUID, kind St
 		return 0, fmt.Errorf("agent: append step: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	var locked uuid.UUID
-	if err := tx.QueryRow(ctx, `SELECT id FROM agent_tasks WHERE id = $1 FOR NO KEY UPDATE`, id).Scan(&locked); err != nil {
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM agent_tasks WHERE id = $1 FOR NO KEY UPDATE`, id).Scan(&status); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return 0, ErrNotFound
 		}
 		return 0, fmt.Errorf("agent: append step: %w", err)
+	}
+	if liveOnly && Status(status) != StatusRunning && Status(status) != StatusWaitingApproval {
+		return 0, errNotLive
 	}
 	var seq int
 	err = tx.QueryRow(ctx, `INSERT INTO agent_steps (task, seq, kind, payload)
