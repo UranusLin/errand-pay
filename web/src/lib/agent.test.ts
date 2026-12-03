@@ -333,5 +333,6 @@ describe("task views", () => {
     });
     expect(failureRefs("x; a payment is in flight (relay tx 6f1c2d3e-aaaa): check it")).toEqual({ relayTxId: "6f1c2d3e-aaaa" });
     expect(failureRefs("plain")).toEqual({});
+    expect(failureRefs("x; a payment is in flight (relay tx 00000000-0000-0000-0000-000000000000): check it")).toEqual({});
   });
 });

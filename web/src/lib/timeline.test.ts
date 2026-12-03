@@ -68,6 +68,7 @@ describe("projection of the scripted run", () => {
 
   it("blocked: one payment row submitted → blocked (NotAllowedPayee), the ok pay card is hidden", () => {
     const before = payments(buildTimeline(upTo(fixture.scenes.blocked - 3)));
+    expect(payments(buildTimeline(upTo(fixture.scenes.blocked - 4)))[0]!.look).toBe("submitting");
     expect(before[0]).toMatchObject({ look: "submitted", relayTxId: "6f1c2d3e-0b1a-4c5d-8e9f-a0b1c2d3e4f5" });
     const items = buildTimeline(upTo(fixture.scenes.blocked));
     const [row] = payments(items);
@@ -76,7 +77,7 @@ describe("projection of the scripted run", () => {
       errorName: "NotAllowedPayee",
       merchant: "ShadyFly",
       merchantAddress: "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65",
-      history: ["submitted", "rejected"],
+      history: ["submitting", "submitted", "rejected"],
     });
     expect(tools(items).some((t) => t.name === "pay")).toBe(false);
   });
@@ -90,7 +91,7 @@ describe("projection of the scripted run", () => {
     const done = buildTimeline(steps);
     const paid = payments(done).find((p) => p.merchant === "Aevum Air")!;
     expect(paid.key).toBe(row.key);
-    expect(paid).toMatchObject({ look: "paid", orderKey: `0x${"5e".repeat(32)}`, history: ["submitted", "needs_approval", "paid"] });
+    expect(paid).toMatchObject({ look: "paid", orderKey: `0x${"5e".repeat(32)}`, history: ["submitting", "submitted", "needs_approval", "paid"] });
     expect(pendingApprovals(done)).toEqual([]);
     expect(payments(done)).toHaveLength(2);
   });
@@ -170,5 +171,15 @@ describe("projection of the scripted run", () => {
     ]);
     expect(payments(items)[0]).toMatchObject({ orderKey: null, txHash: null, relayTxId: null });
     expect(finalPaymentRef(items)).toEqual({ state: "paid" });
+  });
+
+  it("the nil-UUID relay tx (placeholder while submitting/unknown) is treated as absent", () => {
+    const nil = "00000000-0000-0000-0000-000000000000";
+    const items = buildTimeline([
+      { seq: 1, kind: "payment", payload: { quoteId: "q", attempt: 1, status: "unknown", relayTxId: nil, idempotencyKey: "agent:x:pay:q:1" }, createdAt: "" },
+      { seq: 2, kind: "status", payload: { event: "failed", payment: { state: "in_flight", relayTxId: nil, idempotencyKey: "agent:x:pay:q:1" } }, createdAt: "" },
+    ]);
+    expect(payments(items)[0]).toMatchObject({ look: "checking", relayTxId: null });
+    expect(finalPaymentRef(items)).toEqual({ state: "in_flight" });
   });
 });

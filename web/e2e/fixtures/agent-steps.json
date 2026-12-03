@@ -1,9 +1,9 @@
 {
  "scenes": {
   "running": 9,
-  "blocked": 14,
-  "approval": 22,
-  "succeeded": 31
+  "blocked": 15,
+  "approval": 24,
+  "succeeded": 33
  },
  "steps": [
   {
@@ -222,13 +222,27 @@
     "merchant": "ShadyFly",
     "display": "$99.00 → 0.99 tUSD8 (demo rate 1:100)",
     "attempt": 1,
-    "relayTxId": "6f1c2d3e-0b1a-4c5d-8e9f-a0b1c2d3e4f5",
-    "status": "submitted"
+    "status": "submitting",
+    "idempotencyKey": "agent:5b0c2a7e-1d2f-4c3b-9a8e-7f6d5c4b3a21:pay:q_off_s1:1"
    },
    "createdAt": "2026-12-03T12:00:09Z"
   },
   {
    "seq": 12,
+   "kind": "payment",
+   "payload": {
+    "quoteId": "q_off_s1",
+    "merchant": "ShadyFly",
+    "display": "$99.00 → 0.99 tUSD8 (demo rate 1:100)",
+    "attempt": 1,
+    "relayTxId": "6f1c2d3e-0b1a-4c5d-8e9f-a0b1c2d3e4f5",
+    "status": "submitted",
+    "idempotencyKey": "agent:5b0c2a7e-1d2f-4c3b-9a8e-7f6d5c4b3a21:pay:q_off_s1:1"
+   },
+   "createdAt": "2026-12-03T12:00:09Z"
+  },
+  {
+   "seq": 13,
    "kind": "payment",
    "payload": {
     "quoteId": "q_off_s1",
@@ -245,7 +259,7 @@
    "createdAt": "2026-12-03T12:00:11Z"
   },
   {
-   "seq": 13,
+   "seq": 14,
    "kind": "tool_result",
    "payload": {
     "id": "toolu_04",
@@ -262,7 +276,7 @@
    "createdAt": "2026-12-03T12:00:11Z"
   },
   {
-   "seq": 14,
+   "seq": 15,
    "kind": "thought",
    "payload": {
     "turn": 5,
@@ -276,7 +290,7 @@
    "createdAt": "2026-12-03T12:00:12Z"
   },
   {
-   "seq": 15,
+   "seq": 16,
    "kind": "tool_call",
    "payload": {
     "turn": 5,
@@ -290,7 +304,7 @@
    "createdAt": "2026-12-03T12:00:12Z"
   },
   {
-   "seq": 16,
+   "seq": 17,
    "kind": "tool_result",
    "payload": {
     "id": "toolu_05",
@@ -311,7 +325,7 @@
    "createdAt": "2026-12-03T12:00:13Z"
   },
   {
-   "seq": 17,
+   "seq": 18,
    "kind": "tool_call",
    "payload": {
     "turn": 6,
@@ -322,7 +336,7 @@
    "createdAt": "2026-12-03T12:00:13Z"
   },
   {
-   "seq": 18,
+   "seq": 19,
    "kind": "tool_result",
    "payload": {
     "id": "toolu_06",
@@ -363,7 +377,7 @@
    "createdAt": "2026-12-03T12:00:14Z"
   },
   {
-   "seq": 19,
+   "seq": 20,
    "kind": "tool_call",
    "payload": {
     "turn": 7,
@@ -376,7 +390,20 @@
    "createdAt": "2026-12-03T12:00:14Z"
   },
   {
-   "seq": 20,
+   "seq": 21,
+   "kind": "payment",
+   "payload": {
+    "quoteId": "q_off_a1",
+    "merchant": "Aevum Air",
+    "display": "$268.00 → 2.68 tUSD8 (demo rate 1:100)",
+    "attempt": 1,
+    "status": "submitting",
+    "idempotencyKey": "agent:5b0c2a7e-1d2f-4c3b-9a8e-7f6d5c4b3a21:pay:q_off_a1:1"
+   },
+   "createdAt": "2026-12-03T12:00:15Z"
+  },
+  {
+   "seq": 22,
    "kind": "payment",
    "payload": {
     "quoteId": "q_off_a1",
@@ -384,12 +411,13 @@
     "display": "$268.00 → 2.68 tUSD8 (demo rate 1:100)",
     "attempt": 1,
     "relayTxId": "7a2b3c4d-1e2f-4a5b-9c8d-b1c2d3e4f5a6",
-    "status": "submitted"
+    "status": "submitted",
+    "idempotencyKey": "agent:5b0c2a7e-1d2f-4c3b-9a8e-7f6d5c4b3a21:pay:q_off_a1:1"
    },
    "createdAt": "2026-12-03T12:00:15Z"
   },
   {
-   "seq": 21,
+   "seq": 23,
    "kind": "payment",
    "payload": {
     "quoteId": "q_off_a1",
@@ -405,7 +433,7 @@
    "createdAt": "2026-12-03T12:00:17Z"
   },
   {
-   "seq": 22,
+   "seq": 24,
    "kind": "status",
    "payload": {
     "event": "waiting_approval",
@@ -415,7 +443,7 @@
    "createdAt": "2026-12-03T12:00:17Z"
   },
   {
-   "seq": 23,
+   "seq": 25,
    "kind": "status",
    "payload": {
     "event": "approval_resolved",
@@ -425,7 +453,7 @@
    "createdAt": "2026-12-03T12:01:02Z"
   },
   {
-   "seq": 24,
+   "seq": 26,
    "kind": "payment",
    "payload": {
     "quoteId": "q_off_a1",
@@ -440,7 +468,7 @@
    "createdAt": "2026-12-03T12:01:02Z"
   },
   {
-   "seq": 25,
+   "seq": 27,
    "kind": "tool_result",
    "payload": {
     "id": "toolu_07",
@@ -458,7 +486,7 @@
    "createdAt": "2026-12-03T12:01:02Z"
   },
   {
-   "seq": 26,
+   "seq": 28,
    "kind": "tool_call",
    "payload": {
     "turn": 8,
@@ -471,7 +499,7 @@
    "createdAt": "2026-12-03T12:01:04Z"
   },
   {
-   "seq": 27,
+   "seq": 29,
    "kind": "tool_result",
    "payload": {
     "id": "toolu_08",
@@ -489,7 +517,7 @@
    "createdAt": "2026-12-03T12:01:20Z"
   },
   {
-   "seq": 28,
+   "seq": 30,
    "kind": "thought",
    "payload": {
     "turn": 9,
@@ -503,7 +531,7 @@
    "createdAt": "2026-12-03T12:01:21Z"
   },
   {
-   "seq": 29,
+   "seq": 31,
    "kind": "tool_call",
    "payload": {
     "turn": 9,
@@ -517,7 +545,7 @@
    "createdAt": "2026-12-03T12:01:21Z"
   },
   {
-   "seq": 30,
+   "seq": 32,
    "kind": "tool_result",
    "payload": {
     "id": "toolu_09",
@@ -530,7 +558,7 @@
    "createdAt": "2026-12-03T12:01:21Z"
   },
   {
-   "seq": 31,
+   "seq": 33,
    "kind": "status",
    "payload": {
     "event": "succeeded",

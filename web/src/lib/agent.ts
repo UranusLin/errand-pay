@@ -564,7 +564,7 @@ export function failureRefs(text: string | undefined): { orderKey?: string; rela
   const o = ORDER_IN_TEXT.exec(text);
   if (o) out.orderKey = o[1]!;
   const r = RELAY_IN_TEXT.exec(text);
-  if (r) out.relayTxId = r[1]!;
+  if (r && r[1] !== "00000000-0000-0000-0000-000000000000") out.relayTxId = r[1]!;
   const a = APPROVAL_IN_TEXT.exec(text);
   if (a) out.approvalId = a[1]!;
   return out;

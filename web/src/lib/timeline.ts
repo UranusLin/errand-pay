@@ -162,7 +162,9 @@ const s = (v: unknown, max = 120): string => (typeof v === "string" ? cleanLabel
 const TOKEN = /^[a-z][a-z0-9_]{0,40}$/;
 const token = (v: unknown): string => (typeof v === "string" && TOKEN.test(v) ? v : "");
 const RELAY_ID = /^[0-9A-Za-z-]{1,64}$/;
-const relayId = (v: unknown): string | null => (typeof v === "string" && RELAY_ID.test(v) ? v : null);
+const NIL_UUID = "00000000-0000-0000-0000-000000000000";
+/** A relay tx id, validated; the nil UUID (placeholder for "submitting"/"unknown") is absent. */
+const relayId = (v: unknown): string | null => (typeof v === "string" && RELAY_ID.test(v) && v !== NIL_UUID ? v : null);
 const ID_NUM = /^\d{1,20}$/;
 const idNum = (v: unknown): string | null => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? String(v) : typeof v === "string" && ID_NUM.test(v) ? v : null);
 const LOCAL_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?([+-]\d{2}:\d{2}|Z)?$/;
