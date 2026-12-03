@@ -61,9 +61,11 @@ func (l Limits) withDefaults() Limits {
 	return d
 }
 
-// Run-start caps, for the HTTP layer (Task 7 maps both to 429).
+// Run-start caps, for the HTTP layer (Task 7 maps both to 429). CheckRunCaps
+// returns ErrRunsHourly wrapped in an error whose text names the configured
+// limit; match it with errors.Is.
 var (
-	ErrRunsHourly = errors.New("agent: this owner already started 5 agent runs in the last hour; try again later")
+	ErrRunsHourly = errors.New("agent: this owner reached the hourly limit of agent runs; try again later")
 	ErrRunsDaily  = errors.New("agent: the service reached its daily limit of agent runs; try again tomorrow")
 	// ErrRunnerDisabled means the Service was built without RunnerDeps.
 	ErrRunnerDisabled = errors.New("agent: the runner is not configured")
@@ -82,7 +84,7 @@ func (s *Service) CheckRunCaps(ctx context.Context, owner common.Address) error 
 		return err
 	}
 	if n >= s.r.lim.RunsPerHour {
-		return ErrRunsHourly
+		return runsHourlyError(s.r.lim.RunsPerHour)
 	}
 	all, err := s.r.d.Store.CountRunsSinceAll(ctx, now.Add(-24*time.Hour))
 	if err != nil {
@@ -93,6 +95,20 @@ func (s *Service) CheckRunCaps(ctx context.Context, owner common.Address) error 
 	}
 	return nil
 }
+
+// runsHourlyError is ErrRunsHourly with the configured limit in its text
+// (the watcher writes the text into an unstarted task's failure).
+type runsHourlyError int
+
+func (e runsHourlyError) Error() string {
+	runs := "agent runs"
+	if e == 1 {
+		runs = "agent run"
+	}
+	return fmt.Sprintf("agent: this owner already started %d %s in the last hour; try again later", int(e), runs)
+}
+
+func (e runsHourlyError) Is(target error) bool { return target == ErrRunsHourly }
 
 // capError ends a run: the message names the cap for the owner.
 type capError struct{ msg string }

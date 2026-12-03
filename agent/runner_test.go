@@ -643,8 +643,13 @@ func TestCaps_checkRunCaps(t *testing.T) {
 	}
 	// run_started_at is now(); the cap window is relative to the service clock.
 	h.setNow(time.Now())
-	if err := h.svc.CheckRunCaps(ctx, ownerA); !errors.Is(err, agent.ErrRunsHourly) {
+	err := h.svc.CheckRunCaps(ctx, ownerA)
+	if !errors.Is(err, agent.ErrRunsHourly) {
 		t.Fatalf("hourly: %v", err)
+	}
+	// The owner-visible text names the configured limit, not a constant.
+	if !strings.Contains(err.Error(), "already started 1 agent run in the last hour") || strings.Contains(err.Error(), "5") {
+		t.Fatalf("hourly text: %q", err.Error())
 	}
 	if err := h.svc.CheckRunCaps(ctx, ownerB); err != nil {
 		t.Fatalf("other owner: %v", err)

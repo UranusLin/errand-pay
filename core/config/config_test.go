@@ -20,7 +20,7 @@ func clearEnv(t *testing.T) {
 		"ERRAND_SESSION_SECRET", "ERRAND_POLL_INTERVAL", "ERRAND_CONFIRMATIONS", "ERRAND_TRUST_PROXY", "ERRAND_MAX_VAULTS_PER_DAY", "ERRAND_MAX_RELAYS_PER_DAY",
 		"ERRAND_INDEXER_BATCH", "ERRAND_MAX_GAS",
 		"ERRAND_AGENT_ENABLED", "ERRAND_AGENT_KEY_SECRET", "ERRAND_AGENT_MODEL",
-		"ERRAND_AGENT_MAX_RUNS_PER_DAY", "ERRAND_AGENT_DRAFTS_PER_OWNER_DAY", "ERRAND_AGENT_DRAFTS_GLOBAL_DAY", "ANTHROPIC_API_KEY", "ERRAND_AIR_URLS",
+		"ERRAND_AGENT_MAX_RUNS_PER_DAY", "ERRAND_AGENT_RUNS_PER_HOUR", "ERRAND_AGENT_DRAFTS_PER_OWNER_DAY", "ERRAND_AGENT_DRAFTS_GLOBAL_DAY", "ANTHROPIC_API_KEY", "ERRAND_AIR_URLS",
 	} {
 		t.Setenv(k, "")
 	}
@@ -53,6 +53,7 @@ func TestLoad_defaults(t *testing.T) {
 		AgentEnabled:           true,
 		AgentModel:             "claude-sonnet-5-5",
 		AgentMaxRunsPerDay:     200,
+		AgentRunsPerHour:       5,
 		AgentDraftsPerOwnerDay: 30,
 		AgentDraftsGlobalDay:   500,
 		AirURLs:                []string{"http://localhost:8090"},
@@ -234,6 +235,9 @@ func TestLoad_agentInvalid(t *testing.T) {
 		{"ERRAND_AGENT_MAX_RUNS_PER_DAY", "0", "ERRAND_AGENT_MAX_RUNS_PER_DAY"},
 		{"ERRAND_AGENT_MAX_RUNS_PER_DAY", "100001", "ERRAND_AGENT_MAX_RUNS_PER_DAY"},
 		{"ERRAND_AGENT_MAX_RUNS_PER_DAY", "x", "ERRAND_AGENT_MAX_RUNS_PER_DAY"},
+		{"ERRAND_AGENT_RUNS_PER_HOUR", "0", "ERRAND_AGENT_RUNS_PER_HOUR"},
+		{"ERRAND_AGENT_RUNS_PER_HOUR", "100001", "ERRAND_AGENT_RUNS_PER_HOUR"},
+		{"ERRAND_AGENT_RUNS_PER_HOUR", "x", "ERRAND_AGENT_RUNS_PER_HOUR"},
 		{"ERRAND_AGENT_DRAFTS_PER_OWNER_DAY", "0", "ERRAND_AGENT_DRAFTS_PER_OWNER_DAY"},
 		{"ERRAND_AGENT_DRAFTS_PER_OWNER_DAY", "100001", "ERRAND_AGENT_DRAFTS_PER_OWNER_DAY"},
 		{"ERRAND_AGENT_DRAFTS_GLOBAL_DAY", "0", "ERRAND_AGENT_DRAFTS_GLOBAL_DAY"},
@@ -265,6 +269,7 @@ func TestLoad_agentOverrides(t *testing.T) {
 	t.Setenv("ERRAND_AGENT_ENABLED", "false")
 	t.Setenv("ERRAND_AGENT_MODEL", "m")
 	t.Setenv("ERRAND_AGENT_MAX_RUNS_PER_DAY", "5")
+	t.Setenv("ERRAND_AGENT_RUNS_PER_HOUR", "3")
 	t.Setenv("ERRAND_AGENT_DRAFTS_PER_OWNER_DAY", "7")
 	t.Setenv("ERRAND_AGENT_DRAFTS_GLOBAL_DAY", "9")
 	t.Setenv("ERRAND_AIR_URLS", "http://a:1, https://b.example ")
@@ -272,7 +277,7 @@ func TestLoad_agentOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.AgentEnabled || c.AgentModel != "m" || c.AgentMaxRunsPerDay != 5 || c.AgentDraftsPerOwnerDay != 7 || c.AgentDraftsGlobalDay != 9 ||
+	if c.AgentEnabled || c.AgentModel != "m" || c.AgentMaxRunsPerDay != 5 || c.AgentRunsPerHour != 3 || c.AgentDraftsPerOwnerDay != 7 || c.AgentDraftsGlobalDay != 9 ||
 		!reflect.DeepEqual(c.AirURLs, []string{"http://a:1", "https://b.example"}) {
 		t.Fatalf("%+v", c)
 	}

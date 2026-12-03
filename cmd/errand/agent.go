@@ -84,7 +84,10 @@ func buildAgent(cfg config.Config, log *slog.Logger, c *chain.Client, st *store.
 		Runner: &agent.RunnerDeps{
 			Store: astore, Keys: kv, Air: agent.NewHTTPAirClient(nil), Relay: ops, Relayer: rl,
 			Vault: agent.NewChainVaultState(c), Events: ix, ChainID: cfg.ChainID,
-			Limits: agent.Limits{RunsPerDay: int(min(cfg.AgentMaxRunsPerDay, 100_000))},
+			Limits: agent.Limits{
+				RunsPerDay:  int(min(cfg.AgentMaxRunsPerDay, 100_000)),
+				RunsPerHour: int(min(cfg.AgentRunsPerHour, 100_000)),
+			},
 		},
 	})
 	if err != nil {

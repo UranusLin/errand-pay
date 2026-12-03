@@ -53,6 +53,7 @@ Configuration is read from `ERRAND_*` environment variables (`core/config`):
 | `ANTHROPIC_API_KEY` | optional (needed to run the agent) | Anthropic API key for the agent; never logged |
 | `ERRAND_AGENT_MODEL` | `claude-sonnet-5-5` | model the agent uses |
 | `ERRAND_AGENT_MAX_RUNS_PER_DAY` | `200` | agent runs per 24 h across all owners (1-100000) |
+| `ERRAND_AGENT_RUNS_PER_HOUR` | `5` | agent runs one owner may start per hour (1-100000) |
 | `ERRAND_AGENT_DRAFTS_PER_OWNER_DAY` | `30` | task drafts (one paid model call each) per owner per rolling 24 h (1-100000) |
 | `ERRAND_AGENT_DRAFTS_GLOBAL_DAY` | `500` | task drafts per rolling 24 h across all owners (1-100000) |
 | `ERRAND_AIR_URLS` | `http://localhost:8090` | comma-separated merchant (air) base URLs, http(s), at most 8 |
