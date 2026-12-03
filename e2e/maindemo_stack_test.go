@@ -33,6 +33,7 @@ package e2e_test
 //	| ERRAND_CONFIRMATIONS         | 2                        | 0                       | automine: no empty blocks            |
 //	| AIR_CONFIRMATIONS            | 2                        | 0                       | same                                 |
 //	| indexer / relayer poll       | 2 s / relayer default    | 100 ms                  | runtime                              |
+//	| relayer ReceiptTimeout       | 90 s (default)           | 30 s                    | runtime                              |
 //	| AIR_POLL_INTERVAL            | 2 s                      | 200 ms                  | runtime                              |
 //	| AIR_TX_TIMEOUT, ReceiptPoll  | 90 s, 1 s                | 30 s, 100 ms            | runtime (ReceiptPoll not configurable)|
 //	| Timing.OrderPollEvery        | 3 s                      | 500 ms                  | runtime                              |
@@ -134,6 +135,15 @@ type merchantProc struct {
 	// around the real handler, which is unchanged).
 	tmMu    sync.Mutex
 	tooMany map[string]int
+	first   map[string]time.Time // first 429 per path
+	okAfter map[string]time.Time // first 2xx per path after its first 429
+}
+
+// firstOn returns when path was first answered 429 and when it was next answered 2xx.
+func (m *merchantProc) firstOn(path string) (first429, okAfter time.Time) {
+	m.tmMu.Lock()
+	defer m.tmMu.Unlock()
+	return m.first[path], m.okAfter[path]
 }
 
 func (m *merchantProc) count429(path string) int {
@@ -413,15 +423,25 @@ func (s *demoStack) startMerchant(ctx context.Context, t *testing.T, name string
 	if err != nil {
 		t.Fatal(err)
 	}
-	mp := &merchantProc{name: name, key: key, addr: cfg.Merchant, svc: svc, fake: fake, tooMany: map[string]int{}}
+	mp := &merchantProc{
+		name: name, key: key, addr: cfg.Merchant, svc: svc, fake: fake,
+		tooMany: map[string]int{}, first: map[string]time.Time{}, okAfter: map[string]time.Time{},
+	}
 	h := svc.Handler()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
 		h.ServeHTTP(rec, r)
-		if rec.code == http.StatusTooManyRequests {
-			mp.tmMu.Lock()
+		now := time.Now()
+		mp.tmMu.Lock()
+		defer mp.tmMu.Unlock()
+		switch {
+		case rec.code == http.StatusTooManyRequests:
 			mp.tooMany[r.URL.Path]++
-			mp.tmMu.Unlock()
+			if mp.first[r.URL.Path].IsZero() {
+				mp.first[r.URL.Path] = now
+			}
+		case rec.code < 300 && !mp.first[r.URL.Path].IsZero() && mp.okAfter[r.URL.Path].IsZero():
+			mp.okAfter[r.URL.Path] = now
 		}
 	}))
 	t.Cleanup(srv.Close)

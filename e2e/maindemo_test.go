@@ -864,7 +864,18 @@ func scenarioApproval(t *testing.T, s *demoStack) {
 	if err != nil || oa.Status != agent.ApprovalPending || oa.Amount.Cmp(cheapestFare) != 0 {
 		t.Fatalf("on-chain approval = %+v (%v)", oa, err)
 	}
-	if a.CreatedAt != oa.CreatedAt || a.ExpiresAt != oa.CreatedAt+uint64(agent.ApprovalTTL/time.Second) {
+	// The contract's TTL, three ways: the literal (AgentVault.APPROVAL_TTL = 1 days),
+	// the deployed vault's APPROVAL_TTL(), and the agent's copy; all must agree.
+	const approvalTTL = 86400 // AgentVault.APPROVAL_TTL
+	vb, err := s.c.Vault(o.vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chainTTL, err := vb.APPROVALTTL(&bind.CallOpts{Context: s.ctx})
+	if err != nil || chainTTL != approvalTTL || uint64(agent.ApprovalTTL/time.Second) != approvalTTL {
+		t.Fatalf("APPROVAL_TTL: vault %d (%v), agent %s, contract source %d", chainTTL, err, agent.ApprovalTTL, approvalTTL)
+	}
+	if a.CreatedAt != oa.CreatedAt || a.ExpiresAt != oa.CreatedAt+approvalTTL {
 		t.Fatalf("approval times created %d expires %d, on-chain createdAt %d (+24 h)", a.CreatedAt, a.ExpiresAt, oa.CreatedAt)
 	}
 	// Parked: nothing paid out yet, no escrow order.
@@ -936,6 +947,9 @@ func scenarioBlocked(t *testing.T, s *demoStack) {
 		texts := []string{req.System}
 		for _, m := range req.Messages {
 			texts = append(texts, blockText(m))
+		}
+		for _, td := range req.Tools {
+			texts = append(texts, td.Description, string(td.InputSchema))
 		}
 		for _, txt := range texts {
 			for _, line := range strings.Split(txt, "\n") {
@@ -1383,6 +1397,9 @@ func scenarioPaused(t *testing.T, s *demoStack) {
 func scenarioVaultRefuses(t *testing.T, s *demoStack, tag, op string, params map[string]any, wantErr string) {
 	o := s.newOwner(t, 10_000_000, []common.Address{s.air.addr}, nil)
 	quoted, gate := make(chan struct{}, 1), make(chan struct{})
+	var openGate sync.Once
+	release := func() { openGate.Do(func() { close(gate) }) }
+	t.Cleanup(release) // a failed owner op must not leave the model blocked for 90 s
 	s.model.register(&scenarioModel{
 		tag: tag, date: s.date, budgetUSD: "300.00", merchants: []string{airName},
 		beforePay: func(string) {
@@ -1402,11 +1419,11 @@ func scenarioVaultRefuses(t *testing.T, s *demoStack, tag, op string, params map
 	select {
 	case <-quoted:
 	case <-time.After(60 * time.Second):
-		close(gate)
+		release()
 		t.Fatalf("the agent never got to pay:\n%s", s.dumpSteps(t, o, st.id))
 	}
 	s.ownerOp(t, o, op, params)
-	close(gate)
+	release()
 	v := s.waitStatus(t, o, st.id, 60*time.Second, "failed")
 	if !strings.HasPrefix(v.Failure, "The agent gave up") {
 		t.Fatalf("failure %q", v.Failure)
@@ -1462,11 +1479,12 @@ func scenarioVaultRefuses(t *testing.T, s *demoStack, tag, op string, params map
 
 // ---------------------------------------------------------------- (l)
 
-// scenarioMerchantBusy: a merchant limited to 3 requests/min per client IP
-// (AIR_RATE_PER_MIN=3) answers the agent's search with 429; the agent waits
-// for Retry-After and retries once, then either has the result or reports
-// merchant_busy in our own words. The same limit with the errand server's
-// address in AIR_TRUSTED_CLIENTS never limits it.
+// scenarioMerchantBusy: a merchant whose per-IP bucket the test drains
+// (AIR_RATE_PER_MIN=60, burst 10) answers the agent's search with 429; the
+// agent waits for Retry-After (about 1 s) and retries once, then either has
+// the result (within AirBusyMaxWait + 15 s of the first 429) or reports
+// merchant_busy in our own words. A merchant limited to 3/min with the errand
+// server's address in AIR_TRUSTED_CLIENTS never limits it.
 func scenarioMerchantBusy(t *testing.T, s *demoStack) {
 	mctx, cancelM := context.WithCancel(s.ctx)
 	var wg sync.WaitGroup
@@ -1481,16 +1499,23 @@ func scenarioMerchantBusy(t *testing.T, s *demoStack) {
 	}
 	t.Cleanup(func() { cancelM(); wg.Wait() }) // runs after the agent restart below
 	// Burst 10 so drafting and run start fit; the test drains it on purpose.
-	busy := s.startMerchant(mctx, t, "BusyAir", map[string]string{"AIR_RATE_PER_MIN": "3", "AIR_RATE_BURST": "10"}, goRun)
+	// 60/min: a drained bucket refills one token per second, so Retry-After is
+	// about 1 s and the scenario stays short. Burst 10, not 3: every directory
+	// read (draft, confirm, run start, for all four merchants) also spends a
+	// token, and with burst 3 the merchant was dropped from the directory
+	// ("not offered by any configured merchant") before the run began.
+	busy := s.startMerchant(mctx, t, "BusyAir", map[string]string{"AIR_RATE_PER_MIN": "60", "AIR_RATE_BURST": "10"}, goRun)
 	trusted := s.startMerchant(mctx, t, "TrustedAir", map[string]string{"AIR_RATE_PER_MIN": "3", "AIR_RATE_BURST": "3", "AIR_TRUSTED_CLIENTS": "127.0.0.1/32"}, goRun)
 	opts := defaultAgentOpts()
 	opts.airURLs = []string{s.air.url, s.shady.url, busy.url, trusted.url}
 	s.restartAgent(t, opts)
 	t.Cleanup(func() { s.restartAgent(t, defaultAgentOpts()) })
+	// info may run on the agent's goroutine (beforeSearch): no t.Fatal there.
 	info := func(m *merchantProc) int {
 		r, err := http.Get(m.url + "/air/info")
 		if err != nil {
-			t.Fatal(err)
+			t.Errorf("GET %s/air/info: %v", m.name, err)
+			return 0
 		}
 		_ = r.Body.Close()
 		return r.StatusCode
@@ -1517,7 +1542,6 @@ func scenarioMerchantBusy(t *testing.T, s *demoStack) {
 	// Untrusted: the bucket is drained right before the agent's search.
 	ob := s.newOwner(t, 10_000_000, []common.Address{busy.addr}, nil)
 	var drained atomic.Bool
-	searched := 0
 	p := &scenarioModel{
 		tag: "l_busy", date: s.date, budgetUSD: "300.00", merchants: []string{"BusyAir"},
 		beforeSearch: func(string) {
@@ -1533,7 +1557,6 @@ func scenarioMerchantBusy(t *testing.T, s *demoStack) {
 	}
 	p.custom = func(c conv) (agent.ModelResponse, bool) {
 		if len(c.turns) > 0 && c.turns[len(c.turns)-1].name == agent.ToolSearchFlights {
-			searched++
 			return finish("gave_up", "rate-limit check done"), true
 		}
 		return agent.ModelResponse{}, false
@@ -1557,6 +1580,20 @@ func scenarioMerchantBusy(t *testing.T, s *demoStack) {
 		var pl struct{ Name, Code, Summary string }
 		if st.Kind == "tool_result" && json.Unmarshal(st.Payload, &pl) == nil && pl.Name == agent.ToolSearchFlights {
 			summary = pl.Summary
+		}
+	}
+	first429, recovered := busy.firstOn("/air/search")
+	if first429.IsZero() {
+		t.Fatal("no 429 time recorded for /air/search")
+	}
+	if sr[0].OK {
+		if recovered.IsZero() {
+			t.Fatal("search succeeded but no 200 on /air/search was recorded after the 429")
+		}
+		if d := recovered.Sub(first429); d >= agent.AirBusyMaxWait+15*time.Second {
+			t.Fatalf("recovery took %s after the first 429, want < AirBusyMaxWait (%s) + 15 s", d, agent.AirBusyMaxWait)
+		} else {
+			t.Logf("(l) first 429 -> successful retry in %s", d.Round(time.Millisecond))
 		}
 	}
 	switch {
@@ -1610,7 +1647,7 @@ func scenarioChainTaskOpen(t *testing.T, s *demoStack) {
 		return v.ChainTaskOpen != nil && *v.ChainTaskOpen
 	})
 	// Several Watch resyncs (ResyncEvery 3 s) must not add a second step.
-	deadline := time.Now().Add(7 * time.Second)
+	deadline := time.Now().Add(3500 * time.Millisecond) // one Watch resync (ResyncEvery 3 s)
 	for time.Now().Before(deadline) {
 		if n := len(openSteps()); n != 1 {
 			t.Fatalf("%d chain_task_open steps, want exactly 1:\n%s", n, s.dumpSteps(t, o, st.id))
@@ -1623,8 +1660,9 @@ func scenarioChainTaskOpen(t *testing.T, s *demoStack) {
 	}
 	var pl struct{ Message string }
 	_ = json.Unmarshal(steps[0].Payload, &pl)
-	if !strings.Contains(strings.ToLower(pl.Message), "close") {
-		t.Fatalf("message %q does not tell the owner to close the task", pl.Message)
+	const wantMsg = "This task was created on chain after it was cancelled here. Close the task to reclaim its budget."
+	if pl.Message != wantMsg {
+		t.Fatalf("chain_task_open message %q, want %q", pl.Message, wantMsg)
 	}
 	if v := s.task(t, o, st.id); v.Status != "cancelled" {
 		t.Fatalf("status %s, want cancelled", v.Status)
