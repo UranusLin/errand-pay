@@ -38,21 +38,37 @@ func TestAgentGate_enabledWithoutSecretsWarnsOnceWithNamesOnly(t *testing.T) {
 	}
 }
 
-func TestAgentGate_disabledIsQuiet(t *testing.T) {
+// Final wave G15: the startup log says whether the agent runs, once.
+func TestAgentGate_disabledLogsOnce(t *testing.T) {
 	log, buf := gateLog()
 	on, missing := agentGate(config.Config{AgentEnabled: false}, log)
 	if on || missing != nil {
 		t.Fatalf("on=%v missing=%v", on, missing)
 	}
-	if strings.Contains(buf.String(), "level=WARN") || strings.Contains(buf.String(), "level=INFO") || strings.Contains(buf.String(), "level=ERROR") {
-		t.Fatalf("a disabled agent may only log at DEBUG: %q", buf.String())
+	out := buf.String()
+	if strings.Count(out, "\n") != 1 || !strings.Contains(out, "level=INFO") || !strings.Contains(out, `msg="agent disabled"`) {
+		t.Fatalf("want one INFO \"agent disabled\", got %q", out)
 	}
 }
 
-func TestAgentGate_readyStartsQuietly(t *testing.T) {
+func TestAgentGate_readyLogsModelAndMerchantCount(t *testing.T) {
 	log, buf := gateLog()
-	on, missing := agentGate(config.Config{AgentEnabled: true, AgentKeySecret: "x", AnthropicAPIKey: "y"}, log)
-	if !on || missing != nil || buf.Len() != 0 {
-		t.Fatalf("on=%v missing=%v log=%q", on, missing, buf.String())
+	cfg := config.Config{
+		AgentEnabled: true, AgentKeySecret: "TOPSECRETVALUE", AnthropicAPIKey: "sk-ant-SECRETKEY", AgentModel: "claude-sonnet-5-5",
+		AirURLs: []string{"http://127.0.0.1:8090", "http://127.0.0.1:8091"},
+	}
+	on, missing := agentGate(cfg, log)
+	if !on || missing != nil {
+		t.Fatalf("on=%v missing=%v", on, missing)
+	}
+	out := buf.String()
+	if strings.Count(out, "\n") != 1 || !strings.Contains(out, "level=INFO") || !strings.Contains(out, `msg="agent enabled"`) ||
+		!strings.Contains(out, "model=claude-sonnet-5-5") || !strings.Contains(out, "merchants=2") {
+		t.Fatalf("want one INFO \"agent enabled\" with model and merchant count, got %q", out)
+	}
+	for _, leak := range []string{"TOPSECRET", "SECRETKEY", "127.0.0.1"} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("startup log carries %q: %q", leak, out)
+		}
 	}
 }
