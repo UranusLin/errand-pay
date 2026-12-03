@@ -35,7 +35,9 @@ type Block struct {
 	ToolName  string
 	Input     json.RawMessage
 	IsError   bool
-	Raw       json.RawMessage // thinking / redacted_thinking only
+	// Raw holds thinking / redacted_thinking blocks verbatim. The json:"-" tag
+	// keeps it out of any accidental serialisation (steps, logs, API responses).
+	Raw json.RawMessage `json:"-"`
 }
 
 // ToolDef describes a tool the model may call.
@@ -56,6 +58,11 @@ type ModelRequest struct {
 	Tools     []ToolDef
 	ForceTool string // the model must answer by calling this tool
 	MaxTokens int
+	// DisableParallelTools asks for at most one tool call per response
+	// (tool_choice auto with disable_parallel_tool_use). ForceTool implies it.
+	DisableParallelTools bool
+	// Effort is output_config.effort ("low".."max"); empty leaves the model default.
+	Effort string
 }
 
 // ModelResponse is the model's answer.
@@ -65,6 +72,10 @@ type ModelResponse struct {
 	InputTokens  int
 	OutputTokens int
 }
+
+// ErrUnsupportedBlock is returned by the Anthropic adapter when a response
+// contains a content block type it cannot pass back on the next turn.
+var ErrUnsupportedBlock = errors.New("agent: unsupported response block type")
 
 // Model is the thin seam over the LLM so tests script it.
 type Model interface {
@@ -155,6 +166,11 @@ func (m *anthropicModel) Complete(ctx context.Context, req ModelRequest) (ModelR
 			out.Content = append(out.Content, Block{Type: "tool_use", ToolUseID: b.ID, ToolName: b.Name, Input: b.Input})
 		case "thinking", "redacted_thinking":
 			out.Content = append(out.Content, Block{Type: b.Type, Raw: json.RawMessage(b.RawJSON())})
+		default:
+			// A block we cannot replay would make the next request of a
+			// multi-turn conversation invalid (or silently change it), so an
+			// unknown type fails the call instead of being dropped.
+			return ModelResponse{}, fmt.Errorf("%w: %q", ErrUnsupportedBlock, sanitizeAPIMessage(b.Type))
 		}
 	}
 	return out, nil
@@ -221,8 +237,11 @@ func (m *anthropicModel) params(req ModelRequest) (anthropic.MessageNewParams, e
 	}
 	if len(req.Tools) > 0 {
 		p.ToolChoice = anthropic.ToolChoiceUnionParam{OfAuto: &anthropic.ToolChoiceAutoParam{
-			DisableParallelToolUse: anthropic.Bool(req.ForceTool != ""),
+			DisableParallelToolUse: anthropic.Bool(req.ForceTool != "" || req.DisableParallelTools),
 		}}
+	}
+	if req.Effort != "" {
+		p.OutputConfig = anthropic.OutputConfigParam{Effort: anthropic.OutputConfigEffort(req.Effort)}
 	}
 	return p, nil
 }
