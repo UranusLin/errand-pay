@@ -18,18 +18,22 @@ export const SESSION_OWNER_KEY = ["session-owner"] as const;
  * There is no /me endpoint: the cookie is HttpOnly, so the session is probed with the cheapest
  * owner read. GET /v1/payees is 200 (even without a vault) when signed in and 401 otherwise.
  */
-async function probeSession(): Promise<SessionStatus> {
+export async function probeSession(fetchImpl?: typeof fetch): Promise<SessionStatus> {
   try {
-    await apiFetch("/api/v1/payees", { silent401: true });
+    await apiFetch("/api/v1/payees", { silent401: true, fetch: fetchImpl });
     return "signed-in";
   } catch (e) {
-    if (e instanceof ApiError && e.problem.status === 401) return "signed-out";
+    if (e instanceof ApiError && e.problem.status === 401) {
+      // The session ended (expired cookie, signed out elsewhere): no pending id may outlive it.
+      pendingTxs.clearAll();
+      return "signed-out";
+    }
     throw e;
   }
 }
 
 export function useSession() {
-  return useQuery({ queryKey: SESSION_KEY, queryFn: probeSession, staleTime: 60_000, retry: 1 });
+  return useQuery({ queryKey: SESSION_KEY, queryFn: () => probeSession(), staleTime: 60_000, retry: 1 });
 }
 
 export function markSignedOut(qc: QueryClient) {
@@ -62,18 +66,25 @@ export function useSignIn() {
   });
 }
 
+/**
+ * POST /auth/logout, then forget the session locally WHATEVER the outcome: a failed request
+ * still clears pending ids and cached reads; the error is rethrown so the caller can say the
+ * server may still hold the cookie. A 401 means it was already gone (not an error).
+ */
+export async function signOutRequest(qc: QueryClient, fetchImpl?: typeof fetch): Promise<void> {
+  let failure: unknown = null;
+  try {
+    await apiFetch("/api/v1/auth/logout", { method: "POST", silent401: true, fetch: fetchImpl });
+  } catch (e) {
+    if (!(e instanceof ApiError && e.problem.status === 401)) failure = e;
+  }
+  markSignedOut(qc);
+  if (failure) throw failure;
+}
+
 export function useSignOut() {
   const qc = useQueryClient();
-  return useMutation({
-    mutationFn: async () => {
-      try {
-        await apiFetch("/api/v1/auth/logout", { method: "POST", silent401: true });
-      } catch (e) {
-        if (!(e instanceof ApiError && e.problem.status === 401)) throw e;
-      }
-    },
-    onSuccess: () => markSignedOut(qc),
-  });
+  return useMutation({ mutationFn: () => signOutRequest(qc) });
 }
 
 /**

@@ -141,6 +141,19 @@ function body(d: DecodedOp, ctx: DescribeContext): { headline: string; lines: Su
   }
 }
 
+export const SUBJECT_LABEL_MAX = 40;
+export const SUBJECT_VALUE_MAX = 120;
+
+function cleanSubjectLine(l: SummaryLine): SummaryLine & { note: string | undefined } {
+  const note = l.note ? cleanLabel(l.note) : "";
+  return {
+    label: cleanLabel(l.label, SUBJECT_LABEL_MAX),
+    value: cleanLabel(l.value, SUBJECT_VALUE_MAX),
+    kind: l.kind,
+    note: note || undefined,
+  };
+}
+
 /** What the user is about to sign, built only from the verified calldata. */
 export function describeOp(d: DecodedOp, ctx: DescribeContext = {}): OpSummary {
   const { headline, lines } = body(d, ctx);
@@ -153,7 +166,9 @@ export function describeOp(d: DecodedOp, ctx: DescribeContext = {}): OpSummary {
   if (ctx.vaultUnverified) {
     lines.push({ label: "Vault", value: "could not independently verify the vault address", kind: "text" });
   }
-  const subjectLines = idOnly && ctx.subject?.lines.length ? ctx.subject.lines.map((l) => ({ ...l, note: l.note ? cleanLabel(l.note) : undefined })) : null;
+  // The subject is the dashboard's own record (from the indexer and the agent API): every string
+  // is cleaned and capped like an untrusted label, and it stays apart from the signed lines.
+  const subjectLines = idOnly && ctx.subject?.lines.length ? ctx.subject.lines.map(cleanSubjectLine) : null;
   const line = (l: SummaryLine) => `${l.label}: ${l.value}${l.note ? ` (${l.note})` : ""}.`;
   const text = [
     headline,

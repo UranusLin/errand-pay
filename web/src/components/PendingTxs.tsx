@@ -2,9 +2,8 @@
 
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useSyncExternalStore } from "react";
-import { ApiError, apiFetch } from "@/lib/api";
-import { pendingTxs } from "@/lib/pendingTxs";
-import { useSessionOwner } from "@/lib/session";
+import { pendingTxs, pollPendingOnce } from "@/lib/pendingTxs";
+import { markSignedOut, useSessionOwner } from "@/lib/session";
 import { StatusPill, Tick } from "./ui";
 
 /**
@@ -28,19 +27,13 @@ export function PendingTxsIndicator() {
     if (!idsKey || !owner) return;
     const key = owner;
     const ctrl = new AbortController();
-    const poll = async () => {
-      for (const id of idsKey.split(",")) {
-        try {
-          const tx = await apiFetch<{ status: string }>(`/api/v1/txs/${encodeURIComponent(id)}`, { signal: ctrl.signal, silent401: true });
-          if (tx.status === "mined" || tx.status === "failed" || tx.status === "dropped") {
-            pendingTxs.remove(key, id);
-            await qc.invalidateQueries();
-          }
-        } catch (e) {
-          if (e instanceof ApiError && (e.problem.status === 404 || e.problem.status === 401)) pendingTxs.remove(key, id);
-        }
-      }
-    };
+    const poll = () =>
+      pollPendingOnce(key, idsKey.split(","), {
+        signal: ctrl.signal,
+        // A 401 here means the session is gone: drop to signed-out (clears every pending id).
+        onSignedOut: () => markSignedOut(qc),
+        onSettled: () => qc.invalidateQueries(),
+      });
     void poll();
     const t = setInterval(() => void poll(), 2000);
     return () => {

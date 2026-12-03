@@ -138,6 +138,28 @@ describe("id-only ops: what is signed vs what the dashboard says", () => {
     expect(s.text).toContain(`${SUBJECT_HEADING}: Merchant: ${A}`);
   });
 
+  it("subject labels and values are cleaned and capped (label 40, value 120), still apart from the signed lines", () => {
+    const long = "x".repeat(300);
+    const s = describeOp(
+      { op: "approve", id: 7n },
+      {
+        subject: {
+          lines: [
+            { label: `Task‮ ${"L".repeat(80)}`, value: `Book​ a\nflight ${long}`, kind: "text" },
+            { label: "Merchant", value: `${A}⁦`, kind: "address" },
+          ],
+        },
+      },
+    );
+    const [first, second] = s.subject!.lines;
+    expect(first!.label).toBe(`Task ${"L".repeat(35)}`);
+    expect([...first!.label].length).toBe(40);
+    expect(first!.value.startsWith("Book a flight xxx")).toBe(true);
+    expect([...first!.value].length).toBe(120);
+    expect(second!.value).toBe(A);
+    expect(s.lines.map((l) => l.label)).toEqual(["Approval ID", "What is signed"]);
+  });
+
   it("a subject is ignored for ops whose calldata carries the values", () => {
     expect(describeOp({ op: "setPaused", paused: true }, { subject }).subject).toBeUndefined();
   });

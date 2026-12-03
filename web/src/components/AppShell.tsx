@@ -4,7 +4,9 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState, type ReactNode } from "react";
 import { useConnection } from "wagmi";
+import { errorMessage } from "@/lib/api";
 import { shortAddress } from "@/lib/chain";
+import { pendingTxs } from "@/lib/pendingTxs";
 import { useVault } from "@/lib/queries";
 import { useSession, useSessionOwner, useSignOut } from "@/lib/session";
 import { signerMismatch } from "@/lib/signer";
@@ -72,10 +74,9 @@ function AddressChip({ address }: { address: string }) {
  * Shown as soon as the wallet's account differs from the session owner (wagmi follows the
  * wallet's accountsChanged event). Owner ops refuse to ask the wallet to sign in that state.
  */
-function OwnerMismatch() {
+function OwnerMismatch({ signOut }: { signOut: ReturnType<typeof useSignOut> }) {
   const { address } = useConnection();
   const owner = useSessionOwner();
-  const signOut = useSignOut();
   const message = signerMismatch(address, owner);
   if (!message) return null;
   return (
@@ -90,10 +91,32 @@ function OwnerMismatch() {
   );
 }
 
+/** Tells the pending-tx store who is signed in now (ids are recorded only for that owner). */
+function useActiveOwner(signedIn: boolean) {
+  const owner = useSessionOwner();
+  const active = signedIn ? owner : null;
+  useEffect(() => {
+    pendingTxs.setActiveOwner(active);
+  }, [active]);
+}
+
+/** A logout request that failed: we are signed out here, the server may still hold the cookie. */
+function SignOutFailed({ error }: { error: unknown }) {
+  return (
+    <div aria-live="polite" data-testid="signout-failed" className="mx-auto mb-6 max-w-lg rounded-md border border-pending/40 bg-pending-soft px-4 py-3 text-sm text-ink">
+      <p className="font-semibold text-pending">Signed out on this device</p>
+      <p className="mt-1">
+        The server could not confirm the sign-out. {errorMessage(error)} Your session cookie expires by itself within 12 hours.
+      </p>
+    </div>
+  );
+}
+
 export function AppShell({ children }: { children: ReactNode }) {
   const session = useSession();
   const signOut = useSignOut();
   const pathname = usePathname();
+  useActiveOwner(session.data === "signed-in");
 
   if (session.isPending) {
     return (
@@ -123,7 +146,8 @@ export function AppShell({ children }: { children: ReactNode }) {
             <ThemeToggle />
           </div>
         </header>
-        <main className="graph-paper flex flex-1 items-start border-t border-rule px-4 py-12 sm:py-20">
+        <main className="graph-paper flex flex-1 flex-col items-stretch border-t border-rule px-4 py-12 sm:py-20">
+          {signOut.isError ? <SignOutFailed error={signOut.error} /> : null}
           <SignInPanel />
         </main>
       </div>
@@ -183,7 +207,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           </span>
         </nav>
       </header>
-      <OwnerMismatch />
+      <OwnerMismatch signOut={signOut} />
       <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-8 sm:px-8 sm:py-10">{children}</main>
       <footer className="border-t border-rule">
         <p className="mx-auto max-w-6xl px-4 py-6 text-xs text-ink-2 sm:px-8">

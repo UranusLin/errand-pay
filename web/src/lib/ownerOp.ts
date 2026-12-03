@@ -12,7 +12,7 @@
  * The wallet only signs typed data; the relayer sends the transaction.
  */
 import { ApiError, NetworkError, apiFetch, errorMessage, type ApiProblem } from "./api";
-import { describeOp, type OpSummary } from "./describeOp";
+import { describeOp, type OpSummary, type SummaryLine } from "./describeOp";
 import type { VaultCheck } from "./vaultCheck";
 import { verifyPrepared, type DecodedOp, type DisplayAmounts, type PreparedOp, type VerifiedPrepared } from "./verifyPrepared";
 
@@ -254,6 +254,8 @@ export interface OwnerOpRequest {
   display?: DisplayAmounts;
   /** Untrusted directory labels for addresses (lower-case address → name). */
   names?: Record<string, string>;
+  /** Id-only ops: what the dashboard's indexed record says the id refers to (not signed). */
+  subject?: { lines: SummaryLine[] };
 }
 
 const IDLE: OwnerOpState = { state: "idle" };
@@ -293,6 +295,7 @@ export async function runOwnerOp(req: OwnerOpRequest, deps: OwnerOpDeps): Promis
     const summary = describeOp(decoded, {
       ...req.display,
       names: req.names,
+      subject: req.subject,
       deadline,
       now: nowS,
       vaultUnverified: vaultCheck === "unverified",
