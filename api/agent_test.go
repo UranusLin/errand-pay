@@ -57,8 +57,9 @@ type fakeAgent struct {
 	globalCap     int
 	capDraftCalls int
 	merchantCalls int
-	listErrs      int // next ListSteps calls that fail
-	taskErrs      int // next TaskByID calls that fail
+	listErrs      int    // next ListSteps calls that fail
+	rate          string // DemoRate ("" = 0.01)
+	taskErrs      int    // next TaskByID calls that fail
 }
 
 type draftRec struct {
@@ -220,7 +221,12 @@ func (f *fakeAgent) Merchants(context.Context) ([]agent.MerchantInfo, []string) 
 	return append([]agent.MerchantInfo(nil), f.merchants...), nil
 }
 
-func (f *fakeAgent) DemoRate() string { return "0.01" }
+func (f *fakeAgent) DemoRate() string {
+	if f.rate != "" {
+		return f.rate
+	}
+	return "0.01"
+}
 
 // ---- helpers ----
 
@@ -370,6 +376,38 @@ func TestAgentAPI_draftHappyPath(t *testing.T) {
 	}
 	if fa.draftOwners[0] != owner {
 		t.Fatal("owner must come from the session")
+	}
+}
+
+// Prelive wave G1: the draft, the merchant list and the confirm response all
+// report the server's one demo rate, whatever the merchants advertise.
+func TestAgentAPI_rateFromOneSource(t *testing.T) {
+	fa := newFakeAgent()
+	fa.rate = "0.02"
+	e := agentEnv(t, fa)
+	c, owner := e.session(t)
+	rec := post(e, "/v1/agent/tasks", map[string]any{"prompt": "TPE to NRT 12/20 under 300"}, c)
+	var d struct {
+		ID    string `json:"id"`
+		Draft struct {
+			Rate string `json:"rate"`
+		} `json:"draft"`
+	}
+	decode(t, rec, &d)
+	rec = e.call("GET", "/v1/agent/merchants", nil, withCookie(c))
+	var m struct {
+		Rate  string `json:"rate"`
+		Items []any  `json:"items"`
+	}
+	decode(t, rec, &m)
+	id := fa.addTask(owner, agent.StatusDraft)
+	rec = post(e, "/v1/agent/tasks/"+id.String()+"/confirm", confirmBody(), c)
+	var cf struct {
+		Rate string `json:"rate"`
+	}
+	decode(t, rec, &cf)
+	if d.Draft.Rate != "0.02" || m.Rate != "0.02" || cf.Rate != "0.02" {
+		t.Fatalf("rates: draft %q merchants %q confirm %q", d.Draft.Rate, m.Rate, cf.Rate)
 	}
 }
 

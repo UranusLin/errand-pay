@@ -150,6 +150,8 @@ func newMerchantView(m agent.MerchantInfo) merchantView {
 }
 
 type draftView struct {
+	// Rate is the server's demo rate (tUSD8 per USD), the one confirm uses.
+	Rate        string               `json:"rate"`
 	Constraints commerce.Constraints `json:"constraints"`
 	BudgetUSD   string               `json:"budgetUsd"`
 	Merchants   []merchantView       `json:"merchants"`
@@ -157,9 +159,9 @@ type draftView struct {
 	Warnings    []string             `json:"warnings"`
 }
 
-func newDraftView(d agent.Draft) draftView {
+func newDraftView(d agent.Draft, rate string) draftView {
 	v := draftView{
-		Constraints: d.Constraints, BudgetUSD: d.BudgetUSD, Merchants: make([]merchantView, 0, len(d.Merchants)),
+		Rate: rate, Constraints: d.Constraints, BudgetUSD: d.BudgetUSD, Merchants: make([]merchantView, 0, len(d.Merchants)),
 		Questions: d.Questions, Warnings: d.Warnings,
 	}
 	for _, m := range d.Merchants {
@@ -276,7 +278,7 @@ func (s *Server) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
 		s.agentInputError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": id.String(), "draft": newDraftView(d)})
+	writeJSON(w, http.StatusOK, map[string]any{"id": id.String(), "draft": newDraftView(d, s.agent.DemoRate())})
 }
 
 func (s *Server) agentCapError(w http.ResponseWriter, r *http.Request, err error) {
@@ -605,7 +607,7 @@ func (s *Server) handleAgentMerchants(w http.ResponseWriter, r *http.Request) {
 	for _, m := range list {
 		items = append(items, newMerchantView(m))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	writeJSON(w, http.StatusOK, map[string]any{"rate": s.agent.DemoRate(), "items": items})
 }
 
 // ---- GET /v1/agent/orders/{orderKey} ----

@@ -210,12 +210,13 @@ When the agent is disabled (`ERRAND_AGENT_ENABLED=false`) or lacks configuration
 Draft a task. Checks, in order and before any model call: prompt validity, the run caps, then the draft caps. The draft caps count rows created in the last rolling 24 h (every draft is a row): at most `ERRAND_AGENT_DRAFTS_PER_OWNER_DAY` (default 30) per owner and `ERRAND_AGENT_DRAFTS_GLOBAL_DAY` (default 500) overall. The check is not atomic with the insert, so concurrent requests can overshoot by at most what the 6/min bucket lets through. Then asks the model to parse the prompt (1-500 characters). Merchant base URLs are never returned.
 ```
 POST {"prompt":"Fly TPE to NRT on 12/20, budget 300"}
-200 {"id":"5b0c...","draft":{"constraints":{"kind":"flight","origin":"TPE","destination":"NRT","date":"2026-12-20","cabin":"economy","adults":1,"maxStops":1,"note":""},
+200 {"id":"5b0c...","draft":{"rate":"0.01","constraints":{"kind":"flight","origin":"TPE","destination":"NRT","date":"2026-12-20","cabin":"economy","adults":1,"maxStops":1,"note":""},
      "budgetUsd":"300.00","merchants":[{"name":"Aevum Air","merchant":"0x..","rate":"0.01","allowlisted":true,"rateMismatch":false}],
      "questions":[],"warnings":["Assumed: economy, 1 adult, up to 1 stop - change if needed"]}}
 400 validation-failed {"fields":[{"field":"prompt","message":"empty"}]}
 429 agent-runs-hourly | agent-runs-daily | agent-drafts-daily | agent-drafts-global  (Retry-After)
 ```
+`draft.rate` is the server's demo rate (tUSD8 per USD, from `DEMO_USD_RATE`): the same value `confirm` and `GET /v1/agent/merchants` return as `rate` and the one budgets are converted with. Prefer it over a merchant's advertised `rate`. `draft.budgetUsd` is always in the canonical 2-decimal form (`"300.00"`), or `""` with a question when the sentence gave no usable budget.
 
 ### POST /v1/agent/tasks/{id}/confirm
 Body is the owner-reviewed form. Returns the intent and the owner operation to sign; sign `prepared.typedData` and post `prepared.data`, `nonce`, `deadline` and the signature to `POST /v1/vault/ops` (same shape as `POST /v1/vault/ops/prepare`). `merchants` is the canonical (sorted) list actually in the intent; `budget` and `maxPerPurchase` are base-unit decimal strings, `expiry` is unix seconds. Confirming again with identical input reuses the same task id and session key (fresh nonce/deadline); different input starts a new intent with a rotated session key.
@@ -261,14 +262,16 @@ Stops the run and wipes the session key; it does not touch the chain (close or r
 ### GET /v1/agent/merchants
 The merchants the agent can use, with the caller's allowlist state (60 requests/min per owner). Base URLs are not returned. The directory is read at most every 30 s per process; a merchant whose info call fails is left out of the list.
 ```
-200 {"items":[{"name":"Aevum Air","merchant":"0x..","rate":"0.01","allowlisted":true,"rateMismatch":false}]}
+200 {"rate":"0.01","items":[{"name":"Aevum Air","merchant":"0x..","rate":"0.01","allowlisted":true,"rateMismatch":false}]}
 ```
+The top-level `rate` is the server's demo rate (same as `draft.rate` and the confirm response's `rate`); each item's `rate` is what that merchant advertises (`rateMismatch` compares the two).
 
 ### GET /v1/agent/orders/{orderKey}
 Status of an order of the caller's vault, proxied from its merchant (60 requests/min per owner). The merchant is the one in the indexed order and its URL comes from the server's directory (30 s cache; a merchant whose info call failed keeps its last known URL), never from the request. An unknown, malformed or foreign `orderKey` is a 404; a merchant that is unreachable, slow (5 s) or returns something unusable is a `502 merchant-unavailable` without the upstream text; a merchant that does not know the order yet gives a 404. `failure` is one of the merchant's stable codes or `other`.
 ```
 200 {"status":"booking","failure":"rebooking","bookingReference":"ABC123","quotedOfferId":"off_..","duffelOfferId":"off_..","rebooked":true}
 ```
+A successful answer is cached for 5 s per order (agent runs and the dashboard share the merchant's per-IP limit); errors are not cached.
 Merchant `status` values: `quoted`, `expired`, `funded`, `booking`, `fulfilled`, `disputed`, `released`, `cancelling`, `cancelled`, `refunded`, `stuck`.
 
 ### Steps
