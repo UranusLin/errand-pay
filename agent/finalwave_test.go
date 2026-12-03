@@ -146,3 +146,43 @@ func TestFinal_cancelWithoutPaymentUnchanged(t *testing.T) {
 		t.Fatalf("failure %q, steps %v", tk.Failure, h.kinds())
 	}
 }
+
+// Final wave G17: after ERRAND_AGENT_KEY_SECRET was rotated a resumed run
+// cannot open its session key: one ERROR naming the variable, and the task
+// fails with the payment note (the payment it made is not lost).
+func TestFinal_rotatedKeySecretFailsWithPaymentNote(t *testing.T) {
+	b := newBlocker()
+	h := newRunHarness(t, []step{search("Aevum Air"), quote("Aevum Air", "off_a1"), pay("q_off_a1"), b.step})
+	h.start()
+	<-b.entered
+	go func() { time.Sleep(50 * time.Millisecond); close(b.release) }()
+	rotated := newKeyVault(t)
+	h.deps.Keys, h.deps.Runner.Keys = rotated, rotated
+	h.restart(nil)
+	if err := h.svc.Resume(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h.wait()
+	tk := h.wantStatus(agent.StatusFailed)
+	var key string
+	for _, p := range h.payloads(agent.StepPayment) {
+		if p["status"] == "paid" {
+			key, _ = p["orderKey"].(string)
+		}
+	}
+	want := "the session key could not be opened; create a new task; a payment was made (order " + key + "): check the order"
+	if len(key) != 66 || tk.Failure != want {
+		t.Fatalf("failure = %q, want %q", tk.Failure, want)
+	}
+	last := h.terminalStatus()
+	if pay, _ := last["payment"].(map[string]any); last["event"] != "failed" || pay["state"] != "paid" {
+		t.Fatalf("terminal status step = %v", last)
+	}
+	logs := h.logs.String()
+	if n := strings.Count(logs, "level=ERROR"); n != 1 || !strings.Contains(logs, "ERRAND_AGENT_KEY_SECRET") {
+		t.Fatalf("want one ERROR naming ERRAND_AGENT_KEY_SECRET, got:\n%s", logs)
+	}
+	if len(h.model.Requests()) != 0 {
+		t.Fatal("the model was called without a session key")
+	}
+}

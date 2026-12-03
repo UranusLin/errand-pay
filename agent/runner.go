@@ -435,6 +435,11 @@ func endFailed(format string, args ...any) error {
 	return &runEnd{status: StatusFailed, failure: fmt.Sprintf(format, args...)}
 }
 
+// errKeyOpen: the stored session key could not be decrypted.
+var errKeyOpen = errors.New("agent: session key could not be opened")
+
+const failKeyOpen = "the session key could not be opened; create a new task"
+
 // errStore marks an infrastructure failure of our own store: the goroutine
 // stops and the run is resumed later from its steps.
 type errStore struct{ err error }
@@ -456,6 +461,17 @@ func (s *Service) runTask(ctx context.Context, h *runHandle, id uuid.UUID) {
 	s.markResume(ctx, id)
 	var err error
 	rn, err = s.loadRun(ctx, h, id, log)
+	if errors.Is(err, errKeyOpen) {
+		// Typically ERRAND_AGENT_KEY_SECRET changed since the task was
+		// created: no run of it can sign again. Fail it, keeping any payment.
+		log.Error("agent session key could not be opened; was ERRAND_AGENT_KEY_SECRET changed since the task was created? The task fails")
+		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if err := s.endStopped(wctx, id, StatusFailed, failKeyOpen); err != nil && !errors.Is(err, ErrBadTransition) {
+			log.Error("agent: store terminal status", "err", err)
+		}
+		return
+	}
 	if err != nil {
 		var end *runEnd
 		if errors.As(err, &end) && rn != nil {
@@ -704,7 +720,7 @@ func (s *Service) loadRun(ctx context.Context, h *runHandle, id uuid.UUID, log *
 	}
 	key, err := d.Keys.Open(id, enc)
 	if err != nil {
-		return nil, endFailed("the session key could not be opened; create a new task")
+		return nil, errKeyOpen
 	}
 	rn.secret = crypto.FromECDSA(key) // 32 bytes, left-padded
 	rn.sign = func(digest common.Hash) ([]byte, error) { return eip712.Sign(digest, key) }
