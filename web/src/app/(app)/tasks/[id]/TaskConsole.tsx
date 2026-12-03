@@ -440,7 +440,18 @@ function Console({ id }: { id: string }) {
               live={live}
               waitingForOwner={waitingNow.length > 0}
               lastSeq={steps.state.lastSeq}
-              ctx={{ rate, prompt: t.prompt, approvals: approvalMap, known: seen.map, chainTaskId: t.taskId }}
+              ctx={{
+                rate,
+                prompt: t.prompt,
+                approvals: approvalMap,
+                known: seen.map,
+                chainTaskId: t.taskId,
+                route:
+                  t.constraints?.origin && t.constraints.destination
+                    ? { origin: t.constraints.origin.toUpperCase(), destination: t.constraints.destination.toUpperCase() }
+                    : null,
+                ended: terminal,
+              }}
             />
           )}
           <ReconnectNotice status={steps.status} />

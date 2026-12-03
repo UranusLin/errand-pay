@@ -6,6 +6,8 @@ import {
   finalPaymentRef,
   initialTimeline,
   lookOf,
+  offerTimes,
+  offersDate,
   orderSeq,
   parseStep,
   pendingApprovals,
@@ -300,5 +302,50 @@ describe("payment steps with and without the new fields", () => {
     expect(toolErrorCopy("bad_fulfil_window")).toBe("The merchant's quote had an unusable deadline. The agent skipped it.");
     expect(lookupCopy(TOOL_ERROR_COPY, "bad_fulfil_window", "x")).toBe("The merchant's quote had an unusable deadline. The agent skipped it.");
     expect(toolErrorCopy("items_hash_mismatch")).toBe("The merchant's quote failed our checks and was discarded.");
+  });
+});
+
+describe("offer times in the real search_flights shape (agent/tools.go localTime)", () => {
+  const real: RawStep[] = [
+    { seq: 1, kind: "tool_call", payload: { id: "s", name: "search_flights", args: { merchant: "Aevum Air" } }, createdAt: "" },
+    {
+      seq: 2,
+      kind: "tool_result",
+      payload: {
+        id: "s",
+        name: "search_flights",
+        ok: true,
+        data: {
+          merchant: "Aevum Air",
+          offers: [
+            { offerId: "o1", carrier: "ZZ", flightNumber: "ZZ0166", departLocal: "2026-12-27 08:30", arriveLocal: "2026-12-27 12:45", stops: 0, priceUsd: "104.58", amountBaseUnits: "1045800" },
+            { offerId: "o2", carrier: "ZZ", flightNumber: "ZZ0201", departLocal: "2026-12-27 23:10", arriveLocal: "2026-12-28 03:20", stops: 1, priceUsd: "99.00", amountBaseUnits: "990000" },
+          ],
+        },
+      },
+      createdAt: "",
+    },
+  ];
+  it("parses 'YYYY-MM-DD HH:MM' and shows airport + local time, the date once", () => {
+    const t = tools(buildTimeline(real))[0]!;
+    if (t.view.tool !== "search_flights") throw new Error();
+    const [a, b] = t.view.offers;
+    expect(a!.departLocal).toBe("2026-12-27T08:30");
+    expect(offerTimes(a!, { origin: "TPE", destination: "NRT" })).toBe("TPE 08:30 → NRT 12:45");
+    expect(offerTimes(b!, { origin: "TPE", destination: "NRT" })).toBe("TPE 23:10 → NRT 03:20 +1");
+    expect(offerTimes(a!, null)).toBe("08:30 → 12:45");
+    expect(offersDate(t.view.offers)).toBe("2026-12-27");
+  });
+  it("the ISO form still parses; anything else reads as unknown", () => {
+    const iso = buildTimeline([
+      { seq: 1, kind: "tool_result", payload: { id: "x", name: "search_flights", ok: true, data: { offers: [{ offerId: "a", departLocal: "2026-12-20T08:30:00+08:00", arriveLocal: "12:45" }] } }, createdAt: "" },
+    ]);
+    const t = tools(iso)[0]!;
+    if (t.view.tool !== "search_flights") throw new Error();
+    expect(t.view.offers[0]).toMatchObject({ departLocal: "2026-12-20T08:30", arriveLocal: "" });
+    expect(offerTimes(t.view.offers[0]!, null)).toBe("—");
+    const o = { departLocal: "", arriveLocal: "" };
+    expect(offerTimes(o, null)).toBe("—");
+    expect(offersDate([o])).toBe("");
   });
 });

@@ -175,7 +175,13 @@ const NIL_UUID = "00000000-0000-0000-0000-000000000000";
 const relayId = (v: unknown): string | null => (typeof v === "string" && RELAY_ID.test(v) && v !== NIL_UUID ? v : null);
 const ID_NUM = /^\d{1,20}$/;
 const idNum = (v: unknown): string | null => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? String(v) : typeof v === "string" && ID_NUM.test(v) ? v : null);
-const LOCAL_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?([+-]\d{2}:\d{2}|Z)?$/;
+/** agent/tools.go writes "2026-12-27 08:30" (the airport's local time); the ISO form is accepted too. */
+const LOCAL_TIME = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(:\d{2})?([+-]\d{2}:\d{2}|Z)?$/;
+/** Normalised "YYYY-MM-DDTHH:MM" (local to the airport), or "" when unusable. */
+const localTime = (v: unknown): string => {
+  const m = typeof v === "string" ? LOCAL_TIME.exec(v) : null;
+  return m ? `${m[1]}T${m[2]}` : "";
+};
 
 function statusText(event: string, p: Obj, merchantsCount: number): Pick<StatusLine, "text" | "tone"> {
   const approval = idNum(p.approvalId);
@@ -254,8 +260,8 @@ function parseOffer(v: unknown): Offer | null {
     offerId,
     carrier: s(o.carrier, 40),
     flightNumber: s(o.flightNumber, 16),
-    departLocal: typeof o.departLocal === "string" && LOCAL_TIME.test(o.departLocal) ? o.departLocal : "",
-    arriveLocal: typeof o.arriveLocal === "string" && LOCAL_TIME.test(o.arriveLocal) ? o.arriveLocal : "",
+    departLocal: localTime(o.departLocal),
+    arriveLocal: localTime(o.arriveLocal),
     stops: typeof o.stops === "number" && Number.isSafeInteger(o.stops) && o.stops >= 0 && o.stops < 10 ? o.stops : 0,
     priceUsd: isUsd(o.priceUsd) ? o.priceUsd : "",
     amountBaseUnits: isBaseUnits(o.amountBaseUnits) ? o.amountBaseUnits : "",
@@ -314,6 +320,24 @@ function toolView(name: string, data: unknown): ToolView {
     default:
       return { tool: "other" };
   }
+}
+
+/**
+ * "TPE 08:30 → NRT 12:45" (+1 when it lands the next day): each time is local to its airport.
+ * The airports are the task's (search results only include offers that match its route).
+ */
+export function offerTimes(o: Pick<Offer, "departLocal" | "arriveLocal">, route: { origin: string; destination: string } | null): string {
+  if (!o.departLocal || !o.arriveLocal) return "—";
+  const at = (code: string | undefined, t: string) => `${code ? `${code} ` : ""}${t.slice(11, 16)}`;
+  const next = o.arriveLocal.slice(0, 10) > o.departLocal.slice(0, 10) ? " +1" : "";
+  return `${at(route?.origin, o.departLocal)} → ${at(route?.destination, o.arriveLocal)}${next}`;
+}
+
+/** The departure date shared by the offers ("" when unknown or when they differ). */
+export function offersDate(offers: readonly Pick<Offer, "departLocal">[]): string {
+  const days = new Set(offers.map((o) => o.departLocal.slice(0, 10)));
+  const [d] = days;
+  return days.size === 1 && d ? d : "";
 }
 
 /* ------------------------------------------------------------------ projection */

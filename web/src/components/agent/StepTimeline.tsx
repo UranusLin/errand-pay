@@ -5,7 +5,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "re
 import { formatDual, formatToken, formatUnits } from "@/lib/amount";
 import { explorerTx } from "@/lib/chain";
 import { blockedCopy } from "@/lib/revertCopy";
-import { stepErrorCopy, toolErrorCopy, type PaymentItem, type StatusLine, type TimelineItem, type ToolItem } from "@/lib/timeline";
+import { offerTimes, offersDate, stepErrorCopy, toolErrorCopy, type PaymentItem, type StatusLine, type TimelineItem, type ToolItem } from "@/lib/timeline";
 import { merchantStatusLabel } from "@/lib/orders";
 import { lookupCopy } from "@/lib/copy";
 import { approvalMatchesPayment, type Approval } from "@/lib/approvals";
@@ -21,8 +21,7 @@ export function dual(usd: string, base: string, rate: string | null): string {
   return base ? formatToken(base) : `$${usd}`;
 }
 
-const hhmm = (iso: string) => (iso.length >= 16 ? iso.slice(11, 16) : "—");
-const dayShift = (a: string, b: string) => (a.slice(0, 10) && b.slice(0, 10) && a.slice(0, 10) !== b.slice(0, 10) ? " +1" : "");
+type Route = { origin: string; destination: string } | null;
 
 /** The timeline's left rail: seq number in mono, hairline down the page. */
 function Rail({ seq, children, tone = "quiet", className, id }: { seq: number; children: ReactNode; tone?: "quiet" | "loud"; className?: string; id?: string }) {
@@ -94,7 +93,7 @@ const TOOL_TITLE: Record<string, (m: string) => string> = {
   pay: () => "Tried to pay",
 };
 
-function ToolCard({ t, rate }: { t: ToolItem; rate: string | null }) {
+function ToolCard({ t, rate, route }: { t: ToolItem; rate: string | null; route: Route }) {
   const merchant = (t.view.tool === "search_flights" || t.view.tool === "get_quote" ? t.view.merchant : "") || t.merchantArg;
   const title = lookupCopy(TOOL_TITLE, t.name, () => "Used a tool")(merchant);
   return (
@@ -111,21 +110,31 @@ function ToolCard({ t, rate }: { t: ToolItem; rate: string | null }) {
           ) : null}
         </div>
         {!t.ok && !t.pending ? <p className="border-t border-rule px-3 py-2 text-sm text-ink">{toolErrorCopy(t.code)}</p> : null}
-        {t.ok && !t.pending ? <ToolBody t={t} rate={rate} /> : null}
+        {t.ok && !t.pending ? <ToolBody t={t} rate={rate} route={route} /> : null}
       </div>
     </Rail>
   );
 }
 
-function ToolBody({ t, rate }: { t: ToolItem; rate: string | null }) {
+function ToolBody({ t, rate, route }: { t: ToolItem; rate: string | null; route: Route }) {
   const v = t.view;
   switch (v.tool) {
     case "search_flights":
       if (v.offers.length === 0) return <p className="border-t border-rule px-3 py-2 text-sm text-ink-2">No offers matched your trip.</p>;
+      const day = offersDate(v.offers);
       return (
         <div className="border-t border-rule">
           <table className="w-full text-sm">
-            <caption className="sr-only">Offers from {v.merchant}</caption>
+            <caption className="px-2 pt-1.5 text-left text-xs text-ink-2 sm:px-3" data-testid="offers-caption">
+              <span className="sr-only">Offers from {v.merchant}. </span>
+              {day ? (
+                <>
+                  Departing <span className="num">{day}</span> · times are local to each airport
+                </>
+              ) : (
+                "Times are local to each airport"
+              )}
+            </caption>
             <thead>
               <tr className="text-left">
                 <th scope="col" className="label px-2 py-1.5 font-medium sm:px-3">Flight</th>
@@ -136,7 +145,7 @@ function ToolBody({ t, rate }: { t: ToolItem; rate: string | null }) {
             </thead>
             <tbody className="divide-y divide-rule border-t border-rule">
               {v.offers.map((o) => {
-                const times = `${hhmm(o.departLocal)} → ${hhmm(o.arriveLocal)}${dayShift(o.departLocal, o.arriveLocal)}`;
+                const times = offerTimes(o, route);
                 const stops = o.stops === 0 ? "Nonstop" : `${o.stops} stop${o.stops > 1 ? "s" : ""}`;
                 return (
                   <tr key={o.offerId}>
@@ -385,6 +394,10 @@ export interface TimelineContext {
   known?: Map<string, Approval>;
   /** This task's on-chain id: an approval is decided here only if it belongs to it. */
   chainTaskId: string | null;
+  /** The task's airports (IATA), for the offers' local times. */
+  route?: { origin: string; destination: string } | null;
+  /** The run is over: an undecided approval is decided on the Approvals page. */
+  ended?: boolean;
 }
 
 function Item({ it, ctx }: { it: TimelineItem; ctx: TimelineContext }) {
@@ -394,7 +407,7 @@ function Item({ it, ctx }: { it: TimelineItem; ctx: TimelineContext }) {
     case "thought":
       return <Thought seq={it.seq} text={it.text} />;
     case "tool":
-      return <ToolCard t={it} rate={ctx.rate} />;
+      return <ToolCard t={it} rate={ctx.rate} route={ctx.route ?? null} />;
     case "payment": {
       const approval = it.approvalId ? (ctx.approvals?.get(it.approvalId) ?? ctx.known?.get(it.approvalId)) : undefined;
       const stillPending = ctx.approvals === undefined || !it.approvalId ? undefined : ctx.approvals.has(it.approvalId);
