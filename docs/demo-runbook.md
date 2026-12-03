@@ -267,6 +267,11 @@ Explorer: `https://explorer-test.qday.info/tx/<hash>`.
 - If the arbiter is the relayer's account: stop `errand serve` first (no relay may be in flight), send `resolve`, wait for its receipt, then start `errand serve` again (it re-binds its nonce to the node's pending nonce).
 - A refund after a dispute: Aevum Air cancels the Duffel booking (order `cancelled`, failure `dispute_refunded`); if that cancel fails it retries for 24 h (`unpaid_booking_cancel_pending`), then logs an ERROR and shows `unpaid_booking_needs_manual_cancel`. The refund still counts against the vault's daily limit.
 
+**R11. A merchant database was lost while an order was still funded.** A merchant that starts on an empty database (no cursor, no quotes) begins at the chain head, so it never sees orders paid before the loss and will neither book nor cancel them. The money is not lost: once the order's `fulfillBy` has passed, anyone can return it to the buyer's vault with the Escrow's permissionless `refund(bytes32 orderKey)`.
+- Find the order key on the dashboard's **Orders** page (or `GET /v1/orders`), with its status and `fulfillBy`; the raw on-chain record is `cast call $ESCROW "getOrder(bytes32)" <orderKey> --rpc-url $RPC`.
+- After `fulfillBy`: `cast send $ESCROW "refund(bytes32)" <orderKey> --account <keystore name> --rpc-url $RPC` (any funded account works; import it with `cast wallet import <name> --interactive`, never a key on the command line). The agent only accepts quotes whose `fulfillBy` is at most 24 h ahead, so the wait is bounded.
+- Avoid it: keep the same merchant database across restarts (see step 3 of section 2).
+
 ## 6. Cleanup
 
 1. **Close each task to reclaim its budget.** On the task page click ✱"Close task" (owner op `closeTask`); the dashboard confirms ✱"Task closed. Its unspent budget is free again."
