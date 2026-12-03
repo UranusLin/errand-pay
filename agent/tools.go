@@ -36,6 +36,9 @@ const (
 	payDeadlineAhead = 5 * 60
 	maxPayAttempts   = 2
 	maxFinishSummary = 1000
+	// maxMerchantArg fits a 64-rune display name plus the short-address
+	// suffix that tells duplicate names apart.
+	maxMerchantArg = 96
 	// A quote's expiry and fulfilment deadline may be at most this far past
 	// the chain head (seconds; inclusive).
 	maxQuoteAhead  = 60 * 60
@@ -214,7 +217,7 @@ func (rn *run) validate(name string, in map[string]json.RawMessage, ierr *toolEr
 		if e != nil {
 			return bad(e)
 		}
-		a := searchArgs{Merchant: clip(m, 64), MaxResults: defaultResults}
+		a := searchArgs{Merchant: clip(m, maxMerchantArg), MaxResults: defaultResults}
 		if raw, ok := in["maxResults"]; ok {
 			var n int
 			if json.Unmarshal(raw, &n) != nil || n < 1 || n > 10 {
@@ -240,7 +243,7 @@ func (rn *run) validate(name string, in map[string]json.RawMessage, ierr *toolEr
 		if !idRE.MatchString(o) {
 			return bad(&toolError{"invalid_input", "offerId is not a valid offer id"})
 		}
-		return quoteArgs{Merchant: clip(m, 64), OfferID: o}, toolOutcome{}
+		return quoteArgs{Merchant: clip(m, maxMerchantArg), OfferID: o}, toolOutcome{}
 	case ToolCheckBudget:
 		return map[string]any{}, toolOutcome{}
 	case ToolPay:

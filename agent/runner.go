@@ -152,6 +152,9 @@ type Timing struct {
 	// "no row" lookup must be repeated before the payment counts as not
 	// submitted (5 s; the relayer may still be committing the row).
 	SubmitRecheck time.Duration
+	// DirectoryRetry is the pause between merchant directory reads at a
+	// first run start while a task merchant is missing (2 s; 3 reads).
+	DirectoryRetry time.Duration
 }
 
 func (t Timing) withDefaults() Timing {
@@ -169,6 +172,7 @@ func (t Timing) withDefaults() Timing {
 	def(&t.CancelWait, 10*time.Second)
 	def(&t.ChainLag, 500*time.Millisecond)
 	def(&t.SubmitRecheck, 5*time.Second)
+	def(&t.DirectoryRetry, 2*time.Second)
 	return t
 }
 
@@ -1032,10 +1036,28 @@ func (rn *run) systemPrompt() (string, error) {
 // chain. A first start records the snapshot in the run_started step; a resume
 // keeps the recorded names.
 func (rn *run) resolveMerchants(ctx context.Context) error {
-	offered, _ := rn.s.d.Merchants.List(ctx)
 	byAddr := map[common.Address]MerchantInfo{}
-	for _, m := range offered {
-		byAddr[m.Address] = m
+	missing := func() bool {
+		for _, a := range rn.rec.Intent.Merchants {
+			if _, ok := byAddr[a]; !ok {
+				return true
+			}
+		}
+		return false
+	}
+	for try := 1; ; try++ {
+		offered, _ := rn.s.d.Merchants.List(ctx)
+		for _, m := range offered {
+			byAddr[m.Address] = m
+		}
+		// A first start snapshots the merchants: a transient /air/info
+		// failure must not drop one for the whole run.
+		if rn.st.started || !missing() || try >= directoryTries {
+			break
+		}
+		if err := rn.s.r.d.Sleep(ctx, rn.s.r.tm.DirectoryRetry); err != nil {
+			return err
+		}
 	}
 	names := map[string]bool{}
 	for _, addr := range rn.rec.Intent.Merchants {
@@ -1051,7 +1073,11 @@ func (rn *run) resolveMerchants(ctx context.Context) error {
 			name = info.Name
 		}
 		if names[name] {
-			continue // duplicate display names would make the model's choice ambiguous
+			// Same display name as another task merchant: keep both, told
+			// apart by the short address (recorded in run_started, so a
+			// resume keeps it).
+			hx := addr.Hex()
+			name = fmt.Sprintf("%s (%s…%s)", name, hx[:6], hx[len(hx)-4:])
 		}
 		names[name] = true
 		allowed, err := rn.s.r.d.Vault.IsPayee(ctx, rn.task.Vault, addr)
@@ -1065,6 +1091,9 @@ func (rn *run) resolveMerchants(ctx context.Context) error {
 	}
 	return nil
 }
+
+// directoryTries bounds the merchant directory reads at a first run start.
+const directoryTries = 3
 
 func (rn *run) stepMerchants() []stepMerchant {
 	out := make([]stepMerchant, len(rn.merchants))

@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/UranusLin/errand-pay/agent"
 )
@@ -71,5 +73,52 @@ func TestHTTPDirectory_keepsConfigOrderAndSkipsRedirects(t *testing.T) {
 	infos, warns := agent.NewHTTPDirectory([]string{b.URL, redir.URL, a.URL}).List(context.Background())
 	if len(infos) != 2 || infos[0].Name != "B" || infos[1].Name != "A" || len(warns) != 1 {
 		t.Fatalf("infos %+v warns %v", infos, warns)
+	}
+}
+
+// Final wave M11: one 429 from /air/info with Retry-After of at most 5 s is
+// waited out and retried once; a longer Retry-After or a second 429 skips.
+func TestHTTPDirectory_honoursOneRetryAfter(t *testing.T) {
+	var hits, longHits, twiceHits int
+	once := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if hits == 1 {
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte(info("Sky Air", merchA.Hex(), "0.01")))
+	}))
+	t.Cleanup(once.Close)
+	long := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		longHits++
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(long.Close)
+	twice := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		twiceHits++
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(twice.Close)
+	var slept []time.Duration
+	var mu sync.Mutex
+	d := agent.NewHTTPDirectory([]string{once.URL, long.URL, twice.URL})
+	d.Sleep = func(_ context.Context, dur time.Duration) error {
+		mu.Lock()
+		slept = append(slept, dur)
+		mu.Unlock()
+		return nil
+	}
+	infos, warns := d.List(context.Background())
+	if len(infos) != 1 || infos[0].Name != "Sky Air" || hits != 2 {
+		t.Fatalf("infos %+v hits %d warns %v", infos, hits, warns)
+	}
+	if longHits != 1 || twiceHits != 2 || len(warns) != 2 {
+		t.Fatalf("long %d twice %d warns %v", longHits, twiceHits, warns)
+	}
+	if len(slept) != 2 {
+		t.Fatalf("slept %v", slept)
 	}
 }

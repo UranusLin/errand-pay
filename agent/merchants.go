@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +50,8 @@ const (
 type HTTPDirectory struct {
 	URLs   []string
 	Client *http.Client // optional; redirects are never followed
+	// Sleep waits out a merchant's Retry-After (default: a timer). Tests inject it.
+	Sleep func(ctx context.Context, d time.Duration) error
 }
 
 // NewHTTPDirectory builds the real directory.
@@ -77,7 +80,7 @@ func (d *HTTPDirectory) List(ctx context.Context) ([]MerchantInfo, []string) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			info, err := fetchAirInfo(ctx, cl, u)
+			info, err := fetchAirInfoRetry(ctx, cl, u, d.sleep())
 			if err != nil {
 				out[i].warn = fmt.Sprintf("merchant %s skipped: %v", hostOf(u), err)
 				return
@@ -111,6 +114,37 @@ func hostOf(raw string) string {
 	return u.Host
 }
 
+func (d *HTTPDirectory) sleep() func(context.Context, time.Duration) error {
+	if d.Sleep != nil {
+		return d.Sleep
+	}
+	return sleepCtx
+}
+
+// maxInfoRetryAfter is the longest Retry-After of a 429 from /air/info that
+// is waited out (once).
+const maxInfoRetryAfter = 5 * time.Second
+
+// errBusy is a 429 from /air/info; retryAfter is its Retry-After (0 if none
+// or unusable).
+type errBusy struct{ retryAfter time.Duration }
+
+func (e *errBusy) Error() string { return "status 429" }
+
+// fetchAirInfoRetry is fetchAirInfo that honours one 429 whose Retry-After is
+// at most 5 s (each attempt has its own timeout).
+func fetchAirInfoRetry(ctx context.Context, cl *http.Client, base string, sleep func(context.Context, time.Duration) error) (MerchantInfo, error) {
+	info, err := fetchAirInfo(ctx, cl, base)
+	var busy *errBusy
+	if !errors.As(err, &busy) || busy.retryAfter <= 0 || busy.retryAfter > maxInfoRetryAfter {
+		return info, err
+	}
+	if err := sleep(ctx, busy.retryAfter); err != nil {
+		return MerchantInfo{}, errors.New("unreachable")
+	}
+	return fetchAirInfo(ctx, cl, base)
+}
+
 func fetchAirInfo(ctx context.Context, cl *http.Client, base string) (MerchantInfo, error) {
 	base = strings.TrimRight(base, "/")
 	ctx, cancel := context.WithTimeout(ctx, airInfoTimeout)
@@ -125,6 +159,13 @@ func fetchAirInfo(ctx context.Context, cl *http.Client, base string) (MerchantIn
 		return MerchantInfo{}, errors.New("unreachable")
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		var ra time.Duration
+		if n, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); err == nil && n > 0 && n < 3600 {
+			ra = time.Duration(n) * time.Second
+		}
+		return MerchantInfo{}, &errBusy{retryAfter: ra}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return MerchantInfo{}, fmt.Errorf("status %d", resp.StatusCode)
 	}

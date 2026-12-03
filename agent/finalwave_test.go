@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -275,5 +276,67 @@ func TestFinal_droppedRowWithReservedBudgetStaysUnresolved(t *testing.T) {
 	}
 	if pay, _ := h.terminalStatus()["payment"].(map[string]any); pay["state"] != "in_flight" {
 		t.Fatalf("terminal status %v", h.terminalStatus())
+	}
+}
+
+// flakyDir answers without some merchants for the first `misses` calls.
+type flakyDir struct {
+	mu     sync.Mutex
+	full   []agent.MerchantInfo
+	misses int
+	calls  int
+}
+
+func (f *flakyDir) List(context.Context) ([]agent.MerchantInfo, []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.calls <= f.misses {
+		return append([]agent.MerchantInfo(nil), f.full[:1]...), []string{"merchant skipped: unreachable"}
+	}
+	return append([]agent.MerchantInfo(nil), f.full...), nil
+}
+
+// Final wave G7: at run start a merchant missing from the directory fan-out
+// (a transient /air/info failure) is retried before the snapshot is taken.
+func TestFinal_runStartRetriesMissingMerchant(t *testing.T) {
+	h := newRunHarness(t, []step{finish("gave_up")})
+	dir := &flakyDir{full: []agent.MerchantInfo{
+		{Name: "Aevum Air", Address: h.a.addr, BaseURL: "http://aevum", Rate: "0.01"},
+		{Name: "Shady Air", Address: h.x.addr, BaseURL: "http://shady", Rate: "0.01"},
+	}, misses: 2}
+	h.deps.Merchants = dir
+	h.deps.Runner.Timing.DirectoryRetry = time.Millisecond
+	h.svc = h.newService()
+	h.start()
+	h.wait()
+	started := h.payloads(agent.StepStatus)[0]
+	if ms, _ := started["merchants"].([]any); started["event"] != "run_started" || len(ms) != 2 || dir.calls != 3 {
+		t.Fatalf("run_started %v after %d directory calls", started, dir.calls)
+	}
+}
+
+// G7: two merchants with the same display name are both kept, told apart by
+// their short address.
+func TestFinal_duplicateMerchantNamesKeptWithAddress(t *testing.T) {
+	h := newRunHarness(t, []step{finish("gave_up")})
+	h.deps.Merchants = fakeDir{list: []agent.MerchantInfo{
+		{Name: "Aevum Air", Address: h.a.addr, BaseURL: "http://aevum", Rate: "0.01"},
+		{Name: "Aevum Air", Address: h.x.addr, BaseURL: "http://shady", Rate: "0.01"},
+	}}
+	h.svc = h.newService()
+	h.start()
+	h.wait()
+	ms, _ := h.payloads(agent.StepStatus)[0]["merchants"].([]any)
+	if len(ms) != 2 {
+		t.Fatalf("merchants %v", ms)
+	}
+	second := ms[1].(map[string]any)["name"].(string)
+	hx := h.x.addr.Hex()
+	if ms[0].(map[string]any)["name"] != "Aevum Air" || second != "Aevum Air ("+hx[:6]+"…"+hx[38:]+")" {
+		t.Fatalf("names %v", ms)
+	}
+	if sys := h.model.Requests()[0].System; !strings.Contains(sys, second) {
+		t.Fatalf("system prompt lacks %q", second)
 	}
 }
