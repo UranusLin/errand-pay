@@ -23,6 +23,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,6 +68,7 @@ func TestMainDemo(t *testing.T) {
 		{"e1_agent_refuses_quote_over_budget", scenarioBudget},
 		{"e2_vault_daily_limit_blocks_pay", scenarioDailyLimit},
 		{"e3_vault_paused_blocks_pay", scenarioPaused},
+		{"e4_far_fulfil_deadline_refused", scenarioFarDeadline},
 		{"g_restart_mid_payment", scenarioRestart},
 		{"h_second_pay_while_in_flight", scenarioInFlight},
 		{"i_draft_and_run_caps", scenarioCaps},
@@ -74,6 +76,7 @@ func TestMainDemo(t *testing.T) {
 		{"k_draft_budget_canonical", scenarioDraftBudget},
 		{"l_merchant_rate_limit", scenarioMerchantBusy},
 		{"m_chain_task_after_cancel", scenarioChainTaskOpen},
+		{"n_cancel_during_pay_keeps_payment", scenarioCancelDuringPay},
 		{"z_leak_scan_canary", scenarioLeakCanary},
 	} {
 		t.Run(sc.name, func(t *testing.T) {
@@ -251,7 +254,12 @@ type taskView struct {
 	Result         json.RawMessage `json:"result"`
 	Failure        string          `json:"failure"`
 	ChainTaskOpen  *bool           `json:"chainTaskOpen"`
+	ChainTaskNote  *bool           `json:"chainTaskNote"`
 }
+
+// flightRE is the result's flight label: flight number (carrier code first,
+// not repeated), route, local departure.
+var flightRE = regexp.MustCompile(`^ZZ[0-9]{1,6} TPE→NRT [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}$`)
 
 type stepView struct {
 	Seq     int             `json:"seq"`
@@ -528,6 +536,14 @@ func (s *demoStack) assertBooked(t *testing.T, o *demoOwner, st startedTask, mer
 	}
 	if !strings.HasPrefix(res.BookingReference, "FAKE") || res.Merchant != merchant.name || res.OrderKey == "" || res.PriceUSD != "199.99" {
 		t.Fatalf("result = %+v", res)
+	}
+	// result.amount is base units; the flight number carries the carrier once.
+	if res.Amount != cheapestFare.String() || !flightRE.MatchString(res.Flight) {
+		t.Fatalf("result amount %q (want %s base units), flight %q (want e.g. \"ZZ1802 TPE→NRT 2026-12-24 08:30\")", res.Amount, cheapestFare, res.Flight)
+	}
+	// A task that ran never carries the chain-task note.
+	if v.ChainTaskNote == nil || *v.ChainTaskNote {
+		t.Fatalf("chainTaskNote %v on a task that ran", v.ChainTaskNote)
 	}
 	key := common.HexToHash(res.OrderKey)
 	if key != agent.OrderKeyOf(o.vault, mustOrderID(t, s, key)) {
@@ -888,6 +904,12 @@ func scenarioApproval(t *testing.T, s *demoStack) {
 	s.ownerOp(t, o, "approve", map[string]any{"id": fmt.Sprint(a.ID)})
 	s.waitStatus(t, o, st.id, 90*time.Second, "succeeded")
 	s.assertBooked(t, o, st, s.air)
+	// The payCart only requested the approval; the money moved in the
+	// approve tx, which the agent does not know: no txHash (C4).
+	var res taskResult
+	if err := json.Unmarshal(s.task(t, o, st.id).Result, &res); err != nil || res.TxHash != "" {
+		t.Fatalf("approval-path result txHash %q (%v), want omitted", res.TxHash, err)
+	}
 	if oa, _ := s.vs.Approval(s.ctx, o.vault, a.ID); oa.Status != agent.ApprovalApproved {
 		t.Fatalf("approval status %d after approve", oa.Status)
 	}
@@ -1646,6 +1668,9 @@ func scenarioChainTaskOpen(t *testing.T, s *demoStack) {
 		v := s.task(t, o, st.id)
 		return v.ChainTaskOpen != nil && *v.ChainTaskOpen
 	})
+	if v := s.task(t, o, st.id); v.ChainTaskNote == nil || !*v.ChainTaskNote {
+		t.Fatalf("chainTaskNote %v, want true with the chain_task_open step", v.ChainTaskNote)
+	}
 	// Two Watch resyncs (ResyncEvery 3 s) must not add a second step.
 	deadline := time.Now().Add(7 * time.Second)
 	for time.Now().Before(deadline) {
@@ -1681,6 +1706,103 @@ func scenarioChainTaskOpen(t *testing.T, s *demoStack) {
 	if n := len(openSteps()); n != 1 {
 		t.Fatalf("%d chain_task_open steps after closeTask", n)
 	}
+}
+
+// ---------------------------------------------------------------- (e4)
+
+// scenarioFarDeadline: an allowlisted merchant signs carts whose fulfillBy is
+// more than 24 h ahead (AIR_FULFIL_WINDOW=25h). The agent refuses the quote
+// (bad_fulfil_window) and nothing is paid: an escrow payment could otherwise
+// be held that long.
+func scenarioFarDeadline(t *testing.T, s *demoStack) {
+	mctx, cancelM := context.WithCancel(s.ctx)
+	var wg sync.WaitGroup
+	goRun := func(name string, run func(context.Context) error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := run(mctx); err != nil && mctx.Err() == nil {
+				s.t.Errorf("%s: %v", name, err)
+			}
+		}()
+	}
+	t.Cleanup(func() { cancelM(); wg.Wait() })
+	far := s.startMerchant(mctx, t, "SlowAir", map[string]string{"AIR_FULFIL_WINDOW": "25h"}, goRun)
+	opts := defaultAgentOpts()
+	opts.airURLs = []string{s.air.url, s.shady.url, far.url}
+	s.restartAgent(t, opts)
+	t.Cleanup(func() { s.restartAgent(t, defaultAgentOpts()) })
+
+	o := s.newOwner(t, 10_000_000, []common.Address{far.addr}, nil)
+	s.model.register(&scenarioModel{tag: "e4", date: s.date, budgetUSD: "300.00", merchants: []string{"SlowAir"}})
+	st := s.startTask(t, o, taskSpec{tag: "e4", merchants: []common.Address{far.addr}})
+	v := s.waitStatus(t, o, st.id, 60*time.Second, "failed")
+	if !strings.Contains(v.Failure, "gave up") {
+		t.Fatalf("failure %q", v.Failure)
+	}
+	steps := s.steps(t, o, st.id)
+	qs := toolResults(t, steps, agent.ToolGetQuote)
+	if len(qs) != 1 || qs[0].OK || qs[0].Code != "bad_fulfil_window" {
+		t.Fatalf("get_quote results %+v, want bad_fulfil_window", qs)
+	}
+	if ps := payments(t, steps); len(ps) != 0 {
+		t.Fatalf("payment steps %+v, want none", ps)
+	}
+	if n := s.payCartRelays(t, o.vault); n != 0 {
+		t.Fatalf("%d payCart relays, want 0", n)
+	}
+}
+
+// ---------------------------------------------------------------- (n)
+
+// scenarioCancelDuringPay: the owner cancels while the payCart is relayed but
+// not mined. The cancelled task keeps the payment fact: failure text with the
+// relay tx, and a terminal cancelled status step with the structured payment.
+func scenarioCancelDuringPay(t *testing.T, s *demoStack) {
+	o := s.newOwner(t, 10_000_000, []common.Address{s.air.addr}, nil)
+	t.Cleanup(func() { s.setAutomine(t, true) })
+	s.model.register(&scenarioModel{
+		tag: "n", date: s.date, budgetUSD: "300.00", merchants: []string{airName},
+		beforePay: func(string) { s.setAutomine(t, false) },
+	})
+	st := s.startTask(t, o, taskSpec{tag: "n", merchants: []common.Address{s.air.addr}})
+	var relayID string
+	eventually(t, 60*time.Second, "payment submitted", func() bool {
+		for _, p := range payments(t, s.steps(t, o, st.id)) {
+			if p.Status == "submitted" && p.RelayTxID != "" {
+				relayID = p.RelayTxID
+				return true
+			}
+		}
+		return false
+	})
+	if r := o.c.post("/v1/agent/tasks/"+st.id+"/cancel", "{}", nil); r.Status != 200 {
+		t.Fatalf("cancel: %s", r)
+	}
+	v := s.task(t, o, st.id)
+	want := "cancelled by the owner; a payment is in flight (relay tx " + relayID + "): check it before paying again"
+	if v.Status != "cancelled" || v.Failure != want {
+		t.Fatalf("task %s failure %q, want %q", v.Status, v.Failure, want)
+	}
+	steps := s.steps(t, o, st.id)
+	var last struct {
+		Event   string `json:"event"`
+		Payment *struct {
+			State     string `json:"state"`
+			RelayTxID string `json:"relayTxId"`
+		} `json:"payment"`
+	}
+	for _, sv := range steps {
+		if sv.Kind == "status" {
+			_ = json.Unmarshal(sv.Payload, &last)
+		}
+	}
+	if last.Event != "cancelled" || last.Payment == nil || last.Payment.State != "in_flight" || last.Payment.RelayTxID != relayID {
+		t.Fatalf("terminal status step %+v:\n%s", last, s.dumpSteps(t, o, st.id))
+	}
+	// The relayed op still mines: the payment the note points to is real.
+	s.setAutomine(t, true)
+	eventually(t, 60*time.Second, "payCart mined", func() bool { return s.cartPaidCount(t, o.vault, st.chainTask) == 1 })
 }
 
 // ---------------------------------------------------------------- (z)
