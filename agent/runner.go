@@ -139,7 +139,8 @@ type VaultState interface {
 type Timing struct {
 	WaitTimeout    time.Duration // bound of relayer.Wait in pay (120 s)
 	OrderPollFor   time.Duration // order_status waits up to this for a change (60 s)
-	OrderPollEvery time.Duration // order_status poll interval (3 s)
+	OrderPollEvery time.Duration // order_status first poll interval (3 s); it doubles after each poll
+	OrderPollMax   time.Duration // order_status poll interval cap (5 x OrderPollEvery: 15 s by default)
 	ParkPoll       time.Duration // a parked run re-reads its approval this often (15 s)
 	ResyncEvery    time.Duration // Watch reconciles with the database this often (60 s)
 	CancelWait     time.Duration // Cancel waits this long for the goroutine (10 s)
@@ -159,6 +160,7 @@ func (t Timing) withDefaults() Timing {
 	def(&t.WaitTimeout, 120*time.Second)
 	def(&t.OrderPollFor, 60*time.Second)
 	def(&t.OrderPollEvery, 3*time.Second)
+	def(&t.OrderPollMax, 5*t.OrderPollEvery)
 	def(&t.ParkPoll, 15*time.Second)
 	def(&t.ResyncEvery, 60*time.Second)
 	def(&t.CancelWait, 10*time.Second)

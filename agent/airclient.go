@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -49,6 +50,11 @@ const (
 	AirQuoteTimeout  = 15 * time.Second
 	AirOrderTimeout  = 10 * time.Second
 	AirMaxResponse   = 256 << 10
+	// AirBusyMaxWait caps how long a merchant's Retry-After is honoured (once)
+	// before a 429 becomes the tool error merchant_busy.
+	AirBusyMaxWait = 30 * time.Second
+	// airBusyDefaultWait is used when a 429 carries no usable Retry-After.
+	airBusyDefaultWait = 2 * time.Second
 )
 
 // AirError is a failed merchant call. Status is the HTTP status (0 for a
@@ -60,7 +66,9 @@ type AirError struct {
 	Status int
 	Type   string
 	Detail string
-	Reason string // our own short classification: "unreachable", "timeout", "too_large", "malformed", "redirect", "problem"
+	Reason string // our own short classification: "unreachable", "timeout", "too_large", "malformed", "redirect", "problem", "busy"
+	// RetryAfter is the merchant's Retry-After on a 429 (0 when absent).
+	RetryAfter time.Duration
 }
 
 func (e *AirError) Error() string {
@@ -72,7 +80,8 @@ func (e *AirError) Error() string {
 
 // HTTPAirClient is the production AirClient.
 type HTTPAirClient struct {
-	hc *http.Client
+	hc    *http.Client
+	sleep func(ctx context.Context, d time.Duration) error
 }
 
 // NewHTTPAirClient returns a client that never follows redirects. A nil hc
@@ -83,7 +92,7 @@ func NewHTTPAirClient(hc *http.Client) *HTTPAirClient {
 		c = *hc
 	}
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &HTTPAirClient{hc: &c}
+	return &HTTPAirClient{hc: &c, sleep: sleepCtx}
 }
 
 var _ AirClient = (*HTTPAirClient)(nil)
@@ -106,7 +115,41 @@ func (c *HTTPAirClient) Order(ctx context.Context, base string, key common.Hash)
 	return out, c.call(ctx, AirOrderTimeout, http.MethodGet, base, "/air/orders/"+key.Hex(), nil, &out)
 }
 
+// call makes one request. A 429 (the merchant's rate limit; the request was
+// refused before it did anything) is retried once after the merchant's
+// Retry-After, capped at AirBusyMaxWait; a second 429 is returned as
+// Reason "busy". The wait is outside the per-call timeout.
 func (c *HTTPAirClient) call(ctx context.Context, timeout time.Duration, method, base, path string, in, out any) error {
+	err := c.callOnce(ctx, timeout, method, base, path, in, out)
+	var ae *AirError
+	if !errors.As(err, &ae) || ae.Status != http.StatusTooManyRequests {
+		return err
+	}
+	wait := ae.RetryAfter
+	if wait <= 0 {
+		wait = airBusyDefaultWait
+	}
+	if err := c.sleep(ctx, min(wait, AirBusyMaxWait)); err != nil {
+		return &AirError{Status: http.StatusTooManyRequests, Reason: "busy"}
+	}
+	err = c.callOnce(ctx, timeout, method, base, path, in, out)
+	if errors.As(err, &ae) && ae.Status == http.StatusTooManyRequests {
+		ae.Reason = "busy"
+	}
+	return err
+}
+
+// retryAfter parses a Retry-After header in seconds (an HTTP date is not used
+// by our merchants and is ignored).
+func retryAfter(h string) time.Duration {
+	n, err := strconv.Atoi(strings.TrimSpace(h))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return time.Duration(min(n, 3600)) * time.Second
+}
+
+func (c *HTTPAirClient) callOnce(ctx context.Context, timeout time.Duration, method, base, path string, in, out any) error {
 	u, err := url.Parse(strings.TrimRight(base, "/") + path)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return &AirError{Reason: "bad_base_url"}
@@ -146,6 +189,9 @@ func (c *HTTPAirClient) call(ctx context.Context, timeout time.Duration, method,
 	}
 	if resp.StatusCode/100 == 3 {
 		return &AirError{Status: resp.StatusCode, Reason: "redirect"}
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return &AirError{Status: resp.StatusCode, Reason: "busy", RetryAfter: retryAfter(resp.Header.Get("Retry-After"))}
 	}
 	if resp.StatusCode/100 != 2 {
 		var p aevumair.Problem

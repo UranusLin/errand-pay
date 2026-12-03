@@ -1253,7 +1253,9 @@ func TestAgentAPI_ordersProxyFailures(t *testing.T) {
 	if rec.Code != 200 || strings.Contains(rec.Body.String(), "UPSTREAM") || !strings.Contains(rec.Body.String(), `"failure":"other"`) || strings.Contains(rec.Body.String(), "zzzz") {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
-	// The merchant's own 404 is a 404 for the caller, not a 502.
+	// The merchant's own 404 is a 404 for the caller, not a 502 (past the 5 s
+	// cache of the answer above).
+	e.clock.Advance(6 * time.Second)
 	setHandler(func(w http.ResponseWriter, _ *http.Request) { http.NotFound(w, nil) })
 	wantProblem(t, get(), 404)
 	// No directory entry for the indexed merchant.
@@ -1263,9 +1265,54 @@ func TestAgentAPI_ordersProxyFailures(t *testing.T) {
 	check502("no directory entry")
 	key = common.HexToHash("0xabc1")
 	// Unreachable merchant.
+	e.clock.Advance(6 * time.Second)
 	srv.Close()
 	check502("down")
 	_ = errors.New
+}
+
+// Prelive wave B: the order proxy answers from a 5 s per-order cache; errors
+// are not cached and ownership is checked before the cache.
+func TestAgentAPI_ordersProxyCache(t *testing.T) {
+	var hits atomic.Int32
+	var fail atomic.Bool
+	srv := merchantServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		if fail.Load() {
+			w.WriteHeader(500)
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"booking"}`))
+	})
+	fa := newFakeAgent()
+	fa.merchants = []agent.MerchantInfo{{Name: "Aevum Air", Address: common.HexToAddress(merchA), BaseURL: srv.URL}}
+	e := agentEnv(t, fa)
+	k := newKey(t)
+	v := e.registerVault(k)
+	c := e.login(t, k)
+	key := common.HexToHash("0xabc1")
+	e.addOrder(v, key, merchA)
+	get := func(cookie *http.Cookie) *httptest.ResponseRecorder {
+		return e.call("GET", "/v1/agent/orders/"+key.Hex(), nil, withCookie(cookie))
+	}
+	for i := range 3 {
+		if rec := get(c); rec.Code != 200 {
+			t.Fatalf("call %d: %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("merchant hits within 5 s = %d, want 1", hits.Load())
+	}
+	// Another owner never gets the cached answer.
+	other := e.login(t, newKey(t))
+	wantProblem(t, get(other), 404)
+	e.clock.Advance(5 * time.Second)
+	fail.Store(true)
+	wantProblem(t, get(c), 502)
+	wantProblem(t, get(c), 502) // a failure is not cached
+	if hits.Load() != 3 {
+		t.Fatalf("merchant hits = %d, want 3", hits.Load())
+	}
 }
 
 func TestAgentAPI_directoryCacheAndIsolation(t *testing.T) {

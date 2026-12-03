@@ -60,7 +60,11 @@ const (
 	defaultDraftStreamMax = 10 * time.Minute
 
 	orderProxyTimeout = 5 * time.Second
-	orderProxyMaxBody = 64 << 10
+	// orderProxyCacheTTL: a merchant's order answer is reused this long (every
+	// agent run and the dashboard share the merchant's per-IP limit).
+	orderProxyCacheTTL = 5 * time.Second
+	maxCachedOrders    = 1000
+	orderProxyMaxBody  = 64 << 10
 )
 
 // Agent problem types (stable).
@@ -669,6 +673,11 @@ func (s *Server) handleAgentOrder(w http.ResponseWriter, r *http.Request) {
 		notFoundOrder(w, r)
 		return
 	}
+	// Ownership is settled above; a recent answer for this order is reused.
+	if v, ok := s.cachedOrder(key); ok {
+		writeJSON(w, http.StatusOK, v)
+		return
+	}
 	// The merchant address comes from the indexed order, its URL from the
 	// directory: nothing here is taken from the request.
 	base := s.merchantBaseURL(r.Context(), *merchant)
@@ -725,7 +734,44 @@ func (s *Server) handleAgentOrder(w http.ResponseWriter, r *http.Request) {
 			out.Failure = up.Failure
 		}
 	}
+	s.storeOrder(key, out)
 	writeJSON(w, http.StatusOK, out)
+}
+
+type cachedOrder struct {
+	view agentOrderView
+	at   time.Time
+}
+
+func (s *Server) cachedOrder(key common.Hash) (agentOrderView, bool) {
+	s.ordMu.Lock()
+	defer s.ordMu.Unlock()
+	c, ok := s.ordCache[key]
+	if !ok || s.now().Sub(c.at) >= orderProxyCacheTTL {
+		return agentOrderView{}, false
+	}
+	return c.view, true
+}
+
+// storeOrder caches a successful merchant answer (errors are never cached).
+func (s *Server) storeOrder(key common.Hash, v agentOrderView) {
+	s.ordMu.Lock()
+	defer s.ordMu.Unlock()
+	now := s.now()
+	if s.ordCache == nil {
+		s.ordCache = map[common.Hash]cachedOrder{}
+	}
+	if len(s.ordCache) >= maxCachedOrders {
+		for k, c := range s.ordCache {
+			if now.Sub(c.at) >= orderProxyCacheTTL {
+				delete(s.ordCache, k)
+			}
+		}
+		if len(s.ordCache) >= maxCachedOrders {
+			s.ordCache = map[common.Hash]cachedOrder{}
+		}
+	}
+	s.ordCache[key] = cachedOrder{view: v, at: now}
 }
 
 func (s *Server) merchantDown(w http.ResponseWriter, r *http.Request, detail string) {

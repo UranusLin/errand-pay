@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -66,4 +67,50 @@ func TestAirClient_untrustedResponses(t *testing.T) {
 			t.Fatalf("o=%+v err=%v path=%s", o, err, path)
 		}
 	})
+}
+
+// A merchant 429 is retried once after its Retry-After (capped at 30 s); a
+// second 429 is a "busy" AirError.
+func TestAirClient_429RetriesOnceHonouringRetryAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		retryAfter string
+		fails      int
+		wantWait   time.Duration
+		wantErr    bool
+	}{
+		{"retry succeeds", "7", 1, 7 * time.Second, false},
+		{"long Retry-After capped", "100", 1, agent.AirBusyMaxWait, false},
+		{"no Retry-After", "", 1, 2 * time.Second, false},
+		{"still busy", "1", 2, time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits++
+				if hits <= tc.fails {
+					if tc.retryAfter != "" {
+						w.Header().Set("Retry-After", tc.retryAfter)
+					}
+					w.Header().Set("Content-Type", "application/problem+json")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = w.Write([]byte(`{"type":"urn:aevumair:problem:rate-limited","detail":"too many requests from this address"}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"orderKey":"0x` + strings.Repeat("00", 32) + `","status":"booking"}`))
+			}))
+			defer srv.Close()
+			c := agent.NewHTTPAirClient(nil)
+			var waits []time.Duration
+			c.SetSleep(func(_ context.Context, d time.Duration) error { waits = append(waits, d); return nil })
+			_, err := c.Order(context.Background(), srv.URL, common.Hash{})
+			if len(waits) != 1 || waits[0] != tc.wantWait || hits != 2 {
+				t.Fatalf("waits %v hits %d", waits, hits)
+			}
+			var ae *agent.AirError
+			if tc.wantErr != (err != nil) || (tc.wantErr && (!errors.As(err, &ae) || ae.Status != 429 || ae.Reason != "busy")) {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
 }

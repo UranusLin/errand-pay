@@ -131,6 +131,8 @@ type Server struct {
 	mcByAddr       map[common.Address]agent.MerchantInfo
 	draftStreamMax time.Duration
 	agentReadLim   *limiter // merchants and orders
+	ordMu          sync.Mutex
+	ordCache       map[common.Hash]cachedOrder // order proxy answers, orderProxyCacheTTL
 	streamMu       sync.Mutex
 	streams        map[string]int // open agent streams per owner
 }

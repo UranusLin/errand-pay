@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/http"
 	"regexp"
 	"runtime/debug"
 	"sort"
@@ -326,6 +327,9 @@ var problemSentences = map[string]string{
 func (rn *run) merchantError(err error) toolOutcome {
 	var ae *AirError
 	if errors.As(err, &ae) {
+		if ae.Status == http.StatusTooManyRequests {
+			return terr("merchant_busy", "the merchant is busy right now (too many requests); wait a little, then try again")
+		}
 		if ae.Reason == "problem" {
 			if ae.Detail != "" {
 				rn.log.Info("merchant problem", "status", ae.Status, "type", ae.Type, "detail", RedactString(clip(ae.Detail, 200), rn.secret))
@@ -1312,6 +1316,9 @@ func (rn *run) orderStatus(ctx context.Context, key common.Hash) toolOutcome {
 		return terr("merchant_unavailable", "the merchant is not reachable right now")
 	}
 	deadline := time.Now().Add(rn.s.r.tm.OrderPollFor) // real time: this is a wait, not a cap
+	// Back off between polls (3 s, 6 s, 12 s, then 15 s by default): every run
+	// and the dashboard share the merchant's per-IP limit.
+	every := rn.s.r.tm.OrderPollEvery
 	var o AirOrder
 	for {
 		var err error
@@ -1326,11 +1333,10 @@ func (rn *run) orderStatus(ctx context.Context, key common.Hash) toolOutcome {
 		if (st != "funded" && st != "booking" && st != "quoted") || !time.Now().Before(deadline) {
 			break
 		}
-		select {
-		case <-ctx.Done():
+		if err := rn.s.r.d.Sleep(ctx, every); err != nil {
 			return toolOutcome{end: ctx.Err()}
-		case <-time.After(rn.s.r.tm.OrderPollEvery):
 		}
+		every = min(every*2, rn.s.r.tm.OrderPollMax)
 	}
 	status := o.Status
 	meaning, known := orderMeaning[status]
