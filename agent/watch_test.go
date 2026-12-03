@@ -64,7 +64,7 @@ func TestWatch_sessionMismatchFailsVisibly(t *testing.T) {
 	h.events.publish(taskCreated(h, runVault, common.HexToAddress("0x0000000000000000000000000000000000000bad")))
 	waitFor(t, "failed", func() bool { return h.task().Status == agent.StatusFailed })
 	tk := h.wantStatus(agent.StatusFailed)
-	if !strings.Contains(tk.Failure, "different session key") {
+	if !strings.Contains(tk.Failure, "different session key") || !strings.HasSuffix(tk.Failure, " The task exists on chain: close it to reclaim its budget.") {
 		t.Fatalf("failure = %q", tk.Failure)
 	}
 	if n := len(h.model.Requests()); n != 0 {
@@ -237,8 +237,15 @@ func TestWatch_failedUnstartedIsNotNoted(t *testing.T) {
 	h.setNow(time.Now())
 	watch(t, h)
 	waitFor(t, "failed", func() bool { return h.task().Status == agent.StatusFailed })
-	time.Sleep(150 * time.Millisecond)
+	h.events.publish(taskCreated(h, runVault, h.sessAddr)) // a repeated event on the failed row
+	time.Sleep(150 * time.Millisecond)                     // and a few resyncs
 	if n := len(h.steps()); n != 0 {
 		t.Fatalf("steps on the unstarted failed task = %d", n)
+	}
+	// Fix round 1: the failure itself says the on-chain task is open.
+	tk := h.task()
+	if !strings.HasPrefix(tk.Failure, "not started: agent: this owner already started 1 agent run in the last hour; try again later.") ||
+		!strings.HasSuffix(tk.Failure, " The task exists on chain: close it to reclaim its budget.") {
+		t.Fatalf("failure = %q", tk.Failure)
 	}
 }

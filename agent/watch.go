@@ -21,6 +21,10 @@ const (
 	failClosedOnChain   = "the owner closed the task on chain"
 	failNotSigned       = "the task expired before it was signed on chain"
 	failOwnerCancelled  = "cancelled by the owner"
+	// onChainOpenSuffix ends the failure of a task the watcher fails before it
+	// runs: that only happens once its createTask was seen, so the on-chain
+	// task exists and holds the budget.
+	onChainOpenSuffix = " The task exists on chain: close it to reclaim its budget."
 )
 
 // EventChainTaskOpen is the status step event written once on a task that
@@ -234,7 +238,7 @@ func (s *Service) beginRun(ctx context.Context, task Task, sessionKey common.Add
 	defer s.r.startMu.Unlock()
 	if err := s.CheckRunCaps(ctx, task.Owner); err != nil {
 		if errors.Is(err, ErrRunsHourly) || errors.Is(err, ErrRunsDaily) {
-			if e := s.r.d.Store.FailUnstarted(ctx, task.ID, "not started: "+err.Error()); e != nil && !errors.Is(e, ErrBadTransition) {
+			if e := s.r.d.Store.FailUnstarted(ctx, task.ID, "not started: "+err.Error()+"."+onChainOpenSuffix); e != nil && !errors.Is(e, ErrBadTransition) {
 				s.d.Log.Error("agent: fail capped task", "task", task.ID, "err", e)
 			}
 			return
@@ -245,12 +249,12 @@ func (s *Service) beginRun(ctx context.Context, task Task, sessionKey common.Add
 	err := s.r.d.Store.MarkRunning(ctx, task.ID, *task.ChainTaskID, sessionKey)
 	switch {
 	case errors.Is(err, ErrSessionMismatch):
-		if e := s.r.d.Store.FailUnstarted(ctx, task.ID, failSessionMismatch); e != nil && !errors.Is(e, ErrBadTransition) {
+		if e := s.r.d.Store.FailUnstarted(ctx, task.ID, failSessionMismatch+"."+onChainOpenSuffix); e != nil && !errors.Is(e, ErrBadTransition) {
 			s.d.Log.Error("agent: fail mismatched task", "task", task.ID, "err", e)
 		}
 		return
 	case errors.Is(err, ErrNoSessionKey):
-		_ = s.r.d.Store.FailUnstarted(ctx, task.ID, "the task's session key is gone; create a new task")
+		_ = s.r.d.Store.FailUnstarted(ctx, task.ID, "the task's session key is gone; create a new task."+onChainOpenSuffix)
 		return
 	case err != nil && !errors.Is(err, ErrBadTransition):
 		s.d.Log.Error("agent: mark running", "task", task.ID, "err", err)
