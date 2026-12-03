@@ -335,20 +335,21 @@ func TestTools_getQuoteVerification(t *testing.T) {
 			resign(h.a, r)
 		}},
 		{"amount differs", "amount_mismatch", func(h *runHarness, r *agent.AirQuoteResponse) {
-			r.Cart.Amount = "1050001"
+			r.Cart.Amount = "1049999" // lower than shown, so only the amount rule fails
 			resign(h.a, r)
 		}},
 		{"rate differs", "rate_mismatch", func(h *runHarness, r *agent.AirQuoteResponse) {
-			r.Item.Rate = "0.02"
-			r.Cart.Amount = "2100000"
+			r.Item.Rate = "0.005"
+			r.Cart.Amount = "525000"
 			r.Cart.ItemsHash = r.Item.Hash()
 			resign(h.a, r)
 		}},
-		{"over max per purchase", "over_max_per_purchase", func(h *runHarness, r *agent.AirQuoteResponse) {
-			r.Item.PriceUSD = "250.00"
-			r.Cart.Amount = "2500000"
-			r.Cart.ItemsHash = r.Item.Hash()
-			resign(h.a, r)
+		{"over max per purchase", "over_max_per_purchase", func(h *runHarness, _ *agent.AirQuoteResponse) {
+			h.vault.mu.Lock()
+			t := h.vault.tasks[h.chain]
+			t.MaxPerPurchase = big.NewInt(1_000_000)
+			h.vault.tasks[h.chain] = t
+			h.vault.mu.Unlock()
 		}},
 		{"over remaining budget", "over_budget", func(h *runHarness, _ *agent.AirQuoteResponse) {
 			h.vault.mu.Lock()
@@ -568,7 +569,7 @@ func TestCaps_turnsToolsTokensWallClock(t *testing.T) {
 		}, "1m0s of active time"},
 		{"searches", agent.Limits{}, func(**runHarness) []step {
 			var s []step
-			for range 7 {
+			for range 10 { // the 7th to 9th get search_limit, the 10th ends the run
 				s = append(s, search("Aevum Air"))
 			}
 			return s

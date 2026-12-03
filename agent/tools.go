@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/big"
 	"regexp"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"time"
@@ -122,7 +123,7 @@ func strField(m map[string]json.RawMessage, name string, required bool) (string,
 
 // execTool validates and runs one tool call, recording tool_call and tool_result steps.
 func (rn *run) execTool(ctx context.Context, use Block) toolOutcome {
-	if err := rn.st.c.beforeTool(rn.s.r.lim); err != nil {
+	if err := rn.capCheck(counters.beforeTool); err != nil {
 		return toolOutcome{end: err}
 	}
 	rn.st.c.ToolCalls++
@@ -137,7 +138,7 @@ func (rn *run) execTool(ctx context.Context, use Block) toolOutcome {
 		return toolOutcome{end: err}
 	}
 	if out.err == nil && out.end == nil {
-		out = rn.dispatch(ctx, name, args)
+		out = rn.safeDispatch(ctx, name, args)
 	}
 	if out.end != nil {
 		var re *runEnd
@@ -264,7 +265,27 @@ func (rn *run) validate(name string, in map[string]json.RawMessage, ierr *toolEr
 	return map[string]any{"unknown": true}, terr("unknown_tool", "there is no tool named %q", clip(name, 40))
 }
 
+// safeDispatch runs a tool; a panic becomes the tool error internal_error,
+// an error step with a constant message and one server-side log with the stack.
+func (rn *run) safeDispatch(ctx context.Context, name string, args any) (out toolOutcome) {
+	defer func() {
+		if p := recover(); p != nil {
+			rn.log.Error("agent tool panicked", "tool", name, "panic", RedactString(clip(fmt.Sprint(p), 200), rn.secret),
+				"stack", RedactString(string(debug.Stack()), rn.secret))
+			if err := rn.step(ctx, StepError, stepError{Code: "internal_error", Message: "a tool failed with an internal error"}); err != nil {
+				out = toolOutcome{end: err}
+				return
+			}
+			out = terr("internal_error", "the tool failed with an internal error")
+		}
+	}()
+	return rn.dispatch(ctx, name, args)
+}
+
 func (rn *run) dispatch(ctx context.Context, name string, args any) toolOutcome {
+	if rn.inGrace() && (name == ToolPay || name == ToolGetQuote || name == ToolSearchFlights) {
+		return terr("concluding_only", "the run is past its limits and may only conclude: use order_status, check_budget or finish")
+	}
 	switch a := args.(type) {
 	case searchArgs:
 		return rn.searchFlights(ctx, a)
@@ -283,11 +304,39 @@ func (rn *run) dispatch(ctx context.Context, name string, args any) toolOutcome 
 	return terr("unknown_tool", "there is no tool named %q", clip(name, 40))
 }
 
-func merchantError(err error) toolOutcome {
+// problemSentences are our own words for the merchant's problem types; the
+// merchant's free-text detail never reaches the model.
+var problemSentences = map[string]string{
+	"validation":         "the merchant rejected the request as invalid",
+	"invalid-json":       "the merchant could not read the request",
+	"body-too-large":     "the merchant rejected the request size",
+	"not-found":          "the merchant does not know that item",
+	"offer-not-found":    "the merchant no longer has that offer; search again",
+	"offer-expired":      "the offer has expired; search again",
+	"offer-unusable":     "the merchant cannot sell that offer; choose another",
+	"offer-not-bookable": "the merchant cannot book that offer; choose another",
+	"unknown-vault":      "the merchant does not recognise the vault",
+	"too-many-quotes":    "the merchant has too many open quotes for this vault; use an existing quote or wait",
+	"rate-limited":       "the merchant is rate limiting requests; wait and try again",
+	"upstream":           "the merchant's airline or chain connection failed; try again later",
+	"internal":           "the merchant had an internal error; try again later",
+}
+
+// merchantError turns a merchant failure into a tool error made only of our
+// own sentences; the merchant's detail is logged (bounded, redacted) only.
+func (rn *run) merchantError(err error) toolOutcome {
 	var ae *AirError
 	if errors.As(err, &ae) {
 		if ae.Reason == "problem" {
-			return toolOutcome{err: &toolError{Code: "merchant_error", Message: fmt.Sprintf("the merchant answered %d %s: %s", ae.Status, ae.Type, clip(ae.Detail, maxMerchantText))}}
+			if ae.Detail != "" {
+				rn.log.Info("merchant problem", "status", ae.Status, "type", ae.Type, "detail", RedactString(clip(ae.Detail, 200), rn.secret))
+			}
+			msg, ok := problemSentences[ae.Type]
+			slug := ae.Type
+			if !ok {
+				msg, slug = "the merchant reported a problem", "other"
+			}
+			return toolOutcome{err: &toolError{Code: "merchant_error", Message: fmt.Sprintf("%s (%d %s)", msg, ae.Status, slug)}}
 		}
 		return terr("merchant_unavailable", "the merchant could not be used (%s)", ae.Reason)
 	}
@@ -314,7 +363,17 @@ type offerSummary struct {
 	Stops        int    `json:"stops"`
 	PriceUSD     string `json:"priceUsd"`
 	Amount       string `json:"amount"` // tUSD8
+	AmountBase   string `json:"amountBaseUnits"`
 	Display      string `json:"display"`
+}
+
+// note is what the run remembers of an offer shown to the model.
+func (o offerSummary) note(merchant string) offerNote {
+	n := offerNote{Merchant: merchant, OfferID: o.OfferID, Flight: o.Carrier + " " + o.FlightNumber, PriceUSD: o.PriceUSD, Display: o.Display}
+	if v, ok := new(big.Int).SetString(o.AmountBase, 10); ok {
+		n.Amount = v
+	}
+	return n
 }
 
 type searchResult struct {
@@ -331,8 +390,11 @@ func (rn *run) searchFlights(ctx context.Context, a searchArgs) toolOutcome {
 	if !ok {
 		return terr("unknown_merchant", "no merchant named %q in this task; use one of: %s", a.Merchant, rn.names())
 	}
-	if rn.st.c.Searches > rn.s.r.lim.MaxSearches {
-		return toolOutcome{end: capErr("stopped: the run reached its limit of %d flight searches", rn.s.r.lim.MaxSearches)}
+	if over := rn.st.c.Searches - rn.s.r.lim.MaxSearches; over > 0 {
+		if over > maxOverSearches {
+			return toolOutcome{end: capErr("stopped: the run reached its limit of %d flight searches", rn.s.r.lim.MaxSearches)}
+		}
+		return terr("search_limit", "no more searches in this task; choose from what you have or finish")
 	}
 	if m.BaseURL == "" {
 		return terr("merchant_unavailable", "the merchant is not reachable right now")
@@ -345,7 +407,7 @@ func (rn *run) searchFlights(ctx context.Context, a searchArgs) toolOutcome {
 		if ctx.Err() != nil {
 			return toolOutcome{end: ctx.Err()}
 		}
-		return merchantError(err)
+		return rn.merchantError(err)
 	}
 	offers := resp.Offers
 	if len(offers) > maxOffersIn {
@@ -373,7 +435,7 @@ func (rn *run) searchFlights(ctx context.Context, a searchArgs) toolOutcome {
 		good = append(good, ranked{offerSummary{
 			OfferID: it.OfferID, Carrier: it.Carrier, FlightNumber: it.FlightNumber,
 			DepartLocal: localTime(it.DepartAt), ArriveLocal: localTime(it.ArriveAt), Stops: it.Stops,
-			PriceUSD: it.PriceUSD, Amount: formatTUSD8(amt), Display: commerce.FormatDual(it.PriceUSD, amt, it.Rate),
+			PriceUSD: it.PriceUSD, Amount: formatTUSD8(amt), AmountBase: amt.String(), Display: commerce.FormatDual(it.PriceUSD, amt, it.Rate),
 		}, amt})
 	}
 	sort.SliceStable(good, func(i, j int) bool {
@@ -404,7 +466,7 @@ func (rn *run) searchFlights(ctx context.Context, a searchArgs) toolOutcome {
 		res.Truncated++
 	}
 	for _, o := range res.Offers {
-		rn.st.addOffer(m.Name, offerNote{Merchant: m.Name, OfferID: o.OfferID, Flight: o.Carrier + " " + o.FlightNumber, PriceUSD: o.PriceUSD})
+		rn.st.addOffer(m.Name, o.note(m.Name))
 	}
 	return toolOutcome{data: res, summary: fmt.Sprintf("%s: %d offers", m.Name, len(res.Offers))}
 }
@@ -538,7 +600,8 @@ func (rn *run) getQuote(ctx context.Context, a quoteArgs) toolOutcome {
 	if !ok {
 		return terr("unknown_merchant", "no merchant named %q in this task; use one of: %s", a.Merchant, rn.names())
 	}
-	if !rn.st.offers[m.Name][a.OfferID] {
+	shown, ok := rn.st.offers[m.Name][a.OfferID]
+	if !ok {
 		return terr("unknown_offer", "offer %q was not returned by search_flights for %q in this task", a.OfferID, m.Name)
 	}
 	if m.BaseURL == "" {
@@ -551,7 +614,7 @@ func (rn *run) getQuote(ctx context.Context, a quoteArgs) toolOutcome {
 		if ctx.Err() != nil {
 			return toolOutcome{end: ctx.Err()}
 		}
-		return merchantError(err)
+		return rn.merchantError(err)
 	}
 	cart, err := q.Cart.EIP712()
 	if err != nil {
@@ -559,6 +622,11 @@ func (rn *run) getQuote(ctx context.Context, a quoteArgs) toolOutcome {
 	}
 	if q.Item.OfferID != a.OfferID {
 		return terr("offer_mismatch", "the quote failed verification: the quote is for another offer")
+	}
+	if shown.Amount == nil || cart.Amount.Cmp(shown.Amount) > 0 {
+		// The price must not rise between the offer shown and the signed quote.
+		quoted := commerce.FormatDual(q.Item.PriceUSD, cart.Amount, q.Item.Rate)
+		return terr("price_changed", "the quoted price %s is higher than the offer shown in search (%s); the quote was not saved; search again for current prices", quoted, shown.Display)
 	}
 	vq, terr2 := rn.verifyQuote(ctx, m, q.QuoteID, cart, q.MerchantSig, q.Item)
 	if terr2 != nil {
@@ -664,14 +732,18 @@ func PayIdempotencyKey(task uuid.UUID, quoteID string, attempt int) string {
 }
 
 func (rn *run) pay(ctx context.Context, quoteID string) toolOutcome {
+	// At most one unresolved payment per run: while one is in flight only a
+	// pay on that same quote is allowed, and it re-attaches.
+	if q := rn.st.unresolvedQuote(); q != "" && q != quoteID {
+		return terr("payment_in_flight", "the payment for quote %q is not resolved yet; call pay on that quote to check it; no other quote can be paid until it is", q)
+	}
 	if rn.st.paid != nil && rn.st.paid.QuoteID != quoteID {
 		return terr("already_paid", "a payment already succeeded in this task; use order_status and finish")
 	}
-	if rn.st.pending != nil && rn.st.pending.QuoteID != quoteID {
-		return terr("approval_pending", "another payment is waiting for the owner's approval")
-	}
 	ps := rn.st.pays[quoteID]
+	attempt := 1
 	if ps != nil {
+		attempt = ps.Attempt + 1
 		switch {
 		case ps.Blocked:
 			return terr("quote_blocked", "the vault rejected this quote (%s); do not retry it, consider another merchant", ps.ErrorName)
@@ -681,12 +753,11 @@ func (rn *run) pay(ctx context.Context, quoteID string) toolOutcome {
 			return terr("quote_declined", "the owner declined this purchase; choose another offer")
 		case ps.Status == "submitted" && ps.RelayID != uuid.Nil:
 			return rn.payAttach(ctx, quoteID)
+		case ps.Status == "unknown":
+			attempt = ps.Attempt // the submission under this key may exist: look it up again
 		case ps.Attempt >= maxPayAttempts:
 			return terr("retry_exhausted", "this quote could not be paid after %d attempts; consider another offer", maxPayAttempts)
 		}
-	}
-	if rn.st.paid != nil { // MaxPayments is 1: one successful payment per run
-		return terr("already_paid", "the payment limit for this task is reached")
 	}
 	vq, te, err := rn.loadQuote(ctx, quoteID)
 	if err != nil {
@@ -694,10 +765,6 @@ func (rn *run) pay(ctx context.Context, quoteID string) toolOutcome {
 	}
 	if te != nil {
 		return toolOutcome{err: te}
-	}
-	attempt := 1
-	if ps != nil {
-		attempt = ps.Attempt + 1
 	}
 	key := PayIdempotencyKey(rn.task.ID, quoteID, attempt)
 	res, err := rn.s.r.d.Relayer.Lookup(ctx, key)
@@ -711,12 +778,27 @@ func (rn *run) pay(ctx context.Context, quoteID string) toolOutcome {
 				return toolOutcome{end: ctx.Err()}
 			}
 			rn.log.Warn("agent payment not submitted", "quote", quoteID, "err", err)
-			if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{Attempt: attempt, Status: "not_submitted"}); e != nil {
-				return toolOutcome{end: e}
+			// Did the relayer keep a row anyway? Only a confirmed absence resolves the attempt.
+			found, lerr := rn.s.r.d.Relayer.Lookup(ctx, key)
+			switch {
+			case lerr == nil:
+				res = found
+			case errors.Is(lerr, relayer.ErrNotFound):
+				if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{Attempt: attempt, Status: "not_submitted"}); e != nil {
+					return toolOutcome{end: e}
+				}
+				return rn.infraFailure(quoteID)
+			default:
+				if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{Attempt: attempt, Status: "unknown"}); e != nil {
+					return toolOutcome{end: e}
+				}
+				return terr("payment_unavailable", "the payment state is unknown; call pay again with the same quoteId to check it")
 			}
-			return rn.infraFailure(quoteID)
 		}
 	default:
+		if ps != nil && ps.Status == "unknown" {
+			return terr("payment_unavailable", "the payment state is still unknown; call pay again with the same quoteId later")
+		}
 		return terr("payment_unavailable", "payment could not be submitted; you may try once more")
 	}
 	// Persist the relay id before waiting, so a restart re-attaches to it.
@@ -967,11 +1049,16 @@ func (rn *run) park(ctx context.Context) toolOutcome {
 					created = pend.CreatedAt
 				}
 				if head, herr := d.Vault.HeadTime(ctx); herr == nil {
-					if head > created+uint64(ApprovalTTL/time.Second) {
-						return toolOutcome{end: endFailed("the owner did not approve the purchase within 24 hours")}
+					// The task expiry (chain truth) wins when both have passed.
+					expiry := rn.rec.Intent.Expiry
+					if t, terr := d.Vault.Task(ctx, rn.task.Vault, rn.chainTask); terr == nil && t.Expiry != 0 {
+						expiry = t.Expiry
 					}
-					if head > rn.rec.Intent.Expiry {
-						return toolOutcome{end: &runEnd{status: StatusExpired, failure: "the task expired while the purchase waited for approval"}}
+					if head > expiry {
+						return toolOutcome{end: &runEnd{status: StatusExpired, failure: "the task expired while the purchase waited for approval. " + approvalExpiredHint}}
+					}
+					if head > created+uint64(ApprovalTTL/time.Second) {
+						return toolOutcome{end: endFailed("the owner did not approve the purchase within 24 hours. %s", approvalExpiredHint)}
 					}
 				}
 			}
@@ -986,6 +1073,11 @@ func (rn *run) park(ctx context.Context) toolOutcome {
 		}
 	}
 }
+
+// approvalExpiredHint tells the owner how to release a reservation nobody
+// expired on chain (the vault's expireApproval is permissionless but no one
+// calls it automatically yet).
+const approvalExpiredHint = "The approval request expired. Reject it from the Approvals page to release the reserved budget."
 
 func (rn *run) unpark(ctx context.Context, vq verifiedQuote, pend *pendingApproval, approved bool) toolOutcome {
 	d := rn.s.r.d
@@ -1088,7 +1180,7 @@ func (rn *run) orderStatus(ctx context.Context, key common.Hash) toolOutcome {
 			if ctx.Err() != nil {
 				return toolOutcome{end: ctx.Err()}
 			}
-			return merchantError(err)
+			return rn.merchantError(err)
 		}
 		st := o.Status
 		if (st != "funded" && st != "booking" && st != "quoted") || !time.Now().Before(deadline) {

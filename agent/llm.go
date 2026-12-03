@@ -170,7 +170,9 @@ func (m *anthropicModel) Complete(ctx context.Context, req ModelRequest) (ModelR
 			// A block we cannot replay would make the next request of a
 			// multi-turn conversation invalid (or silently change it), so an
 			// unknown type fails the call instead of being dropped.
-			return ModelResponse{}, fmt.Errorf("%w: %q", ErrUnsupportedBlock, sanitizeAPIMessage(b.Type))
+			// Usage is still returned so the caller's token caps count the call.
+			return ModelResponse{StopReason: out.StopReason, InputTokens: out.InputTokens, OutputTokens: out.OutputTokens},
+				fmt.Errorf("%w: %q", ErrUnsupportedBlock, sanitizeAPIMessage(b.Type))
 		}
 	}
 	return out, nil

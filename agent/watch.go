@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"runtime/debug"
 	"strconv"
 	"time"
 
@@ -37,7 +39,7 @@ func (s *Service) Watch(ctx context.Context) error {
 	defer tick.Stop()
 	for {
 		ch, unsub := s.r.d.Events.Subscribe() // subscribe first, then resync: no gap
-		s.resync(ctx)
+		s.safely("resync", func() { s.resync(ctx) })
 	recv:
 		for {
 			select {
@@ -45,16 +47,27 @@ func (s *Service) Watch(ctx context.Context) error {
 				unsub()
 				return ctx.Err()
 			case <-tick.C:
-				s.resync(ctx)
+				s.safely("resync", func() { s.resync(ctx) })
 			case ev, ok := <-ch:
 				if !ok {
 					break recv // dropped by the indexer (slow consumer): resubscribe and resync
 				}
-				s.handleEvent(ctx, ev)
+				s.safely("event "+ev.Name, func() { s.handleEvent(ctx, ev) })
 			}
 		}
 		unsub()
 	}
+}
+
+// safely runs f, logging (not propagating) a panic so one bad event or
+// resync cannot stop the watcher.
+func (s *Service) safely(what string, f func()) {
+	defer func() {
+		if p := recover(); p != nil {
+			s.d.Log.Error("agent watcher panicked", "in", clip(what, 60), "panic", clip(fmt.Sprint(p), 200), "stack", string(debug.Stack()))
+		}
+	}()
+	f()
 }
 
 // Resume starts a goroutine for every task left running or waiting_approval
@@ -175,6 +188,11 @@ func (s *Service) beginRun(ctx context.Context, task Task, sessionKey common.Add
 	if task.ChainTaskID == nil {
 		return
 	}
+	// Check-then-mark is serialised in this process, so concurrent starts
+	// cannot overshoot the run caps here; across processes the bound is one
+	// extra run per process (errand serve holds an instance lock, so one).
+	s.r.startMu.Lock()
+	defer s.r.startMu.Unlock()
 	if err := s.CheckRunCaps(ctx, task.Owner); err != nil {
 		if errors.Is(err, ErrRunsHourly) || errors.Is(err, ErrRunsDaily) {
 			if e := s.r.d.Store.FailUnstarted(ctx, task.ID, "not started: "+err.Error()); e != nil && !errors.Is(e, ErrBadTransition) {

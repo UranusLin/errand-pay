@@ -234,7 +234,13 @@ func (f *fakeRelay) RelaySessionOp(_ context.Context, req vaultops.SessionOpRequ
 		res.Status = relayer.StatusDropped
 	case strings.HasPrefix(kind, "hold:"):
 		final, cart, r := strings.TrimPrefix(kind, "hold:"), pc.Cart, res
-		f.held[res.ID] = func() relayer.Result { return f.apply(final, cart, r) }
+		f.held[res.ID] = func() relayer.Result {
+			if name, ok := strings.CutPrefix(final, "fail:"); ok {
+				r.Status, r.ErrorName = relayer.StatusFailed, name
+				return r
+			}
+			return f.apply(final, cart, r)
+		}
 	}
 	f.byKey[req.IdempotencyKey] = res
 	f.byID[res.ID] = res
@@ -297,6 +303,7 @@ type fakeMerchant struct {
 	items   []commerce.FlightItem
 	display string // merchant-provided display text (untrusted)
 	tamper  func(*agent.AirQuoteResponse)
+	qerr    error            // returned by Quote when set
 	orders  []agent.AirOrder // statuses returned in sequence (last repeats)
 	ordIdx  int
 	search  func() (agent.AirSearchResponse, error)
@@ -366,6 +373,9 @@ func (f *fakeAir) Quote(_ context.Context, base string, req agent.AirQuoteReques
 	m, err := f.m(base)
 	if err != nil {
 		return agent.AirQuoteResponse{}, err
+	}
+	if m.qerr != nil {
+		return agent.AirQuoteResponse{}, m.qerr
 	}
 	var item *commerce.FlightItem
 	for i := range m.items {

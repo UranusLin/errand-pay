@@ -15,7 +15,7 @@ type Limits struct {
 	MaxTurns        int           // model calls per run (25)
 	MaxToolCalls    int           // executed tool calls per run (40)
 	MaxInputTokens  int           // summed input tokens per run (200,000)
-	MaxOutputTokens int           // summed output tokens per run (20,000)
+	MaxOutputTokens int           // summed output tokens per run, thinking included (60,000)
 	MaxActive       time.Duration // active wall clock per run, parked time excluded (10 min)
 	MaxSearches     int           // search_flights calls per run (6)
 	MaxPayments     int           // successful payments per run (1)
@@ -25,7 +25,7 @@ type Limits struct {
 
 // DefaultLimits are the caps from the plan's global constraints.
 var DefaultLimits = Limits{
-	MaxTurns: 25, MaxToolCalls: 40, MaxInputTokens: 200_000, MaxOutputTokens: 20_000,
+	MaxTurns: 25, MaxToolCalls: 40, MaxInputTokens: 200_000, MaxOutputTokens: 60_000,
 	MaxActive: 10 * time.Minute, MaxSearches: 6, MaxPayments: 1, RunsPerHour: 5, RunsPerDay: 200,
 }
 
@@ -147,4 +147,60 @@ func (c counters) beforeTool(l Limits) error {
 		return capErr("stopped: the run reached its limit of %s of active time", l.MaxActive)
 	}
 	return nil
+}
+
+// Grace: once a payment is in flight or made, a cap hit does not end the run
+// at once; it may go on this much further to conclude (order_status,
+// check_budget, finish only).
+const (
+	graceTurns        = 8
+	graceToolCalls    = 10
+	graceOutputTokens = 20_000
+	graceInputTokens  = 100_000 // not in the ruling's list; without it an input cap would end a paid run at once
+	graceActive       = 5 * time.Minute
+	// maxOverSearches is how many over-cap search_flights calls (after the
+	// first, which only gets search_limit) end the run.
+	maxOverSearches = 3
+)
+
+func (l Limits) withGrace() Limits {
+	l.MaxTurns += graceTurns
+	l.MaxToolCalls += graceToolCalls
+	l.MaxOutputTokens += graceOutputTokens
+	l.MaxInputTokens += graceInputTokens
+	l.MaxActive += graceActive
+	return l
+}
+
+// overBase reports whether any run counter is at or past the base caps.
+func (c counters) overBase(l Limits) bool {
+	return c.beforeTurn(l) != nil || c.beforeTool(l) != nil || c.afterResponse(l) != nil
+}
+
+// hasPayment reports whether a payment is in flight or made.
+func (rn *run) hasPayment() bool { return rn.st.paid != nil || rn.st.unresolvedQuote() != "" }
+
+// limits are the caps in force: the base caps, plus grace once a payment exists.
+func (rn *run) limits() Limits {
+	if rn.hasPayment() {
+		return rn.s.r.lim.withGrace()
+	}
+	return rn.s.r.lim
+}
+
+// inGrace reports whether the run is past its base caps but kept alive by a payment.
+func (rn *run) inGrace() bool { return rn.hasPayment() && rn.st.c.overBase(rn.s.r.lim) }
+
+// capCheck runs a counters check against the caps in force; a hit names the
+// cap and, when a payment exists, the payment to follow up.
+func (rn *run) capCheck(check func(counters, Limits) error) error {
+	err := check(rn.st.c, rn.limits())
+	if err == nil {
+		return nil
+	}
+	var ce *capError
+	if errors.As(err, &ce) && rn.hasPayment() {
+		return &capError{msg: ce.msg + " (including the grace allowed to conclude after a payment)" + rn.paymentNote()}
+	}
+	return err
 }

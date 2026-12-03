@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/big"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -187,10 +188,11 @@ type runnerState struct {
 	base context.Context
 	stop context.CancelFunc
 
-	mu     sync.Mutex
-	runs   map[uuid.UUID]*runHandle
-	parked map[approvalKey]*runHandle
-	wg     sync.WaitGroup
+	mu      sync.Mutex
+	startMu sync.Mutex // serialises CheckRunCaps + MarkRunning in beginRun
+	runs    map[uuid.UUID]*runHandle
+	parked  map[approvalKey]*runHandle
+	wg      sync.WaitGroup
 }
 
 type approvalKey struct {
@@ -210,6 +212,10 @@ var (
 	errStopChain    = errors.New("task closed on chain")
 	errStopShutdown = errors.New("service shutting down")
 )
+
+// maxRestarts caps automatic restarts (resumes) of one run, so a run that
+// keeps crashing the process is not restarted forever.
+const maxRestarts = 3
 
 // ErrNotRunnable means Start was called for a task that is not running or waiting_approval.
 var ErrNotRunnable = errors.New("agent: task is not in a runnable status")
@@ -404,7 +410,17 @@ func (e *errStore) Unwrap() error { return e.err }
 
 func (s *Service) runTask(ctx context.Context, h *runHandle, id uuid.UUID) {
 	log := s.d.Log.With("task", id)
-	rn, err := s.loadRun(ctx, h, id, log)
+	var rn *run
+	defer func() {
+		if p := recover(); p != nil {
+			s.recoverRun(ctx, id, rn, p, log)
+		}
+		if rn != nil {
+			rn.wipe()
+		}
+	}()
+	var err error
+	rn, err = s.loadRun(ctx, h, id, log)
 	if err != nil {
 		var end *runEnd
 		if errors.As(err, &end) && rn != nil {
@@ -421,8 +437,40 @@ func (s *Service) runTask(ctx context.Context, h *runHandle, id uuid.UUID) {
 		}
 		return
 	}
-	defer rn.wipe()
 	rn.finish(ctx, rn.execute(ctx))
+}
+
+// recoverRun ends a run whose goroutine panicked: failed with a constant
+// text (plus the payment to follow up, if any), key wiped by SetStatus. The
+// stack is logged once, server-side.
+func (s *Service) recoverRun(ctx context.Context, id uuid.UUID, rn *run, p any, log *slog.Logger) {
+	var secret []byte
+	if rn != nil {
+		secret = rn.secret
+	}
+	log.Error("agent run panicked", "panic", RedactString(clip(fmt.Sprint(p), 200), secret), "stack", RedactString(string(debug.Stack()), secret))
+	end := &runEnd{status: StatusFailed, failure: "internal error"}
+	if rn != nil {
+		end.failure += rn.paymentNote()
+		_ = rn.step(ctx, StepStatus, stepStatus{Event: "failed", Message: end.failure})
+	}
+	s.writeEnd(ctx, id, secret, end, log)
+}
+
+// paymentNote tells the owner about a payment that exists or is in flight
+// (empty when there is none), so a failed run still links to it.
+func (rn *run) paymentNote() string {
+	if p := rn.st.paid; p != nil {
+		return fmt.Sprintf("; a payment was made (order %s): check the order", p.OrderKey.Hex())
+	}
+	if q := rn.st.unresolvedQuote(); q != "" {
+		ps := rn.st.pays[q]
+		if ps.Status == "needs_approval" && rn.st.pending != nil {
+			return fmt.Sprintf("; a payment is waiting for approval (approval %d, relay tx %s)", rn.st.pending.ApprovalID, ps.RelayID)
+		}
+		return fmt.Sprintf("; a payment is in flight (relay tx %s): check it before paying again", ps.RelayID)
+	}
+	return ""
 }
 
 // loadRun reads the task, opens the session key and rebuilds the run state.
@@ -441,6 +489,11 @@ func (s *Service) loadRun(ctx context.Context, h *runHandle, id uuid.UUID, log *
 	rec, err := ParseIntentRecord(task.Intent)
 	if err != nil {
 		return nil, endFailed("the task's intent could not be read; create a new task")
+	}
+	if in, err := rec.Intent.EIP712(); err != nil {
+		return nil, endFailed("the task's intent could not be read; create a new task")
+	} else if h, err := eip712.IntentStructHash(in); err != nil || h != *task.IntentHash {
+		return nil, endFailed("the task's stored intent does not match its intent hash; create a new task")
 	}
 	cons, err := commerce.ParseConstraints(task.Constraints)
 	if err != nil || cons.Validate() != nil || cons.Hash() != rec.Intent.ConstraintsHash {
@@ -473,6 +526,9 @@ func (s *Service) loadRun(ctx context.Context, h *runHandle, id uuid.UUID, log *
 	if err := rn.rebuild(ctx); err != nil {
 		return rn, err
 	}
+	if rn.st.resumes >= maxRestarts {
+		return rn, endFailed("the run was restarted %d times and is stopped; create a new task%s", maxRestarts, rn.paymentNote())
+	}
 	if err := rn.resolveMerchants(ctx); err != nil {
 		return rn, err
 	}
@@ -502,9 +558,13 @@ func (rn *run) finish(ctx context.Context, err error) {
 	if err == nil {
 		return
 	}
-	if cause := context.Cause(ctx); cause != nil && ctx.Err() != nil {
+	var done *runEnd
+	booked := errors.As(err, &done) && done.status == StatusSucceeded
+	if cause := context.Cause(ctx); cause != nil && ctx.Err() != nil && !booked {
 		// Stopped from outside (owner cancel, chain close, shutdown): the
-		// canceller owns the status; shutdown leaves the run for Resume.
+		// canceller owns the status; shutdown leaves the run for Resume. A
+		// verified booking is the exception: it is written even then, and as
+		// the first terminal write it wins over a cancel that arrives after.
 		return
 	}
 	var se *errStore
@@ -528,6 +588,10 @@ func (rn *run) finish(ctx context.Context, err error) {
 	rn.s.writeEnd(ctx, rn.task.ID, rn.secret, end, rn.log)
 }
 
+// writeEnd writes a run's terminal status. The first terminal write wins
+// (SetStatus refuses a second one with ErrBadTransition); the result document
+// is written only when our status write won, so a task cancelled first never
+// shows a result.
 func (s *Service) writeEnd(ctx context.Context, id uuid.UUID, secret []byte, end *runEnd, log *slog.Logger) {
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
@@ -535,13 +599,16 @@ func (s *Service) writeEnd(ctx context.Context, id uuid.UUID, secret []byte, end
 	if secret != nil {
 		secrets = append(secrets, secret)
 	}
+	if err := s.r.d.Store.SetStatus(wctx, id, end.status, end.failure, secrets...); err != nil {
+		if !errors.Is(err, ErrBadTransition) {
+			log.Error("agent: store terminal status", "err", err)
+		}
+		return
+	}
 	if len(end.result) > 0 {
 		if err := s.r.d.Store.SetResult(wctx, id, end.result, secrets...); err != nil {
 			log.Error("agent: store result", "err", err)
 		}
-	}
-	if err := s.r.d.Store.SetStatus(wctx, id, end.status, end.failure, secrets...); err != nil && !errors.Is(err, ErrBadTransition) {
-		log.Error("agent: store terminal status", "err", err)
 	}
 }
 
@@ -619,10 +686,16 @@ func (rn *run) loop(ctx context.Context, note string) error {
 		if rn.expired() {
 			return &runEnd{status: StatusExpired, failure: "the task expired before the flight was booked"}
 		}
-		if err := rn.st.c.beforeTurn(rn.s.r.lim); err != nil {
+		if err := rn.capCheck(counters.beforeTurn); err != nil {
 			return err
 		}
-		remaining := rn.s.r.lim.MaxActive - time.Duration(rn.st.c.ActiveMs)*time.Millisecond
+		if rn.inGrace() && !rn.st.graceNoted {
+			rn.st.graceNoted = true
+			if err := rn.step(ctx, StepStatus, stepStatus{Event: "grace", Message: "the run reached a limit after a payment; it may only conclude now"}); err != nil {
+				return err
+			}
+		}
+		remaining := rn.limits().MaxActive - time.Duration(rn.st.c.ActiveMs)*time.Millisecond
 		mctx, cancel := context.WithTimeout(ctx, remaining)
 		resp, err := rn.s.d.Model.Complete(mctx, ModelRequest{
 			System: system, Messages: msgs, Tools: tools, MaxTokens: d.MaxTokens,
@@ -638,7 +711,9 @@ func (rn *run) loop(ctx context.Context, note string) error {
 		rn.tick()
 		if err != nil {
 			if mctx.Err() != nil && errors.Is(mctx.Err(), context.DeadlineExceeded) {
-				return capErr("stopped: the run reached its limit of %s of active time", rn.s.r.lim.MaxActive)
+				return rn.capCheck(func(counters, Limits) error {
+					return capErr("stopped: the run reached its limit of %s of active time", rn.limits().MaxActive)
+				})
 			}
 			rn.log.Warn("agent model call failed", "err", err)
 			_ = rn.step(ctx, StepError, stepError{Code: "model_unavailable", Message: "the model could not be reached"})
@@ -647,7 +722,7 @@ func (rn *run) loop(ctx context.Context, note string) error {
 		if err := rn.step(ctx, StepThought, rn.thought(resp)); err != nil {
 			return err
 		}
-		if err := rn.st.c.afterResponse(rn.s.r.lim); err != nil {
+		if err := rn.capCheck(counters.afterResponse); err != nil {
 			return err
 		}
 		msgs = append(msgs, Message{Role: "assistant", Content: resp.Content})
@@ -872,6 +947,8 @@ type offerNote struct {
 	OfferID  string
 	Flight   string
 	PriceUSD string
+	Amount   *big.Int // base units shown to the model (nil for steps written before this field)
+	Display  string
 }
 
 type quoteNote struct {
@@ -907,25 +984,40 @@ type orderNote struct {
 }
 
 type runState struct {
-	started   bool
-	c         counters
-	reminders int
-	snapshot  map[common.Address]stepMerchant
-	offers    map[string]map[string]bool // merchant name -> offer ids
-	offerList []offerNote
-	quotes    map[string]quoteNote
-	quoteIDs  []string
-	pays      map[string]*payState
-	paid      *paidOrder
-	pending   *pendingApproval
-	orders    map[common.Hash]orderNote
+	started    bool
+	graceNoted bool
+	resumes    int
+	c          counters
+	reminders  int
+	snapshot   map[common.Address]stepMerchant
+	offers     map[string]map[string]offerNote // merchant name -> offer id -> what the model was shown
+	offerList  []offerNote
+	quotes     map[string]quoteNote
+	quoteIDs   []string
+	pays       map[string]*payState
+	paid       *paidOrder
+	pending    *pendingApproval
+	orders     map[common.Hash]orderNote
 }
 
 func newRunState() runState {
 	return runState{
-		snapshot: map[common.Address]stepMerchant{}, offers: map[string]map[string]bool{},
+		snapshot: map[common.Address]stepMerchant{}, offers: map[string]map[string]offerNote{},
 		quotes: map[string]quoteNote{}, pays: map[string]*payState{}, orders: map[common.Hash]orderNote{},
 	}
+}
+
+// unresolvedQuote returns the quote whose payment is in flight: submitted
+// but not classified from chain truth, waiting for the owner's approval, or
+// in an unknown submission state. At most one exists per run.
+func (s *runState) unresolvedQuote() string {
+	for q, p := range s.pays {
+		switch p.Status {
+		case "submitted", "needs_approval", "unknown":
+			return q
+		}
+	}
+	return ""
 }
 
 // inFlight returns a quote whose payment was submitted but not resolved.
@@ -940,12 +1032,12 @@ func (s *runState) inFlight() string {
 
 func (s *runState) addOffer(merchant string, o offerNote) {
 	if s.offers[merchant] == nil {
-		s.offers[merchant] = map[string]bool{}
+		s.offers[merchant] = map[string]offerNote{}
 	}
-	if !s.offers[merchant][o.OfferID] {
+	if _, seen := s.offers[merchant][o.OfferID]; !seen {
 		s.offerList = append(s.offerList, o)
 	}
-	s.offers[merchant][o.OfferID] = true
+	s.offers[merchant][o.OfferID] = o // the latest search shows the current price
 }
 
 func (s *runState) addQuote(id string, n quoteNote) {
@@ -1024,6 +1116,8 @@ func (s *runState) replay(st Step) {
 			}
 		case "no_finish":
 			s.reminders++
+		case "resumed":
+			s.resumes++
 		}
 	case StepThought:
 		var p stepThought
@@ -1057,7 +1151,7 @@ func (s *runState) replay(st Step) {
 			var r searchResult
 			if json.Unmarshal(p.Data, &r) == nil {
 				for _, o := range r.Offers {
-					s.addOffer(r.Merchant, offerNote{Merchant: r.Merchant, OfferID: o.OfferID, Flight: o.Carrier + " " + o.FlightNumber, PriceUSD: o.PriceUSD})
+					s.addOffer(r.Merchant, o.note(r.Merchant))
 				}
 			}
 		case ToolGetQuote:

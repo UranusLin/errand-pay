@@ -73,3 +73,18 @@ func TestBlock_rawNotSerialised(t *testing.T) {
 		t.Fatalf("raw leaked: %s", out)
 	}
 }
+
+// A call that fails on an unknown block still reports its token usage.
+func TestAnthropicModel_unknownBlockKeepsUsage(t *testing.T) {
+	reply := `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5",
+"content":[{"type":"mystery_block"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":321,"output_tokens":45}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(reply))
+	}))
+	defer srv.Close()
+	resp, err := agent.NewAnthropicModel("k", "claude-sonnet-5-5", agent.WithBaseURL(srv.URL)).Complete(context.Background(), apiReq())
+	if !errors.Is(err, agent.ErrUnsupportedBlock) || resp.InputTokens != 321 || resp.OutputTokens != 45 {
+		t.Fatalf("resp = %+v err = %v", resp, err)
+	}
+}
