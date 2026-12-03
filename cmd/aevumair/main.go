@@ -86,6 +86,9 @@ func serve(stderr io.Writer) int {
 		return fail(err)
 	}
 	defer lock.Release()
+	// The lock lives on that connection: losing it lets another instance of
+	// this merchant key start, so this one stops.
+	lockLost := lock.Monitor(5 * time.Second)
 
 	c, err := chain.Dial(sigCtx, config.Config{RPCURL: cfg.RPCURL, ChainID: cfg.ChainID, DeploymentsPath: cfg.DeploymentsPath})
 	if err != nil {
@@ -113,6 +116,15 @@ func serve(stderr io.Writer) int {
 	g.Go(func() error { return svc.RunFulfil(gctx) })
 	g.Go(func() error { return svc.RunRelease(gctx) })
 	g.Go(func() error { return svc.RunSweep(gctx) })
+	g.Go(func() error {
+		select {
+		case <-lockLost:
+			log.Error("instance lock connection lost; stopping (the merchant lock is gone)")
+			return errors.New("instance lock connection lost")
+		case <-gctx.Done():
+			return nil
+		}
+	})
 	g.Go(func() error {
 		log.Info("http listening", "addr", cfg.HTTPAddr, "address", cfg.Merchant.Hex())
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
