@@ -208,3 +208,17 @@ export function reconnectAfterEnd(p: { endStatus: string; hidden: boolean; taskS
   if (p.taskStatus === null || isTerminal(p.taskStatus)) return "stop";
   return "reconnect";
 }
+
+/**
+ * Fallback for a stream that is open but silent (a proxy that buffers or compresses
+ * text/event-stream): after 6 s without a streamed step on a live task, read
+ * GET /steps?after=<lastSeq> every 2 s until the stream delivers again. The reducer de-duplicates
+ * by seq, so polling next to a healthy stream is harmless.
+ */
+export const POLL_FALLBACK = { quietMs: 6000, everyMs: 2000 } as const;
+
+export function pollFallback(p: { live: boolean; ended: boolean; lastStepAt: number; lastPollAt: number; now: number }): boolean {
+  if (!p.live || p.ended) return false;
+  if (p.now - p.lastStepAt < POLL_FALLBACK.quietMs) return false;
+  return p.now - p.lastPollAt >= POLL_FALLBACK.everyMs;
+}

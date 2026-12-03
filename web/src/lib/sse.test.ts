@@ -242,3 +242,22 @@ describe("reconnectAfterEnd (lazy reconnect after `event: end`)", () => {
     expect(reconnectAfterEnd(input, terminal)).toBe(want);
   });
 });
+
+describe("pollFallback (a buffering proxy must never freeze the timeline)", () => {
+  const base = { live: true, ended: false, lastStepAt: 0, lastPollAt: 0 };
+  it("polls /steps only after 6 s without a streamed step, then every 2 s", async () => {
+    const { pollFallback, POLL_FALLBACK } = await import("./sse");
+    expect(POLL_FALLBACK).toEqual({ quietMs: 6000, everyMs: 2000 });
+    expect(pollFallback({ ...base, now: 5999 })).toBe(false);
+    expect(pollFallback({ ...base, now: 6000 })).toBe(true);
+    expect(pollFallback({ ...base, lastPollAt: 6000, now: 7999 })).toBe(false);
+    expect(pollFallback({ ...base, lastPollAt: 6000, now: 8000 })).toBe(true);
+    // The stream delivered again: quiet.
+    expect(pollFallback({ ...base, lastStepAt: 7000, lastPollAt: 6000, now: 9000 })).toBe(false);
+  });
+  it("never for a run that is over or not streamed", async () => {
+    const { pollFallback } = await import("./sse");
+    expect(pollFallback({ ...base, live: false, now: 60_000 })).toBe(false);
+    expect(pollFallback({ ...base, ended: true, now: 60_000 })).toBe(false);
+  });
+});

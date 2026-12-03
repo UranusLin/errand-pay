@@ -7,7 +7,7 @@ import { isTerminal, parseTask, parseTaskList, type AgentTask } from "./agent";
 import { parseApprovals } from "./approvals";
 import { createLimiter, merchantViewOfError, parseMerchantOrder, parseOrders, type MerchantView, type Order } from "./orders";
 import { markSignedOut, probeSession } from "./session";
-import { createStepStream, reconnectAfterEnd, type EventSourceCtor, type StreamState } from "./sse";
+import { POLL_FALLBACK, createStepStream, pollFallback, reconnectAfterEnd, type EventSourceCtor, type StreamState } from "./sse";
 import { initialTimeline, parseStep, timelineReducer, type RawStep } from "./timeline";
 
 export const AGENT_TASKS_KEY = ["agent-tasks"] as const;
@@ -191,6 +191,36 @@ export function useTaskSteps(id: string, live: boolean, enabled = true, EventSou
   useEffect(() => {
     lastSeq.current = state.lastSeq;
   }, [state.lastSeq]);
+  // When the stream last delivered a step (or was started): see pollFallback.
+  const lastStepAt = useRef(0);
+  const ended = state.ended !== null;
+
+  // A stream that is open but silent for 6 s on a live task (a buffering proxy): read /steps
+  // every 2 s until the stream delivers again.
+  useEffect(() => {
+    if (!enabled || !live || ended) return;
+    const ctrl = new AbortController();
+    let lastPollAt = 0;
+    let busy = false;
+    const t = setInterval(() => {
+      const now = Date.now();
+      if (busy || !pollFallback({ live, ended, lastStepAt: lastStepAt.current, lastPollAt, now })) return;
+      lastPollAt = now;
+      busy = true;
+      loadSteps(id, lastSeq.current, ctrl.signal)
+        .then(({ items }) => {
+          if (!ctrl.signal.aborted && items.length) dispatch({ type: "steps", items });
+        })
+        .catch(() => {})
+        .finally(() => {
+          busy = false;
+        });
+    }, POLL_FALLBACK.everyMs / 2);
+    return () => {
+      ctrl.abort();
+      clearInterval(t);
+    };
+  }, [id, live, enabled, ended]);
 
   useEffect(() => {
     // Nothing to read for a draft or a task that was never signed.
@@ -212,13 +242,17 @@ export function useTaskSteps(id: string, live: boolean, enabled = true, EventSou
           setStatus("closed");
           return;
         }
+        lastStepAt.current = Date.now();
         const ES = EventSourceImpl ?? (typeof EventSource === "undefined" ? null : (EventSource as unknown as EventSourceCtor));
         if (!ES) return setStatus("closed");
         stream = createStepStream({
           url: (a) => `/api/v1/agent/tasks/${encodeURIComponent(id)}/stream?after=${a}`,
           after,
           EventSource: ES,
-          onStep: (s) => dispatch({ type: "steps", items: [s] }),
+          onStep: (s) => {
+            lastStepAt.current = Date.now();
+            dispatch({ type: "steps", items: [s] });
+          },
           onState: setStatus,
           probe: () => probeSession(),
           onSignedOut: () => markSignedOut(qc),

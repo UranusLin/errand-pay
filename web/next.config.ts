@@ -29,6 +29,10 @@ if (process.env.NODE_ENV === "production") {
 const nextConfig: NextConfig = {
   // Nonce-based CSP needs every page rendered per request, so no static shells / PPR.
   poweredByHeader: false,
+  // No gzip from `next start`: its compression buffers proxied text/event-stream responses (the
+  // agent's live step stream through the /api rewrite arrived as 0 bytes for seconds). The
+  // dashboard is deployed behind a proxy/CDN that compresses static assets and pages anyway.
+  compress: false,
   // The e2e stack builds into its own directory so it never clobbers a developer's .next.
   distDir: process.env.ERRAND_WEB_DIST ?? ".next",
   reactStrictMode: true,

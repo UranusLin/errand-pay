@@ -86,6 +86,41 @@ test("connect → sign in → create vault → rules → payee → reload, witho
   const vaultAddress = (await page.getByTestId("fund-address").textContent())!.trim() as Hex;
   expect(vaultAddress).toMatch(/^0x[0-9a-fA-F]{40}$/);
 
+  // SSE through the production /api rewrite: not gzip-compressed, not buffered (the first event
+  // arrives within 3 s; a compressed proxied stream delivered 0 bytes for seconds).
+  const sse = await page.evaluate(async () => {
+    const ctrl = new AbortController();
+    const t0 = performance.now();
+    const res = await fetch("/api/v1/stream?after=0:0", { signal: ctrl.signal, headers: { "Accept-Encoding": "gzip" } });
+    const reader = res.body!.getReader();
+    const dec = new TextDecoder();
+    let text = "";
+    let firstEventMs = -1;
+    const deadline = t0 + 3000;
+    while (performance.now() < deadline && firstEventMs < 0) {
+      const chunk = await Promise.race([reader.read(), new Promise<null>((r) => setTimeout(() => r(null), Math.max(1, deadline - performance.now())))]);
+      if (!chunk || chunk.done) break;
+      text += dec.decode(chunk.value, { stream: true });
+      if (/\nevent: /.test(`\n${text}`)) firstEventMs = Math.round(performance.now() - t0);
+    }
+    ctrl.abort();
+    return {
+      status: res.status,
+      contentType: res.headers.get("content-type"),
+      contentEncoding: res.headers.get("content-encoding"),
+      cacheControl: res.headers.get("cache-control"),
+      firstEventMs,
+      head: text.slice(0, 160),
+    };
+  });
+  console.log(`[sse-proof] ${JSON.stringify(sse)}`);
+  expect(sse.status).toBe(200);
+  expect(sse.contentType).toMatch(/^text\/event-stream/);
+  expect(sse.contentEncoding).toBeNull();
+  expect(sse.cacheControl).toContain("no-transform");
+  expect(sse.firstEventMs).toBeGreaterThanOrEqual(0);
+  expect(sse.firstEventMs).toBeLessThan(3000);
+
   // Known-merchants endpoint is not there with the agent disabled → strip hidden silently
   await expect(page.getByTestId("known-merchants")).toHaveCount(0);
 
