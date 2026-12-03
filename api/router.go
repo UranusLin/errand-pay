@@ -13,6 +13,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -79,6 +80,17 @@ type Deps struct {
 	Now            func() time.Time // default time.Now
 	// HeartbeatInterval is the SSE comment interval (default 15s).
 	HeartbeatInterval time.Duration
+	// Agent serves /v1/agent/*. nil = disabled: those routes answer 503
+	// agent-unavailable and everything else works unchanged.
+	Agent Agent
+	// AgentMissing names (never values) of the configuration the agent lacks;
+	// used only in the 503 detail.
+	AgentMissing []string
+	// AgentPollInterval is how often an agent stream polls the store (default 1s).
+	AgentPollInterval time.Duration
+	// HTTPClient is used to reach merchants for the order proxy (default: a
+	// plain client; redirects are never followed and calls time out in 5s).
+	HTTPClient *http.Client
 }
 
 // Server holds the handler state.
@@ -102,6 +114,15 @@ type Server struct {
 	prepLim     *limiter // prepare
 	maxVaults   uint64
 	maxRelays   uint64
+
+	agent        Agent
+	agentMissing []string
+	agentPoll    time.Duration
+	orderClient  *http.Client
+	agentLim     *limiter // owner POSTs of the agent API
+	agentReadLim *limiter // merchants and orders
+	streamMu     sync.Mutex
+	streams      map[string]int // open agent streams per owner
 }
 
 // New validates d and builds the HTTP handler.
@@ -121,6 +142,14 @@ func New(d Deps) (http.Handler, error) {
 		relayerAddr: d.RelayerAddress, vaults: d.Vaults, store: d.Store, chain: d.Chain, events: d.Events,
 		log: d.Logger, now: d.Now, heartbeat: d.HeartbeatInterval,
 	}
+	s.agent, s.agentMissing, s.agentPoll, s.orderClient = d.Agent, d.AgentMissing, d.AgentPollInterval, d.HTTPClient
+	s.streams = map[string]int{}
+	if s.agentPoll <= 0 {
+		s.agentPoll = defaultAgentPoll
+	}
+	if s.orderClient == nil {
+		s.orderClient = &http.Client{}
+	}
 	if s.log == nil {
 		s.log = slog.Default()
 	}
@@ -134,6 +163,8 @@ func New(d Deps) (http.Handler, error) {
 	s.taskLim = newLimiter(sessionOpsPerMinute, s.now)
 	s.ownerLim = newLimiter(ownerRelaysPerMinute, s.now)
 	s.prepLim = newLimiter(ownerPreparesPerMinute, s.now)
+	s.agentLim = newLimiter(agentRequestsPerMinute, s.now)
+	s.agentReadLim = newLimiter(agentReadsPerMinute, s.now)
 	s.maxVaults, s.maxRelays = d.Config.MaxVaultsPerDay, d.Config.MaxRelaysPerDay
 	if s.maxVaults == 0 {
 		s.maxVaults = defaultMaxVaultsPerDay
@@ -176,6 +207,21 @@ func (s *Server) routes() http.Handler {
 			r.Get("/payees", s.handlePayees)
 			r.Get("/events", s.handleEvents)
 			r.Get("/stream", s.handleStream)
+			r.Route("/agent", func(r chi.Router) {
+				r.Use(s.agentAvailable)
+				r.Get("/tasks", s.handleAgentTasks)
+				r.Get("/tasks/{id}", s.handleAgentTask)
+				r.Get("/tasks/{id}/steps", s.handleAgentSteps)
+				r.Get("/tasks/{id}/stream", s.handleAgentStream)
+				r.With(s.ownerLimit(s.agentReadLim)).Get("/merchants", s.handleAgentMerchants)
+				r.With(s.ownerLimit(s.agentReadLim)).Get("/orders/{orderKey}", s.handleAgentOrder)
+				r.Group(func(r chi.Router) {
+					r.Use(s.sameOrigin, s.ipLimit, s.ownerLimit(s.agentLim))
+					r.Post("/tasks", s.handleAgentDraft)
+					r.Post("/tasks/{id}/confirm", s.handleAgentConfirm)
+					r.Post("/tasks/{id}/cancel", s.handleAgentCancel)
+				})
+			})
 			r.Group(func(r chi.Router) {
 				r.Use(s.sameOrigin)
 				r.Post("/auth/logout", s.handleLogout)

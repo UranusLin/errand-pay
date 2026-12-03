@@ -36,6 +36,8 @@ type Problem struct {
 	Reason    string `json:"reason,omitempty"`
 	TxID      string `json:"txId,omitempty"`
 	RequestID string `json:"requestId,omitempty"`
+	// Fields lists invalid input fields (validation-failed problems only).
+	Fields []FieldProblem `json:"fields,omitempty"`
 }
 
 type ctxKey int
