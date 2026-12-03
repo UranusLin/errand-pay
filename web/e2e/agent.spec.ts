@@ -168,6 +168,8 @@ async function installFixtures(page: Page, fx: FixtureState) {
   const id = FX.taskUuid as string;
 
   await page.route("**/api/v1/agent/merchants", (r) => json(r, FX.merchants));
+  // The vault's indexed payee list (also the session probe): Aevum Air allowed, ShadyFly not.
+  await page.route("**/api/v1/payees", (r) => json(r, { items: [{ payee: FX.merchants.items[0].merchant, allowed: true }] }));
   await page.route(/\/api\/v1\/agent\/tasks(\?.*)?$/, (r) => {
     if (r.request().method() === "POST") return json(r, FX.draft);
     if (fx.noTasks) return json(r, { items: [] });
@@ -309,6 +311,9 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await expect(summary).toContainText("0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65");
   await expect(summary).toContainText("0x90F79bf6EB2c4f870365E785982E1f101E93b906");
   await expect(summary).toContainText("This sends nothing from your wallet.");
+  await expect(summary).toContainText("Demo: this task names a merchant your vault does not allow. Nothing can be paid to it.");
+  await expect(summary).toContainText('labelled "ShadyFly" by the directory; NOT on your allowlist: your vault will block payments to it');
+  await expect(summary).toContainText('labelled "Aevum Air" by the directory; on your allowlist');
   await shoot(page, "task-new-summary");
   wallet.signDelayMs = 0;
 

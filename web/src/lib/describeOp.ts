@@ -19,6 +19,11 @@ export interface DescribeContext {
   /** The vault address could not be checked against the factory (RPC unreachable). */
   vaultUnverified?: boolean;
   /**
+   * createTask: each merchant's state on the vault's payee allowlist, from the client's own read
+   * of the indexed payees (lower-case address → allowed). Shown on each merchant line.
+   */
+  allowlist?: Record<string, boolean>;
+  /**
    * For id-only ops (approve, reject, confirmOrder, disputeOrder, closeTask, revokeTask,
    * requestCloseChannel): what the dashboard's INDEXED record says the id refers to. Shown under
    * a separate heading; it is not part of the signature.
@@ -106,15 +111,26 @@ function body(d: DecodedOp, ctx: DescribeContext): { headline: string; lines: Su
       };
     case "createTask": {
       const budget = ctx.usdBudget ? `${groupUsd(ctx.usdBudget)} (= ${formatUnits(d.budget, { group: true })} tUSD8)` : formatToken(d.budget);
+      const allow = (m: string): boolean | undefined => (ctx.allowlist && Object.hasOwn(ctx.allowlist, m.toLowerCase()) ? ctx.allowlist[m.toLowerCase()] : undefined);
       const merchants: SummaryLine[] =
         d.merchants.length === 0
           ? [{ label: "Merchants", value: "any allowed payee", kind: "text" }]
-          : d.merchants.map((m, i) => addr(d.merchants.length === 1 ? "Merchant" : `Merchant ${i + 1}`, m, ctx));
+          : d.merchants.map((m, i) => {
+              const line = addr(d.merchants.length === 1 ? "Merchant" : `Merchant ${i + 1}`, m, ctx);
+              const a = allow(m);
+              if (a === undefined) return line;
+              const state = a ? "on your allowlist" : "NOT on your allowlist: your vault will block payments to it";
+              return { ...line, note: line.note ? `${line.note}; ${state}` : state };
+            });
+      const offList = d.merchants.some((m) => allow(m) === false);
       const left = ctx.now !== undefined ? Number(d.expiry) - Math.floor(ctx.now) : null;
       const inMin = left === null ? "" : left <= 0 ? " (already passed)" : ` (in ${Math.max(1, Math.round(left / 60))} min)`;
       return {
         headline: `You are authorising up to ${budget} for this task.`,
         lines: [
+          ...(offList
+            ? [{ label: "Demo", value: "this task names a merchant your vault does not allow. Nothing can be paid to it.", kind: "text" as const }]
+            : []),
           amount("Budget", d.budget, ctx.usdBudget ? `${groupUsd(ctx.usdBudget)} at demo rate ${ctx.rate}` : undefined),
           amount("Max per purchase", d.maxPerPurchase, ctx.usdMaxPerPurchase ? `${groupUsd(ctx.usdMaxPerPurchase)}` : undefined),
           { label: "Task expires", value: `${utc(d.expiry)}${inMin}`, kind: "time" },

@@ -24,7 +24,7 @@ import {
 import { AGENT_TASKS_KEY, isAgentUnavailable } from "@/lib/agentQueries";
 import { ApiError, apiFetch, problemKind } from "@/lib/api";
 import { formatDual, usdToBase } from "@/lib/amount";
-import { useVault } from "@/lib/queries";
+import { usePayees, useVault } from "@/lib/queries";
 import { useOwnerOp } from "@/lib/useOwnerOp";
 
 const REFRESH = [AGENT_TASKS_KEY] as const;
@@ -40,6 +40,7 @@ export function NewTaskView() {
   const router = useRouter();
   const qc = useQueryClient();
   const vault = useVault();
+  const payees = usePayees();
   const [phase, setPhase] = useState<Phase>({ kind: "compose" });
   const [draftError, setDraftError] = useState<unknown>(null);
   const [promptError, setPromptError] = useState<string | null>(null);
@@ -47,7 +48,12 @@ export function NewTaskView() {
   const [showAll, setShowAll] = useState(false);
   const op = useOwnerOp(REFRESH);
 
-  const draft = phase.kind === "draft" ? phase.draft : null;
+  const draftRaw = phase.kind === "draft" ? phase.draft : null;
+  // The allowlist shown and signed comes from the client's own read of the indexed payees, not
+  // from the draft's flag; where they disagree the indexed value wins, with a warning.
+  const onChain = payees.data ? new Map(payees.data.map((p) => [p.payee.toLowerCase(), p.allowed])) : null;
+  const disagreements = draftRaw && onChain ? draftRaw.merchants.filter((m) => (onChain.get(m.merchant.toLowerCase()) ?? false) !== m.allowlisted) : [];
+  const draft = draftRaw && onChain ? { ...draftRaw, merchants: draftRaw.merchants.map((m) => ({ ...m, allowlisted: onChain.get(m.merchant.toLowerCase()) ?? false })) } : draftRaw;
   const rate = draft ? demoRateOf(draft.merchants) : null;
   const st = op.state.state;
   const locked = op.busy || st === "indexed" || st === "mined-not-indexed";
@@ -88,8 +94,11 @@ export function NewTaskView() {
     const errors = validateForm(values, draft.merchants, today(), rate);
     if (Object.keys(errors).length) return;
     const input = toConfirmInput(values);
+    if (!onChain) return;
     const names = Object.fromEntries(draft.merchants.map((m) => [m.merchant.toLowerCase(), m.name]));
+    const allowlist = Object.fromEntries(input.merchants.map((m) => [m.toLowerCase(), onChain.get(m.toLowerCase()) ?? false]));
     await op.run({
+      allowlist,
       op: "createTask",
       prepare: confirmAndPrepare(phase.id, input, rate),
       // Replaced by the injected prepare with GET /tasks/{taskId} once the task id is known.
@@ -186,10 +195,16 @@ export function NewTaskView() {
           ) : null}
 
           <div className="rounded-md border border-rule bg-sheet p-4 sm:p-6">
+            {disagreements.length ? (
+              <p className="mb-5 rounded-md border border-pending/40 bg-pending-soft px-4 py-3 text-sm text-ink" data-testid="allowlist-disagree">
+                Your vault&apos;s payee list differs from what the agent was told for {disagreements.map((m) => m.name).join(", ")}. Showing your
+                vault&apos;s list.
+              </p>
+            ) : null}
             <IntentForm draft={draft!} values={values!} onChange={setValues} rate={rate} serverErrors={serverErrors} showAll={showAll} locked={locked} />
             <div className="mt-6 border-t border-rule pt-5">
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-                <Button variant="primary" busy={op.busy} onClick={() => void confirm()} disabled={vault.data === null || locked || !rate} data-testid="confirm-task" className="min-h-11">
+                <Button variant="primary" busy={op.busy} onClick={() => void confirm()} disabled={vault.data === null || locked || !rate || !onChain} data-testid="confirm-task" className="min-h-11">
                   Review and sign
                 </Button>
                 <p className="text-sm text-ink-2">

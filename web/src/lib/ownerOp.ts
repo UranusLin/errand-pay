@@ -272,6 +272,8 @@ export interface OwnerOpRequest {
   names?: Record<string, string>;
   /** Id-only ops: what the dashboard's indexed record says the id refers to (not signed). */
   subject?: { lines: SummaryLine[] };
+  /** createTask: the vault's payee allowlist as read by the client (lower-case address → allowed). */
+  allowlist?: Record<string, boolean>;
 }
 
 const IDLE: OwnerOpState = { state: "idle" };
@@ -326,6 +328,7 @@ export async function runOwnerOp(req: OwnerOpRequest, deps: OwnerOpDeps): Promis
       ...req.display,
       names: req.names,
       subject: req.subject,
+      allowlist: req.allowlist,
       deadline,
       now: nowS,
       vaultUnverified: vaultCheck === "unverified",

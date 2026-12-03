@@ -97,6 +97,22 @@ describe("describeOp", () => {
     ]);
   });
 
+  it("createTask states each merchant's allowlist state and leads with a demo line when one is off-list", () => {
+    const s = describeOp(task, {
+      ...ctx,
+      usdBudget: "268.00",
+      rate: "0.01",
+      names: { [A.toLowerCase()]: "Aevum Air", [B.toLowerCase()]: "ShadyFly" },
+      allowlist: { [A.toLowerCase()]: true, [B.toLowerCase()]: false },
+    });
+    expect(s.lines[0]).toEqual({ label: "Demo", value: "this task names a merchant your vault does not allow. Nothing can be paid to it.", kind: "text" });
+    expect(s.lines.find((l) => l.label === "Merchant 1")!.note).toBe('labelled "Aevum Air" by the directory; on your allowlist');
+    expect(s.lines.find((l) => l.label === "Merchant 2")!.note).toBe('labelled "ShadyFly" by the directory; NOT on your allowlist: your vault will block payments to it');
+    expect(s.text).toContain("Demo: this task names a merchant your vault does not allow. Nothing can be paid to it.");
+    const allOn = describeOp(task, { allowlist: { [A.toLowerCase()]: true, [B.toLowerCase()]: true } });
+    expect(allOn.lines.some((l) => l.label === "Demo")).toBe(false);
+  });
+
   it("createTask without USD context shows tUSD8 only; no merchants means any allowed payee", () => {
     const s = describeOp({ ...task, merchants: [] } as DecodedOp);
     expect(s.headline).toBe("You are authorising up to 2.68 tUSD8 for this task.");
