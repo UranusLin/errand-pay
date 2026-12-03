@@ -5,7 +5,10 @@
  *   Last-Event-ID on its first connect, and we replace its own retry with ours);
  * - on `error` closes the native EventSource at once (its built-in auto-retry would race ours
  *   and use up the per-owner stream cap) and reconnects with exponential backoff 1 s → 15 s
- *   plus up to 20 % jitter; a successful open resets the backoff;
+ *   plus up to 20 % jitter; the backoff resets only when an event arrives (a server that opens
+ *   and drops at once still backs off); no reconnect while the page is hidden;
+ * - reports "retrying" only after 3 consecutive failed attempts AND ≥ 10 s without data
+ *   (a routine reconnect stays silent);
  * - EventSource cannot see HTTP status codes, so a 401 is detected as a connection that fails
  *   before opening, followed by a session probe that says signed-out → onSignedOut, stop;
  * - de-duplicates by seq (only steps above the last seen are forwarded);
@@ -41,6 +44,23 @@ export interface StepStreamOptions {
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (h: unknown) => void;
   random?: () => number;
+  /** Unix ms (for "≥ 10 s without data"). */
+  now?: () => number;
+  /** Page visibility (defaults to document.hidden / visibilitychange). */
+  isHidden?: () => boolean;
+  onVisible?: (fn: () => void) => () => void;
+}
+
+export const RETRY_NOTICE = { failures: 3, quietMs: 10_000 } as const;
+
+const docHidden = () => typeof document !== "undefined" && document.hidden;
+function docOnVisible(fn: () => void): () => void {
+  if (typeof document === "undefined") return () => {};
+  const h = () => {
+    if (!document.hidden) fn();
+  };
+  document.addEventListener("visibilitychange", h);
+  return () => document.removeEventListener("visibilitychange", h);
 }
 
 export function backoffDelay(failures: number, random: () => number): number {
@@ -52,6 +72,11 @@ export function createStepStream(o: StepStreamOptions) {
   const setTimer = o.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
   const clearTimer = o.clearTimer ?? ((h) => clearTimeout(h as ReturnType<typeof setTimeout>));
   const random = o.random ?? Math.random;
+  const now = o.now ?? (() => Date.now());
+  const isHidden = o.isHidden ?? docHidden;
+  const onVisible = o.onVisible ?? docOnVisible;
+  let lastDataAt = now();
+  let unwatch: (() => void) | null = null;
   let last = o.after;
   let es: EventSourceLike | null = null;
   let timer: unknown = null;
@@ -63,19 +88,40 @@ export function createStepStream(o: StepStreamOptions) {
 
   const stop = () => {
     stopped = true;
+    unwatch?.();
+    unwatch = null;
     es?.close();
     es = null;
     if (timer !== null) clearTimer(timer);
     timer = null;
   };
 
+  const gotData = () => {
+    failures = 0;
+    lastDataAt = now();
+  };
+
+  const reconnect = () => {
+    if (stopped) return;
+    if (isHidden()) {
+      // Hidden tab: wait until it is visible again (no reconnect loop in the background).
+      unwatch = onVisible(() => {
+        unwatch?.();
+        unwatch = null;
+        if (!stopped) connect();
+      });
+      return;
+    }
+    connect();
+  };
+
   const retry = () => {
     failures++;
-    // One quick reconnect after a normal close is routine; say "retrying" only when it repeats.
-    state(failures >= 2 ? "retrying" : "connecting");
+    const loud = failures >= RETRY_NOTICE.failures && now() - lastDataAt >= RETRY_NOTICE.quietMs;
+    state(loud ? "retrying" : "connecting");
     timer = setTimer(() => {
       timer = null;
-      if (!stopped) connect();
+      reconnect();
     }, backoffDelay(failures, random));
   };
 
@@ -87,7 +133,6 @@ export function createStepStream(o: StepStreamOptions) {
     src.addEventListener("open", () => {
       if (es !== src) return;
       opened = true;
-      failures = 0;
       state("open");
     });
     const onData = (ev: { data?: unknown }) => {
@@ -98,6 +143,7 @@ export function createStepStream(o: StepStreamOptions) {
       } catch {
         return;
       }
+      gotData(); // any event (even a duplicate) proves the stream delivers
       const step = parseStep(v);
       if (!step || step.seq <= last) return;
       last = step.seq;
@@ -106,6 +152,7 @@ export function createStepStream(o: StepStreamOptions) {
     for (const k of STEP_KINDS) src.addEventListener(k, onData);
     src.addEventListener("end", (ev) => {
       if (es !== src) return;
+      gotData();
       let status = "";
       try {
         const v = typeof ev.data === "string" ? (JSON.parse(ev.data) as { status?: unknown }) : null;

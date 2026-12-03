@@ -31,8 +31,11 @@ class FakeES implements EventSourceLike {
 
 const step = (seq: number, kind = "thought"): RawStep => ({ seq, kind, payload: { text: `t${seq}` }, createdAt: "" });
 
-function harness(probe: () => Promise<"signed-in" | "signed-out"> = async () => "signed-in") {
+function harness(probe: () => Promise<"signed-in" | "signed-out"> = async () => "signed-in", env: { hidden?: boolean; clock?: { t: number } } = {}) {
   FakeES.all = [];
+  const visibleFns: (() => void)[] = [];
+  const page = { hidden: env.hidden ?? false };
+  const clock = env.clock ?? { t: 0 };
   const timers: { fn: () => void; ms: number }[] = [];
   const delays: number[] = [];
   const got: number[] = [];
@@ -55,9 +58,19 @@ function harness(probe: () => Promise<"signed-in" | "signed-out"> = async () => 
     },
     clearTimer: () => {},
     random: () => 0,
+    now: () => clock.t,
+    isHidden: () => page.hidden,
+    onVisible: (fn) => {
+      visibleFns.push(fn);
+      return () => visibleFns.splice(visibleFns.indexOf(fn), 1);
+    },
   });
   const fire = () => timers.shift()!.fn();
-  return { s, timers, delays, got, ends, states, onSignedOut, fire };
+  const show = () => {
+    page.hidden = false;
+    for (const fn of visibleFns.slice()) fn();
+  };
+  return { s, timers, delays, got, ends, states, onSignedOut, fire, page, show, clock };
 }
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
@@ -95,7 +108,7 @@ describe("step stream", () => {
     expect(h.got).toEqual([7]);
   });
 
-  it("backoff doubles from 1 s to a 15 s cap, with ≤ 20 % jitter, and resets after a successful open", async () => {
+  it("backoff doubles from 1 s to a 15 s cap, with ≤ 20 % jitter, and resets only when an event arrives", async () => {
     expect([1, 2, 3, 4, 5, 6, 9].map((n) => backoffDelay(n, () => 0))).toEqual([1000, 2000, 4000, 8000, 15000, 15000, 15000]);
     expect(backoffDelay(1, () => 1)).toBe(1200);
     expect(backoffDelay(5, () => 1)).toBe(BACKOFF.max);
@@ -111,9 +124,65 @@ describe("step stream", () => {
     await flush();
     expect(h.delays).toEqual([1000, 2000, 4000]);
     h.fire();
-    FakeES.all[3]!.open(); // success resets
+    FakeES.all[3]!.open();
+    FakeES.all[3]!.emit("thought", step(9)); // data resets
     FakeES.all[3]!.fail();
     expect(h.delays.at(-1)).toBe(1000);
+  });
+
+  it("a server that opens and drops at once still backs off (open alone does not reset)", () => {
+    const h = harness();
+    for (let i = 0; i < 4; i++) {
+      FakeES.all[i]!.open();
+      FakeES.all[i]!.fail();
+      h.fire();
+    }
+    expect(h.delays).toEqual([1000, 2000, 4000, 8000]);
+  });
+
+  it("a duplicate event (nothing new) still counts as data for the backoff", () => {
+    const h = harness();
+    FakeES.all[0]!.open();
+    FakeES.all[0]!.fail();
+    h.fire();
+    FakeES.all[1]!.open();
+    FakeES.all[1]!.emit("thought", step(2)); // older than the resume point: ignored, but proves delivery
+    FakeES.all[1]!.fail();
+    expect(h.delays).toEqual([1000, 1000]);
+    expect(h.got).toEqual([]);
+  });
+
+  it("does not reconnect while the page is hidden; reconnects when it is visible again", () => {
+    const h = harness(undefined, { hidden: false });
+    FakeES.all[0]!.open();
+    h.page.hidden = true;
+    FakeES.all[0]!.fail();
+    h.fire();
+    expect(FakeES.all).toHaveLength(1);
+    h.show();
+    expect(FakeES.all).toHaveLength(2);
+    expect(FakeES.all[1]!.url).toContain("after=3");
+  });
+
+  it("reports 'retrying' only after 3 failed attempts and ≥ 10 s without data", () => {
+    const clock = { t: 0 };
+    const h = harness(undefined, { clock });
+    const loud = () => h.states.filter((x) => x === "retrying").length;
+    FakeES.all[0]!.open();
+    FakeES.all[0]!.fail(); // 1
+    h.fire();
+    FakeES.all[1]!.open();
+    FakeES.all[1]!.fail(); // 2
+    h.fire();
+    FakeES.all[2]!.open();
+    clock.t = 5000;
+    FakeES.all[2]!.fail(); // 3, but only 5 s quiet
+    expect(loud()).toBe(0);
+    h.fire();
+    FakeES.all[3]!.open();
+    clock.t = 12_000;
+    FakeES.all[3]!.fail(); // 4, 12 s quiet
+    expect(loud()).toBe(1);
   });
 
   it("a connect that fails before opening probes the session; signed-out stops and reports", async () => {

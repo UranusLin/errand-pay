@@ -31,6 +31,8 @@ export interface RawStep {
 
 export interface TimelineState {
   steps: RawStep[];
+  /** Seqs already held: checked without rebuilding; copied only when new steps arrive. */
+  seen: ReadonlySet<number>;
   /** Highest seq seen (resume point for ?after=). */
   lastSeq: number;
   /** Status from `event: end`, when the stream said the run is over. */
@@ -39,7 +41,7 @@ export interface TimelineState {
 
 export type TimelineAction = { type: "steps"; items: RawStep[] } | { type: "end"; status: string } | { type: "reset" };
 
-export const initialTimeline: TimelineState = { steps: [], lastSeq: 0, ended: null };
+export const initialTimeline: TimelineState = { steps: [], seen: new Set(), lastSeq: 0, ended: null };
 
 const MAX_SEQ = 2 ** 31 - 1;
 
@@ -59,17 +61,20 @@ export function timelineReducer(s: TimelineState, a: TimelineAction): TimelineSt
     case "end":
       return { ...s, ended: a.status };
     case "steps": {
-      const seen = new Set(s.steps.map((x) => x.seq));
+      // The first copy of a seq wins (a later "duplicate" with other content is ignored).
+      let seen: Set<number> | null = null;
       const fresh: RawStep[] = [];
       for (const x of a.items) {
-        if (seen.has(x.seq)) continue;
+        if (s.seen.has(x.seq) || seen?.has(x.seq)) continue;
+        seen ??= new Set(s.seen); // reducers stay pure (StrictMode runs them twice): copy, never mutate
         seen.add(x.seq);
         fresh.push(x);
       }
-      if (fresh.length === 0) return s;
+      if (!seen) return s;
+      const inOrder = fresh.every((x, i) => x.seq > (i ? fresh[i - 1]!.seq : s.lastSeq));
       const merged = [...s.steps, ...fresh];
-      merged.sort((x, y) => x.seq - y.seq);
-      return { ...s, steps: merged, lastSeq: Math.max(s.lastSeq, merged[merged.length - 1]!.seq) };
+      if (!inOrder) merged.sort((x, y) => x.seq - y.seq);
+      return { ...s, steps: merged, seen, lastSeq: merged[merged.length - 1]!.seq };
     }
   }
 }

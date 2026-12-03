@@ -236,7 +236,11 @@ async function installFixtures(page: Page, fx: FixtureState) {
   await page.route(new RegExp(`/api/v1/agent/tasks/${id}/stream`), (r) => {
     const after = Number(new URL(r.request().url()).searchParams.get("after") ?? 0);
     const end = fx.scene === "succeeded" ? "succeeded" : null;
-    return r.fulfill({ status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-cache" }, body: sse(visible().filter((s) => s.seq > after), end) });
+    // Each response closes (route.fulfill cannot hold a stream open). When nothing is new, the
+    // last step is sent again: a duplicate the client ignores, but an event, like a live stream's.
+    const fresh = visible().filter((s) => s.seq > after);
+    const events = fresh.length ? fresh : visible().slice(-1);
+    return r.fulfill({ status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-cache" }, body: sse(events, end) });
   });
   await page.route(/\/api\/v1\/agent\/orders\/0x[0-9a-fA-F]{64}$/, (r) => {
     const key = r.request().url().split("/").pop()!.toLowerCase();
@@ -366,6 +370,7 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await expect(ask.getByRole("button", { name: "Approve" })).toBeEnabled({ timeout: 20_000 });
   await expect(page.getByTestId("approval-banner")).toContainText("The agent is waiting for you.");
   await shoot(page, "task-console-approval", { fullPage: false, focus: ask });
+  await expect(page.getByTestId("reconnecting")).toHaveCount(0);
 
   // The Approvals page (the "approve on your phone" moment) shows the same request.
   await page.goto("/approvals");
@@ -422,6 +427,9 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await expect(target).toContainText("QX7K2M");
   await page.goto(`/tasks/${FX.taskUuid}`);
   await expect(page.getByTestId("booking-reference")).toHaveText("QX7K2M");
+
+  // A healthy run never shows the reconnect note.
+  await expect(page.getByTestId("reconnecting")).toHaveCount(0);
 
   // Tasks list with the new task.
   await page.goto("/tasks");

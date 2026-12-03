@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ListError, PrimaryLink, TaskStatusPill } from "@/components/agent/bits";
 import { StepTimeline } from "@/components/agent/StepTimeline";
@@ -29,19 +29,13 @@ import { buildTimeline, finalPaymentRef, pendingApprovals } from "@/lib/timeline
 import { STARTING_WINDOW_MS, signedTasks } from "@/lib/signedTasks";
 import { useOwnerOp } from "@/lib/useOwnerOp";
 
-/** Shown only when the stream has been down for a while (a short reconnect is silent). */
+/** The stream client reports "retrying" only after 3 failed attempts and ≥ 10 s without data. */
 function ReconnectNotice({ status }: { status: string }) {
-  const down = status === "retrying" || status === "connecting";
-  return down ? <DelayedReconnect /> : null;
-}
-
-function DelayedReconnect() {
-  const [show, setShow] = useState(false);
-  useEffect(() => {
-    const t = setTimeout(() => setShow(true), 6000);
-    return () => clearTimeout(t);
-  }, []);
-  return show ? <p className="mt-3 text-xs text-ink-2">Reconnecting to the live stream…</p> : null;
+  return status === "retrying" ? (
+    <p className="mt-3 text-xs text-ink-2" data-testid="reconnecting">
+      Reconnecting to the live stream…
+    </p>
+  ) : null;
 }
 
 function ConsoleSkeleton() {
