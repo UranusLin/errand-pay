@@ -123,10 +123,15 @@ func (s *Server) handleApprovals(w http.ResponseWriter, r *http.Request) {
 		if want != "" && name != want {
 			continue
 		}
-		out = append(out, approvalView{
+		av := approvalView{
 			ID: a.ID, TaskID: a.TaskID.Hex(), OrderID: a.OrderID.Hex(), Merchant: a.Merchant.Hex(),
 			Amount: dec(a.Amount), Status: name,
-		})
+		}
+		if a.CreatedAt > 0 {
+			created, expires := a.CreatedAt, a.CreatedAt+approvalTTLSeconds
+			av.CreatedAt, av.ExpiresAt = &created, &expires
+		}
+		out = append(out, av)
 	}
 	writeJSON(w, http.StatusOK, items(out))
 }
@@ -149,6 +154,14 @@ func (s *Server) handleOrders(w http.ResponseWriter, r *http.Request) {
 		}
 		if o.ProofHash != nil {
 			ov.ProofHash = hashPtr(*o.ProofHash)
+		}
+		if o.FulfilledAt > 0 {
+			f := o.FulfilledAt
+			ov.FulfilledAt = &f
+			if s.disputeWin > 0 {
+				end := f + s.disputeWin
+				ov.DisputeWindowEndsAt = &end
+			}
 		}
 		out = append(out, ov)
 	}

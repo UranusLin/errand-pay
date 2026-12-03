@@ -74,6 +74,9 @@ type Approval struct {
 	Merchant common.Address
 	Amount   *big.Int
 	Status   uint8
+	// CreatedAt is the block time (unix seconds) of the ApprovalRequested
+	// event, which is the contract's createdAt; 0 when the event is not indexed.
+	CreatedAt uint64
 }
 
 // Order is an escrow order of one of our vaults (Buyer is the vault). Status is
@@ -89,6 +92,9 @@ type Order struct {
 	Status    string
 	ProofHash *common.Hash
 	TaskID    common.Hash
+	// FulfilledAt is the block time (unix seconds) of the OrderFulfilled event,
+	// which is the escrow's fulfilledAt; 0 while not fulfilled.
+	FulfilledAt uint64
 }
 
 // Channel is a payment channel row. Vault and TaskID are nil when the payer is
@@ -258,8 +264,10 @@ func (s *Store) ListTasks(ctx context.Context, vault common.Address) ([]Task, er
 // ListApprovals returns the approvals of a vault ordered by id.
 func (s *Store) ListApprovals(ctx context.Context, vault common.Address) ([]Approval, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, task_id, order_id, merchant, amount::text, status
-		FROM approvals WHERE vault = $1 ORDER BY id`, vault.Bytes())
+		SELECT a.id, a.task_id, a.order_id, a.merchant, a.amount::text, a.status,
+			(SELECT min(extract(epoch FROM e.block_time))::bigint FROM events e
+			 WHERE e.vault = a.vault AND e.name = 'ApprovalRequested' AND e.payload->>'id' = a.id::text)
+		FROM approvals a WHERE a.vault = $1 ORDER BY a.id`, vault.Bytes())
 	if err != nil {
 		return nil, fmt.Errorf("list approvals: %w", err)
 	}
@@ -271,8 +279,12 @@ func (s *Store) ListApprovals(ctx context.Context, vault common.Address) ([]Appr
 		var tid, oid, merchant []byte
 		var amount string
 		var status int16
-		if err := rows.Scan(&id, &tid, &oid, &merchant, &amount, &status); err != nil {
+		var created *int64
+		if err := rows.Scan(&id, &tid, &oid, &merchant, &amount, &status, &created); err != nil {
 			return nil, err
+		}
+		if created != nil && *created > 0 {
+			a.CreatedAt = uint64(*created)
 		}
 		a.ID, a.TaskID, a.OrderID, a.Merchant, a.Status = uint64(id), common.BytesToHash(tid), common.BytesToHash(oid), common.BytesToAddress(merchant), uint8(status)
 		if a.Amount, err = bigFromText(amount); err != nil {
@@ -286,8 +298,10 @@ func (s *Store) ListApprovals(ctx context.Context, vault common.Address) ([]Appr
 // ListOrders returns the escrow orders whose buyer is vault, ordered by order key.
 func (s *Store) ListOrders(ctx context.Context, vault common.Address) ([]Order, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT order_key, merchant, order_id, amount::text, fulfill_by, status, proof_hash, task_id
-		FROM orders WHERE buyer = $1 ORDER BY order_key`, vault.Bytes())
+		SELECT o.order_key, o.merchant, o.order_id, o.amount::text, o.fulfill_by, o.status, o.proof_hash, o.task_id,
+			(SELECT max(extract(epoch FROM e.block_time))::bigint FROM events e
+			 WHERE e.vault = o.buyer AND e.name = 'OrderFulfilled' AND e.payload->>'orderKey' = '0x' || encode(o.order_key, 'hex'))
+		FROM orders o WHERE o.buyer = $1 ORDER BY o.order_key`, vault.Bytes())
 	if err != nil {
 		return nil, fmt.Errorf("list orders: %w", err)
 	}
@@ -298,8 +312,12 @@ func (s *Store) ListOrders(ctx context.Context, vault common.Address) ([]Order, 
 		var key, merchant, oid, proof, tid []byte
 		var amount string
 		var fulfillBy int64
-		if err := rows.Scan(&key, &merchant, &oid, &amount, &fulfillBy, &o.Status, &proof, &tid); err != nil {
+		var fulfilled *int64
+		if err := rows.Scan(&key, &merchant, &oid, &amount, &fulfillBy, &o.Status, &proof, &tid, &fulfilled); err != nil {
 			return nil, err
+		}
+		if fulfilled != nil && *fulfilled > 0 {
+			o.FulfilledAt = uint64(*fulfilled)
 		}
 		o.OrderKey, o.Merchant, o.OrderID, o.FulfillBy = common.BytesToHash(key), common.BytesToAddress(merchant), common.BytesToHash(oid), uint64(fulfillBy)
 		if proof != nil {

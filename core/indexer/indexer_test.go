@@ -315,6 +315,17 @@ func TestIndexer_vaultLifecycle(t *testing.T) {
 	eq(t, "approval 2 status", apps[1].Status, uint8(3))
 	eqBig(t, "approval amount", apps[0].Amount, usdc(80))
 	eq(t, "approval order id", apps[1].OrderID, orderID2)
+	// createdAt is the ApprovalRequested block time = the contract's createdAt.
+	opts := &bind.CallOpts{Context: e.ctx}
+	for _, a := range apps {
+		ap, err := e.vaultB.GetApproval(opts, new(big.Int).SetUint64(a.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.CreatedAt == 0 || a.CreatedAt != ap.CreatedAt {
+			t.Fatalf("approval %d createdAt = %d, chain %d", a.ID, a.CreatedAt, ap.CreatedAt)
+		}
+	}
 
 	orders, _ = e.st.ListOrders(e.ctx, e.vault)
 	eq(t, "order status", orders[0].Status, "released")
@@ -324,6 +335,13 @@ func TestIndexer_vaultLifecycle(t *testing.T) {
 	eqBig(t, "order amount", orders[0].Amount, usdc(80))
 	if orders[0].ProofHash == nil || *orders[0].ProofHash != proof {
 		t.Fatalf("proof hash = %v", orders[0].ProofHash)
+	}
+	eo, err := e.c.Escrow.GetOrder(opts, orderKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if orders[0].FulfilledAt == 0 || orders[0].FulfilledAt != eo.FulfilledAt {
+		t.Fatalf("order fulfilledAt = %d, chain %d", orders[0].FulfilledAt, eo.FulfilledAt)
 	}
 
 	tasks, _ = e.st.ListTasks(e.ctx, e.vault)

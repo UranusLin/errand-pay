@@ -104,7 +104,15 @@ type approvalView struct {
 	Merchant string `json:"merchant"`
 	Amount   string `json:"amount"`
 	Status   string `json:"status"`
+	// CreatedAt is the approval's createdAt (unix seconds; block time of
+	// ApprovalRequested) and ExpiresAt is createdAt + the vault's 24 h
+	// APPROVAL_TTL. Both are left out when the event is not indexed.
+	CreatedAt *uint64 `json:"createdAt,omitempty"`
+	ExpiresAt *uint64 `json:"expiresAt,omitempty"`
 }
+
+// approvalTTLSeconds is AgentVault.APPROVAL_TTL (1 day).
+const approvalTTLSeconds = 24 * 60 * 60
 
 type orderView struct {
 	OrderKey  string  `json:"orderKey"`
@@ -115,6 +123,11 @@ type orderView struct {
 	FulfillBy uint64  `json:"fulfillBy"`
 	Status    string  `json:"status"`
 	ProofHash *string `json:"proofHash"`
+	// FulfilledAt is the escrow's fulfilledAt (unix seconds; block time of
+	// OrderFulfilled) and DisputeWindowEndsAt is fulfilledAt + the escrow's
+	// dispute window. Left out until the order is fulfilled.
+	FulfilledAt         *uint64 `json:"fulfilledAt,omitempty"`
+	DisputeWindowEndsAt *uint64 `json:"disputeWindowEndsAt,omitempty"`
 }
 
 type payeeView struct {

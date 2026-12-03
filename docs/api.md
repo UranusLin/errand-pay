@@ -144,13 +144,16 @@ Only transactions of the caller's vault; anything else (including a malformed id
 
 ### GET /v1/approvals?status=pending|approved|rejected|expired
 ```
-200 {"items":[{"id":1,"taskId":"0x..","orderId":"0x..","merchant":"0x..","amount":"50","status":"pending"}]}
+200 {"items":[{"id":1,"taskId":"0x..","orderId":"0x..","merchant":"0x..","amount":"50","status":"pending","createdAt":1796000000,"expiresAt":1796086400}]}
 ```
+`createdAt` (unix seconds) is the block time of the vault's `ApprovalRequested` event, which is the contract's `createdAt`; `expiresAt` is `createdAt` + the vault's 24 h `APPROVAL_TTL` (after it the approval can no longer be approved and anyone may expire it). Both are left out when the event is not indexed.
 
 ### GET /v1/orders
 ```
-200 {"items":[{"orderKey":"0x..","orderId":"0x..","taskId":"0x..","merchant":"0x..","amount":"9","fulfillBy":1893456000,"status":"created","proofHash":null}]}
+200 {"items":[{"orderKey":"0x..","orderId":"0x..","taskId":"0x..","merchant":"0x..","amount":"9","fulfillBy":1893456000,"status":"fulfilled","proofHash":"0x..",
+     "fulfilledAt":1893450000,"disputeWindowEndsAt":1893450600}]}
 ```
+`fulfilledAt` (unix seconds) is the block time of the escrow's `OrderFulfilled` event (the escrow's `fulfilledAt`); `disputeWindowEndsAt` is `fulfilledAt` + the escrow's dispute window from the deployments file. Both are left out until the order is fulfilled; they stay on released, disputed or refunded orders that were fulfilled first.
 
 ### GET /v1/payees
 ```

@@ -92,6 +92,9 @@ type Deps struct {
 	AgentPollInterval time.Duration
 	// AgentDraftStreamMax ends an agent stream on a task that stays draft (default 10m).
 	AgentDraftStreamMax time.Duration
+	// DisputeWindow is the escrow's dispute window in seconds (deployments
+	// file); 0 leaves disputeWindowEndsAt out of GET /v1/orders.
+	DisputeWindow uint64
 	// HTTPClient is used to reach merchants for the order proxy (default: a
 	// plain client; redirects are never followed and calls time out in 5s).
 	HTTPClient *http.Client
@@ -117,6 +120,7 @@ type Server struct {
 	ownerLim    *limiter // owner POSTs that reach the relayer
 	prepLim     *limiter // prepare
 	maxVaults   uint64
+	disputeWin  uint64
 	maxRelays   uint64
 
 	agent          Agent
@@ -152,7 +156,7 @@ func New(d Deps) (http.Handler, error) {
 	s := &Server{
 		cfg: d.Config, origin: origin, host: host, secure: secure, secret: []byte(d.Config.SessionSecret),
 		relayerAddr: d.RelayerAddress, vaults: d.Vaults, store: d.Store, chain: d.Chain, events: d.Events,
-		log: d.Logger, now: d.Now, heartbeat: d.HeartbeatInterval,
+		log: d.Logger, now: d.Now, heartbeat: d.HeartbeatInterval, disputeWin: d.DisputeWindow,
 	}
 	s.agent, s.agentMissing, s.agentPoll, s.orderClient = d.Agent, d.AgentMissing, d.AgentPollInterval, d.HTTPClient
 	s.streams = map[string]int{}

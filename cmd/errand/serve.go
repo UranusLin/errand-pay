@@ -98,7 +98,7 @@ func serve(stderr io.Writer) int {
 	})
 	deps := api.Deps{
 		Config: cfg, RelayerAddress: rl.Address(), Vaults: vaultops.New(c, rl), Store: st,
-		Chain: api.ChainReader{C: c}, Events: ix, Logger: log,
+		Chain: api.ChainReader{C: c}, Events: ix, Logger: log, DisputeWindow: c.Dep.DisputeWindow,
 	}
 	var ag *wire.Runtime
 	if on, missing := agentGate(cfg, log); on {
