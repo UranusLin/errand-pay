@@ -18,23 +18,30 @@ func TestStopInOrder_backgroundLast(t *testing.T) {
 		order = append(order, s)
 		mu.Unlock()
 	}
-	start := time.Now()
-	stopInOrder(time.Second,
-		func(context.Context) { time.Sleep(30 * time.Millisecond); note("http") },
+	// Each stop waits for the other to have started: this completes only when
+	// they run concurrently (sequential stops would wait out the grace).
+	httpIn, agentIn := make(chan struct{}), make(chan struct{})
+	meet := func(ctx context.Context, mine, other chan struct{}, name string) {
+		close(mine)
+		select {
+		case <-other:
+		case <-ctx.Done():
+			t.Errorf("%s stop: the other stop never started (not concurrent)", name)
+		}
+		note(name)
+	}
+	stopInOrder(5*time.Second,
+		func(ctx context.Context) { meet(ctx, httpIn, agentIn, "http") },
 		func(ctx context.Context) {
 			if _, ok := ctx.Deadline(); !ok {
 				t.Error("agent shutdown without the grace deadline")
 			}
-			time.Sleep(60 * time.Millisecond)
-			note("agent")
+			meet(ctx, agentIn, httpIn, "agent")
 		},
 		func() { note("background") },
 	)
 	if len(order) != 3 || order[2] != "background" {
 		t.Fatalf("order %v", order)
-	}
-	if d := time.Since(start); d > 85*time.Millisecond {
-		t.Fatalf("http and agent did not stop concurrently: %s", d)
 	}
 }
 
