@@ -33,18 +33,20 @@ Set these in the shell or service manager that starts each process. Values are n
 
 ### 1.2 Addresses and balances to check
 
-Export the read-only values once per shell:
+Export the public values once per shell (no key is needed: the processes report their own addresses once started, see section 2; before that, take the addresses from whoever generated the keys):
 
 ```sh
 export RPC=https://rpc-test.qday.info
 export TOKEN=0x456569838f1d43009A91ebA4263147Afd7233483      # tUSD8 (6 decimals)
 export FACTORY=$(jq -r .factory contracts/script/deployments/44005.json)
 export ESCROW=$(jq -r .escrow contracts/script/deployments/44005.json)
-export RELAYER=$(cast wallet address --private-key "$ERRAND_RELAYER_PK")
-export AIR=$(cast wallet address --private-key "$AIR_MERCHANT_PK")
-export SHADY=$(cast wallet address --private-key "$SHADY_MERCHANT_PK")
+export RELAYER=$(curl -s localhost:8080/healthz | jq -r .relayer)       # after errand serve started
+export AIR=$(curl -s localhost:8090/air/info | jq -r .merchant)          # after Aevum Air started
+export SHADY=$(curl -s localhost:8091/air/info | jq -r .merchant)        # after ShadyFly started
 export OWNER=0x...            # the presenter's wallet address (public)
 ```
+
+`task air:serve` and `task air:shady` load `.env` themselves (Taskfile `dotenv`); `errand serve` reads only its process environment, so export the `ERRAND_*` variables (and `ANTHROPIC_API_KEY`) in the shell or service unit that starts it.
 
 | Check | Command | Needed |
 |---|---|---|
