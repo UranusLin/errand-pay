@@ -815,9 +815,12 @@ func (rn *run) pay(ctx context.Context, quoteID string) toolOutcome {
 	// Write-ahead: the intent is persisted before anything is signed, so a
 	// crash between the relayer accepting the op and our next write still
 	// leaves this payment unresolved (resolved later by an idempotency lookup).
-	if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{Attempt: attempt, Status: "submitting", IdempotencyKey: key}); e != nil {
+	// Live-only: a task cancelled or closed meanwhile gets no payment.
+	if live, e := rn.recordPaymentIfLive(ctx, vq, quoteID, stepPayment{Attempt: attempt, Status: "submitting", IdempotencyKey: key}); e != nil {
 		rn.log.Warn("agent payment intent not recorded", "quote", quoteID)
 		return terr("payment_unavailable", "the payment could not be recorded; nothing was signed; try again")
+	} else if !live {
+		return toolOutcome{end: errNotLiveTask}
 	}
 	res, err := rn.s.r.d.Relayer.Lookup(ctx, key)
 	switch {
@@ -1026,6 +1029,32 @@ func (rn *run) submit(ctx context.Context, vq verifiedQuote, key string) (relaye
 }
 
 func (rn *run) recordPayment(ctx context.Context, vq verifiedQuote, quoteID string, p stepPayment) error {
+	rn.fillPayment(vq, quoteID, &p)
+	if err := rn.step(ctx, StepPayment, p); err != nil {
+		return err
+	}
+	rn.st.applyPayment(p)
+	return nil
+}
+
+// recordPaymentIfLive is recordPayment for the write-ahead step: it is
+// written (and applied to the run state) only while the task is running or
+// waiting_approval; live is false otherwise.
+func (rn *run) recordPaymentIfLive(ctx context.Context, vq verifiedQuote, quoteID string, p stepPayment) (live bool, err error) {
+	rn.fillPayment(vq, quoteID, &p)
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	ok, err := rn.s.r.d.Store.AppendStepIfLive(wctx, rn.task.ID, StepPayment, p, rn.secret)
+	if err != nil {
+		return false, &errStore{err}
+	}
+	if ok {
+		rn.st.applyPayment(p)
+	}
+	return ok, nil
+}
+
+func (rn *run) fillPayment(vq verifiedQuote, quoteID string, p *stepPayment) {
 	p.QuoteID = quoteID
 	p.Merchant = vq.merchant.Name
 	p.Display = vq.display
@@ -1040,11 +1069,6 @@ func (rn *run) recordPayment(ctx context.Context, vq verifiedQuote, quoteID stri
 			p.Attempt = ps.Attempt
 		}
 	}
-	if err := rn.step(ctx, StepPayment, p); err != nil {
-		return err
-	}
-	rn.st.applyPayment(p)
-	return nil
 }
 
 // payAttach re-attaches to the persisted relay submission of quoteID.

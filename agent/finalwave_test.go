@@ -186,3 +186,33 @@ func TestFinal_rotatedKeySecretFailsWithPaymentNote(t *testing.T) {
 		t.Fatal("the model was called without a session key")
 	}
 }
+
+// Final wave G4: the write-ahead "submitting" step is written only while the
+// task is live. A task that ended meanwhile (here: cancelled behind the run's
+// back) gets no payment step, nothing is signed or relayed, and the run ends
+// without writing over the terminal status.
+func TestFinal_writeAheadOnlyWhileLive(t *testing.T) {
+	var h *runHarness
+	cancelThenPay := func(r agent.ModelRequest) (agent.ModelResponse, error) {
+		if err := h.st.SetStatus(context.Background(), h.id, agent.StatusCancelled, "cancelled by the owner"); err != nil {
+			t.Error(err)
+		}
+		return pay("q_off_a1")(r)
+	}
+	h = newRunHarness(t, []step{search("Aevum Air"), quote("Aevum Air", "off_a1"), cancelThenPay, finish("gave_up")})
+	h.start()
+	h.wait()
+	tk := h.wantStatus(agent.StatusCancelled)
+	if tk.Failure != "cancelled by the owner" {
+		t.Fatalf("failure = %q", tk.Failure)
+	}
+	if calls, _ := h.relay.count(); calls != 0 {
+		t.Fatalf("relayed %d session ops for an ended task", calls)
+	}
+	if ps := h.payloads(agent.StepPayment); len(ps) != 0 {
+		t.Fatalf("payment steps on an ended task: %v", ps)
+	}
+	if n := h.countEvent("failed"); n != 0 || len(h.model.Requests()) != 3 {
+		t.Fatalf("after the refused write-ahead: steps %v, %d model calls", h.kinds(), len(h.model.Requests()))
+	}
+}

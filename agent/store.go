@@ -427,9 +427,12 @@ func (s *Store) AppendStepWithSecrets(ctx context.Context, id uuid.UUID, kind St
 // AppendStepIfLive appends a step only while the task is running or
 // waiting_approval (checked under the same row lock as the insert). A task in
 // any other status gets no step: ok is false and err nil. The runner uses it
-// for its "resumed" marker, which must never land on a finished task.
-func (s *Store) AppendStepIfLive(ctx context.Context, id uuid.UUID, kind StepKind, payload any) (ok bool, err error) {
-	_, err = s.appendStep(ctx, id, kind, payload, true)
+// for its "resumed" marker, which must never land on a finished task, and for
+// the write-ahead "submitting" payment step (nothing is signed for a task that
+// is no longer live). secrets are redaction secrets, as for
+// AppendStepWithSecrets.
+func (s *Store) AppendStepIfLive(ctx context.Context, id uuid.UUID, kind StepKind, payload any, secrets ...[]byte) (ok bool, err error) {
+	_, err = s.appendStep(ctx, id, kind, payload, true, secrets...)
 	if errors.Is(err, errNotLive) {
 		return false, nil
 	}

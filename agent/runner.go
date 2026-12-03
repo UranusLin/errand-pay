@@ -40,7 +40,7 @@ type RunStore interface {
 	SetStatusWithStep(ctx context.Context, id uuid.UUID, to Status, failure string, kind StepKind, payload any, secrets ...[]byte) error
 	SetResult(ctx context.Context, id uuid.UUID, result json.RawMessage, secrets ...[]byte) error
 	AppendStepWithSecrets(ctx context.Context, id uuid.UUID, kind StepKind, payload any, secrets ...[]byte) (int, error)
-	AppendStepIfLive(ctx context.Context, id uuid.UUID, kind StepKind, payload any) (bool, error)
+	AppendStepIfLive(ctx context.Context, id uuid.UUID, kind StepKind, payload any, secrets ...[]byte) (bool, error)
 	ListSteps(ctx context.Context, id uuid.UUID, afterSeq, limit int) ([]Step, error)
 	UnstartedEndedTasks(ctx context.Context, since time.Time) ([]Task, error)
 	AppendStatusOnce(ctx context.Context, id uuid.UUID, event string, payload any) (bool, error)
@@ -435,6 +435,10 @@ func endFailed(format string, args ...any) error {
 	return &runEnd{status: StatusFailed, failure: fmt.Sprintf(format, args...)}
 }
 
+// errNotLiveTask ends a run whose task was ended by another writer (found
+// when the write-ahead payment step is refused): nothing more is written.
+var errNotLiveTask = errors.New("agent: the task is no longer live")
+
 // errKeyOpen: the stored session key could not be decrypted.
 var errKeyOpen = errors.New("agent: session key could not be opened")
 
@@ -778,6 +782,11 @@ func (rn *run) finish(ctx context.Context, err error) {
 	var se *errStore
 	if errors.As(err, &se) {
 		rn.log.Error("agent run stopped: store unavailable", "err", se.err)
+		return
+	}
+	if errors.Is(err, errNotLiveTask) {
+		// Another writer ended the task (its terminal status stands).
+		rn.log.Info("agent run stopped: the task is no longer live")
 		return
 	}
 	var end *runEnd
