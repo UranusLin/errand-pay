@@ -106,7 +106,7 @@ describe("describeOp", () => {
       names: { [A.toLowerCase()]: "Aevum Air", [B.toLowerCase()]: "ShadyFly" },
       allowlist: { [A.toLowerCase()]: true, [B.toLowerCase()]: false },
     });
-    expect(s.lines[0]).toEqual({ label: "Demo", value: "this task names a merchant your vault does not allow. Nothing can be paid to it.", kind: "text" });
+    expect(s.lines[0]).toEqual({ label: "Demo", value: "this task names a merchant your vault does not allow. Nothing can be paid to it.", kind: "sentence" });
     expect(s.lines.find((l) => l.label === "Merchant 1")!.note).toBe('labelled "Aevum Air" by the directory; on your allowlist');
     expect(s.lines.find((l) => l.label === "Merchant 2")!.note).toBe('labelled "ShadyFly" by the directory; NOT on your allowlist: your vault will block payments to it');
     expect(s.text).toContain("Demo: this task names a merchant your vault does not allow. Nothing can be paid to it.");

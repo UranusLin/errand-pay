@@ -31,7 +31,8 @@ export interface DescribeContext {
   subject?: { lines: SummaryLine[] };
 }
 
-export type SummaryLineKind = "address" | "amount" | "text" | "time";
+/** `sentence`: plain prose (no mono, no break-all); `text`: ids and hashes. */
+export type SummaryLineKind = "address" | "amount" | "text" | "time" | "sentence";
 
 export interface SummaryLine {
   label: string;
@@ -131,7 +132,7 @@ function body(d: DecodedOp, ctx: DescribeContext): { headline: string; lines: Su
         headline: `You are authorising up to ${budget} for this task.`,
         lines: [
           ...(offList
-            ? [{ label: "Demo", value: "this task names a merchant your vault does not allow. Nothing can be paid to it.", kind: "text" as const }]
+            ? [{ label: "Demo", value: "this task names a merchant your vault does not allow. Nothing can be paid to it.", kind: "sentence" as const }]
             : []),
           amount("Budget", d.budget, ctx.usdBudget ? `${groupUsd(ctx.usdBudget)} at demo rate ${ctx.rate}` : undefined),
           amount("Max per purchase", d.maxPerPurchase, ctx.usdMaxPerPurchase ? `${groupUsd(ctx.usdMaxPerPurchase)}` : undefined),

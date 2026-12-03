@@ -274,7 +274,11 @@ function PaymentRow({
             <MerchantLine p={p} />
             {p.display ? <p className="num mt-1 text-base font-medium text-ink">{p.display}</p> : null}
             <div className="mt-3">
-              {approval && !approvalMatchesPayment(approval, { chainTaskId, merchantAddress: p.merchantAddress, display: p.display }) ? (
+              {approval && !chainTaskId ? (
+                <p className="text-sm text-ink-2" data-testid="approval-checking">
+                  Checking this approval…
+                </p>
+              ) : approval && !approvalMatchesPayment(approval, { chainTaskId, merchantAddress: p.merchantAddress, display: p.display }) ? (
                 <p className="text-sm text-ink" data-testid="approval-mismatch">
                   This approval does not match this task.{" "}
                   <Link href="/approvals" className="font-semibold underline underline-offset-4">

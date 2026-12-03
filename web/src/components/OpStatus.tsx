@@ -60,7 +60,7 @@ export function SigningSummary({ summary, focus = false }: { summary: OpSummary;
         {main.length ? <SummaryLines lines={main} /> : null}
         {details.length ? (
           <details className="mt-2" data-testid="op-summary-details">
-            <summary className="cursor-pointer text-xs font-semibold text-ink-2 hover:text-ink">Details</summary>
+            <summary className="cursor-pointer text-xs font-semibold text-ink-2 hover:text-ink">Details: session key, hot allowance, IDs</summary>
             <SummaryLines lines={details} />
           </details>
         ) : null}
@@ -72,7 +72,7 @@ export function SigningSummary({ summary, focus = false }: { summary: OpSummary;
                 <div key={`${l.label}-${i}`} className="contents">
                   <dt className="text-xs sm:pt-0.5">{l.label}</dt>
                   <dd className="min-w-0">
-                    <span className={cx(l.kind === "time" ? "" : "num break-all")}>{l.value}</span>
+                    <span className={cx(l.kind === "time" || l.kind === "sentence" ? "" : "num break-all")}>{l.value}</span>
                     {l.note ? <span className="block text-xs">{l.note}</span> : null}
                   </dd>
                 </div>
