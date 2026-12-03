@@ -160,7 +160,9 @@ func TestFix2_restartCapCountsOnlyNoProgress(t *testing.T) {
 			t.Fatalf("terminal payment = %v", p)
 		}
 	})
-	t.Run("crash loop while awaiting approval", func(t *testing.T) {
+	t.Run("restarts while parked on an approval are progress", func(t *testing.T) {
+		// Prelive wave F1: a run parked on the owner's approval writes no
+		// steps, so deploy restarts while it waits must not trip the cap.
 		h := newRunHarness(t, []step{finish("gave_up")})
 		seed(t, h, agent.StepStatus, map[string]any{"event": "run_started"})
 		relay := uuid.New().String()
@@ -171,11 +173,8 @@ func TestFix2_restartCapCountsOnlyNoProgress(t *testing.T) {
 		h.start()
 		h.wait()
 		tk := h.wantStatus(agent.StatusFailed)
-		if !strings.HasSuffix(tk.Failure, "; a payment is waiting for approval (approval 7, relay tx "+relay+")") {
-			t.Fatalf("failure = %q", tk.Failure)
-		}
-		if p := terminalPayment(t, h); p["state"] != "needs_approval" || p["approvalId"] != float64(7) || p["relayTxId"] != relay {
-			t.Fatalf("terminal payment = %v", p)
+		if strings.Contains(tk.Failure, "restarted") || !strings.Contains(tk.Failure, "gave up") {
+			t.Fatalf("failure = %q (a parked run must not be stopped by the restart cap)", tk.Failure)
 		}
 	})
 }
@@ -185,6 +184,8 @@ func TestFix2_restartCapCountsOnlyNoProgress(t *testing.T) {
 var (
 	paidNote     = regexp.MustCompile(`; a payment was made \(order 0x[0-9a-f]{64}\): check the order$`)
 	inFlightNote = regexp.MustCompile(`; a payment is in flight \(relay tx [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\): check it before paying again$`)
+	// inFlightPendingNote is the same text before a relay row is known.
+	inFlightPendingNote = regexp.MustCompile(`; a payment is in flight \(relay tx pending\): check it before paying again$`)
 )
 
 func terminalPayment(t *testing.T, h *runHarness) map[string]any {

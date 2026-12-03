@@ -218,7 +218,8 @@ var (
 var beforeFinishWrite func(context.Context)
 
 // maxRestarts caps CONSECUTIVE resumes with no progress in between (only
-// status steps written since the previous resume), so a run that keeps
+// status steps written since the previous resume; a resume while parked on an
+// approval counts as progress), so a run that keeps
 // crashing the process is not restarted forever; ordinary restarts with
 // progress between them do not count.
 const maxRestarts = 3
@@ -527,7 +528,8 @@ func (s *Service) markResume(ctx context.Context, id uuid.UUID) {
 //	; a payment is waiting for approval (approval <n>, relay tx <uuid>)
 //
 // While a submission is not yet matched to a relay row ("submitting" or
-// "unknown"), the relay tx is the nil UUID.
+// "unknown"), <uuid> is the word "pending" (the structured payment field
+// carries the idempotency key).
 func (rn *run) paymentNote() string {
 	ref := rn.paymentRef()
 	if ref == nil {
@@ -554,7 +556,7 @@ type stepPaymentRef struct {
 
 func (r *stepPaymentRef) relay() string {
 	if r.RelayTxID == "" {
-		return uuid.Nil.String()
+		return "pending"
 	}
 	return r.RelayTxID
 }
@@ -1237,7 +1239,12 @@ func (s *runState) replay(st Step) {
 		case "no_finish":
 			s.reminders++
 		case "resumed":
-			s.resumes++
+			// A run parked on the owner's approval makes no steps while it
+			// waits, so a restart then (a deploy) is progress, not a crash
+			// loop: only resumes with no approval pending count.
+			if s.pending == nil {
+				s.resumes++
+			}
 		}
 	case StepThought:
 		var p stepThought

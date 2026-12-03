@@ -98,3 +98,26 @@ func TestDemo_defaultModeKeepsLabels(t *testing.T) {
 		t.Fatalf("default system prompt:\n%s", sys)
 	}
 }
+
+// Prelive wave F3: with no relay id known yet the in-flight text says
+// "relay tx pending" (not the nil UUID); the structured payment field keeps
+// the idempotency key.
+func TestFailureText_inFlightWithoutRelayID(t *testing.T) {
+	h := newRunHarness(t, []step{finish("gave_up")})
+	seed(t, h, agent.StepStatus, map[string]any{"event": "run_started"})
+	key := agent.PayIdempotencyKey(h.id, "q1", 1)
+	seed(t, h, agent.StepPayment, map[string]any{"quoteId": "q1", "merchant": "Aevum Air", "status": "submitting", "idempotencyKey": key, "attempt": 1})
+	for range 3 {
+		seed(t, h, agent.StepStatus, map[string]any{"event": "resumed"})
+	}
+	h.start()
+	h.wait()
+	tk := h.wantStatus(agent.StatusFailed)
+	if !inFlightPendingNote.MatchString(tk.Failure) ||
+		strings.Contains(tk.Failure, "00000000-0000") {
+		t.Fatalf("failure = %q", tk.Failure)
+	}
+	if p := terminalPayment(t, h); p["state"] != "in_flight" || p["idempotencyKey"] != key || p["relayTxId"] != nil {
+		t.Fatalf("terminal payment = %v", p)
+	}
+}
