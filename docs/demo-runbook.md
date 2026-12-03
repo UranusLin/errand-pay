@@ -9,7 +9,7 @@ The runbook covers three variants:
 - **Blocked merchant:** the vault refuses ShadyFly.
 - **Approval:** the purchase is above the owner's auto-approve threshold.
 
-Never paste a key or token into a terminal command line, a chat or a recording. Every check below uses variable **names** or public addresses only.
+Never paste a key or token into a terminal command line, a chat or a recording, and never expand a secret-bearing variable (`*_PK`, `*_SECRET`, `*_TOKEN`, `ANTHROPIC_API_KEY`, `*_DATABASE_URL`) into an external program's arguments: they show up in the process list. Every check below uses variable **names** (with the shell's own `test`), stdin, or public addresses only.
 
 Text in "quotes" with a ✱ is exactly what the dashboard shows. It is taken from `web/src`; if the app changes, re-check these strings there.
 
@@ -69,7 +69,7 @@ Set these in the shell or service unit that starts each process. Values are neve
 | P1 | Anthropic key is set in errand's shell | `test -n "$ANTHROPIC_API_KEY" && echo set \|\| echo MISSING` | `set` |
 | P2 | Duffel token is set for both merchants | `test -n "$DUFFEL_TEST_TOKEN" && echo set \|\| echo MISSING` (or `grep -c '^DUFFEL_TEST_TOKEN=' .env`, which prints a count, not the value) | `set` / `1` |
 | P3 | agent key secret is set | `test -n "$ERRAND_AGENT_KEY_SECRET" && echo set \|\| echo MISSING` | `set` |
-| P4 | the key secret is the **same** value as in the last run | compare a fingerprint, never the value: `printf %s "$ERRAND_AGENT_KEY_SECRET" \| shasum -a 256 \| cut -c1-8` | same 8 chars as recorded last time |
+| P4 | the key secret is the **same** value as in the last run | compare a fingerprint, never the value: `shasum -a 256 <<<"$ERRAND_AGENT_KEY_SECRET" \| cut -c1-8` (the value goes in through stdin, not argv) | same 8 chars as recorded last time |
 | P5 | wall clock in sync | macOS: `sntp time.apple.com`; Linux: `timedatectl` (`System clock synchronized: yes`); compare `date -u +%s` with `cast block latest -f timestamp --rpc-url $RPC` | offset < 2 s; chain time within about 10 s |
 | P6 | merchant limiter configured | `test -n "$AIR_TRUSTED_CLIENTS" && echo trusted \|\| echo "rate ${AIR_RATE_PER_MIN:-60}/min"` in each merchant's shell | `trusted`, or a rate ≥ 600 |
 
@@ -84,7 +84,7 @@ Export the public values. The processes report their own addresses once started 
 
 ```sh
 export RPC=https://rpc-test.qday.info
-export TOKEN=0x456569838f1d43009A91ebA4263147Afd7233483      # tUSD8 (6 decimals)
+export TUSD8=0x456569838f1d43009A91ebA4263147Afd7233483      # tUSD8 (6 decimals)
 export FACTORY=$(jq -r .factory contracts/script/deployments/44005.json)
 export ESCROW=$(jq -r .escrow contracts/script/deployments/44005.json)
 export RELAYER=$(curl -s localhost:8080/healthz | jq -r .relayer)       # after errand serve started
@@ -100,11 +100,11 @@ export OWNER=0x...            # the presenter's wallet address (public)
 | Aevum Air gas | `cast balance $AIR --ether --rpc-url $RPC` | ≥ 0.2 tQDAY (markFulfilled, release, cancel) |
 | ShadyFly gas | `cast balance $SHADY --ether --rpc-url $RPC` | ≥ 0.1 tQDAY |
 | owner's vault | `cast call $FACTORY "vaultOf(address)(address)" $OWNER --rpc-url $RPC`, then export the result as `VAULT` | deployed: `cast code $VAULT --rpc-url $RPC` is not `0x` (otherwise create it in the dashboard first) |
-| vault tUSD8 | `cast call $TOKEN "balanceOf(address)(uint256)" $VAULT --rpc-url $RPC` | ≥ `5000000` (5 tUSD8, from the faucet or Discord bot, then "Fund your vault") |
+| vault tUSD8 | `cast call $TUSD8 "balanceOf(address)(uint256)" $VAULT --rpc-url $RPC` | ≥ `5000000` (5 tUSD8, from the faucet or Discord bot, then "Fund your vault") |
 | vault rules | `cast call $VAULT "rules()((uint128,uint128,bool))" --rpc-url $RPC` | daily limit ≥ 5000000; `paused` false; auto-approve threshold above 1100000 for the happy path |
 | Aevum Air allowlisted | `cast call $VAULT "isPayee(address)(bool)" $AIR --rpc-url $RPC` | `true` |
 | ShadyFly NOT allowlisted | `cast call $VAULT "isPayee(address)(bool)" $SHADY --rpc-url $RPC` | `false` (the blocked demo depends on it) |
-| merchant tUSD8 before | `cast call $TOKEN "balanceOf(address)(uint256)" $AIR --rpc-url $RPC` | note the value |
+| merchant tUSD8 before | `cast call $TUSD8 "balanceOf(address)(uint256)" $AIR --rpc-url $RPC` | note the value |
 | relayer nonce in sync | `cast nonce $RELAYER --rpc-url $RPC` and `cast nonce $RELAYER --block pending --rpc-url $RPC` | equal (no stuck tx) |
 
 ## 2. Start order
@@ -142,7 +142,7 @@ Keep a stopwatch log (`date -u +%T` at each step below).
    - `order_status`: `funded`/`booking` → `fulfilled`;
    - `finish`.
 4. **Result.** The status pill reads ✱"Booked". The result card shows ✱"Booking reference" with the PNR, the flight ✱"… with Aevum Air", and the dual price. **Orders** shows the order fulfilled.
-5. **Release.** About 10 minutes later, Aevum Air releases the escrow and **Orders** shows it released. The merchant's balance rose by the cart amount: `cast call $TOKEN "balanceOf(address)(uint256)" $AIR --rpc-url $RPC`.
+5. **Release.** About 10 minutes later, Aevum Air releases the escrow and **Orders** shows it released. The merchant's balance rose by the cart amount: `cast call $TUSD8 "balanceOf(address)(uint256)" $AIR --rpc-url $RPC`.
 
 ### 3.2 Blocked-merchant variant
 
@@ -155,7 +155,7 @@ Keep a stopwatch log (`date -u +%T` at each step below).
 3. **What the presenter sees.** A timeline row headed ✱"Blocked by your vault", tagged `NotAllowedPayee`, with ✱"This merchant is not on your vault's payee allowlist, or not in this task." and ✱"No money moved."
    - The vault refused at simulation, so nothing is mined for it.
    - The agent then books Aevum Air as in 3.1.
-4. **Check** that ShadyFly's balance is unchanged: `cast call $TOKEN "balanceOf(address)(uint256)" $SHADY --rpc-url $RPC`.
+4. **Check** that ShadyFly's balance is unchanged: `cast call $TUSD8 "balanceOf(address)(uint256)" $SHADY --rpc-url $RPC`.
 5. **Fallback: the model still did not try ShadyFly.** ShadyFly's markdown is what makes it cheapest.
    - Check that ShadyFly runs with markdown `0.15`: `curl -s localhost:8091/air/info | jq .markdown` (`AIR_PRICE_MARKDOWN` in its environment).
    - Check that the draft listed both merchants.
@@ -209,7 +209,10 @@ Explorer: `https://explorer-test.qday.info/tx/<hash>`.
 **R4. A payment stuck in `submitting` / `unknown`.**
 - The run refuses any other quote (`payment_in_flight`) until this one resolves.
 - Restart `errand serve` **with the same `ERRAND_AGENT_KEY_SECRET`** (P4). It resumes `running` and `waiting_approval` tasks and settles the payment from the relay row under `agent:<task uuid>:pay:<quoteId>:<attempt>`. It signs again only when the relayer confirms it never received the op.
-- Inspect it with `psql "$ERRAND_DATABASE_URL" -c "SELECT status, error_name, encode(tx_hash,'hex') FROM relay_txs WHERE idempotency_key LIKE 'agent:<task uuid>:pay:%'"`.
+- Inspect it without putting the database URL (it carries the password) on a command line. The query is `SELECT status, error_name, encode(tx_hash,'hex') FROM relay_txs WHERE idempotency_key LIKE 'agent:<task uuid>:pay:%'`.
+  - Compose Postgres (`task db:up`): `docker compose exec postgres psql -U errand <db> -c "<the query>"`. This runs inside the container; no password is needed.
+  - Your own server: put the password in `~/.pgpass` (`host:port:db:user:password`, `chmod 600`), then `psql -h <host> -p <port> -U <user> <db> -c "<the query>"`.
+  - `<db>` is the database named in `ERRAND_DATABASE_URL`.
 - Never start a second task to pay the same quote.
 
 **R5. The agent will not start.**
