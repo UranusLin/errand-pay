@@ -912,6 +912,13 @@ func tryAgentStream(t *testing.T, e *env, c *http.Cookie, id uuid.UUID, query, l
 	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		t.Fatalf("content-type %q", resp.Header.Get("Content-Type"))
 	}
+	// Proxies (and Next's /api rewrite) must neither transform (gzip) nor buffer the stream.
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-cache, no-store, no-transform" {
+		t.Fatalf("cache-control %q", cc)
+	}
+	if xb := resp.Header.Get("X-Accel-Buffering"); xb != "no" {
+		t.Fatalf("x-accel-buffering %q", xb)
+	}
 	s := &agentSSE{t: t, resp: resp, lines: make(chan string, 256), cancel: cancel}
 	go func() {
 		sc := bufio.NewScanner(resp.Body)
