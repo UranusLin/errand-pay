@@ -178,6 +178,13 @@ async function installFixtures(page: Page, fx: FixtureState) {
     return json(r, { items: fx.created ? [taskView(fx), ...FX.otherTasks] : FX.otherTasks });
   });
   await page.route(`**/api/v1/agent/tasks/${id}`, (r) => json(r, taskView(fx)));
+  // A task cancelled here whose vault task was created on chain anyway (chainTaskOpen).
+  const cancelled = FX.cancelledTask as { id: string; taskId: string };
+  await page.route(`**/api/v1/agent/tasks/${cancelled.id}`, (r) => json(r, FX.cancelledTask));
+  await page.route(`**/api/v1/tasks/${cancelled.taskId}`, (r) =>
+    json(r, { taskId: cancelled.taskId, sessionKey: FX.task.sessionAddress, budget: "4000000", spent: "0", expiry: 1893456000, intentHash: `0x${"ee".repeat(32)}`, status: "open" }),
+  );
+  await page.route(new RegExp(`/api/v1/agent/tasks/${cancelled.id}/(steps|stream)`), (r) => json(r, { items: [], next: 0 }));
   // A task that was confirmed but never signed (nothing on chain).
   const unsigned = FX.unsignedTask as { id: string; taskId: string };
   await page.route(`**/api/v1/agent/tasks/${unsigned.id}`, (r) =>
@@ -256,12 +263,21 @@ async function installFixtures(page: Page, fx: FixtureState) {
   });
   await page.route(/\/api\/v1\/approvals(\?.*)?$/, (r) => {
     const pendingNow = fx.scene === "approval" && !fx.approved;
-    const pending = pendingNow ? [FX.approvalPending] : [];
+    // The pending one carries the API's times (createdAt / expiresAt); the history one does not.
+    const createdAt = Math.floor(Date.now() / 1000) - 300;
+    const pending = pendingNow ? [{ ...FX.approvalPending, createdAt, expiresAt: createdAt + 86_400 }] : [];
     const decided = fx.approved ? [{ ...FX.approvalPending, status: "approved" }, ...FX.approvalHistory] : FX.approvalHistory;
     const status = new URL(r.request().url()).searchParams.get("status");
     return json(r, { items: status === "pending" ? pending : [...pending, ...decided] });
   });
-  await page.route("**/api/v1/orders", (r) => json(r, fx.scene === "succeeded" ? FX.orders : { items: FX.orders.items.filter((o: { status: string }) => o.status !== "fulfilled") }));
+  await page.route("**/api/v1/orders", (r) => {
+    // The fulfilled order carries the API's times (window still open); the others do not.
+    const nowS = Math.floor(Date.now() / 1000);
+    const items = (FX.orders.items as { status: string }[]).map((o) =>
+      o.status === "fulfilled" ? { ...o, fulfilledAt: nowS - 600, disputeWindowEndsAt: nowS + 50 * 60 } : o,
+    );
+    return json(r, { items: fx.scene === "succeeded" ? items : items.filter((o) => o.status !== "fulfilled") });
+  });
   await page.route("**/api/v1/vault/ops/prepare", (r) => {
     const req = r.request().postDataJSON() as { op: string; params: { id?: string } };
     if (req.op !== "approve" && req.op !== "reject") return r.continue();
@@ -334,6 +350,12 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
     await expect(page.getByText("Nothing is on chain")).toHaveCount(0);
   }
   await page.evaluate(() => sessionStorage.removeItem("errand.signedTasks.v2"));
+  await page.goto("/tasks");
+
+  // Cancelled here, created on chain anyway: a prominent box with Close task.
+  await page.goto(`/tasks/${FX.cancelledTask.id}`);
+  await expect(page.getByTestId("chain-task-open")).toContainText("This task exists on chain. Close it to reclaim its budget.");
+  await expect(page.getByTestId("chain-task-open").getByRole("button", { name: "Close task" })).toBeVisible();
   await page.goto("/tasks");
 
   // Compose → draft.
@@ -411,6 +433,8 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await expect(card).toContainText("2.68 tUSD8");
   await expect(card).toContainText("$268.00");
   await expect(card).toContainText(FX.prompt);
+  await expect(card).toContainText("5 min ago"); // the API's createdAt
+  await expect(card).toContainText(/expires in 23 h/);
   await expect(card).toContainText("0x90F79bf6EB2c4f870365E785982E1f101E93b906");
   await noHorizontalScroll(page);
   await shoot(page, "approvals");
@@ -475,6 +499,7 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await expect(page.getByTestId("order-booking-ref").first()).toBeVisible();
   await expect(page.getByText("The airline did not accept the booking; the merchant refunds your vault.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Confirm receipt" })).toHaveCount(1);
+  await expect(page.getByTestId("dispute-window")).toContainText("Dispute window ends in 50 min");
   await noHorizontalScroll(page);
   await shoot(page, "orders");
 

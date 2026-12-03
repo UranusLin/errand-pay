@@ -398,7 +398,9 @@
     "display": "$268.00 → 2.68 tUSD8 (demo rate 1:100)",
     "attempt": 1,
     "status": "submitting",
-    "idempotencyKey": "agent:5b0c2a7e-1d2f-4c3b-9a8e-7f6d5c4b3a21:pay:q_off_a1:1"
+    "idempotencyKey": "agent:5b0c2a7e-1d2f-4c3b-9a8e-7f6d5c4b3a21:pay:q_off_a1:1",
+    "merchantAddress": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+    "amountBaseUnits": "2680000"
    },
    "createdAt": "2026-12-03T12:00:15Z"
   },
@@ -412,7 +414,9 @@
     "attempt": 1,
     "relayTxId": "7a2b3c4d-1e2f-4a5b-9c8d-b1c2d3e4f5a6",
     "status": "submitted",
-    "idempotencyKey": "agent:5b0c2a7e-1d2f-4c3b-9a8e-7f6d5c4b3a21:pay:q_off_a1:1"
+    "idempotencyKey": "agent:5b0c2a7e-1d2f-4c3b-9a8e-7f6d5c4b3a21:pay:q_off_a1:1",
+    "merchantAddress": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+    "amountBaseUnits": "2680000"
    },
    "createdAt": "2026-12-03T12:00:15Z"
   },
@@ -428,7 +432,9 @@
     "status": "needs_approval",
     "approvalId": 1,
     "approvalCreatedAt": 1796300117,
-    "txHash": "0x7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a"
+    "txHash": "0x7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+    "merchantAddress": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+    "amountBaseUnits": "2680000"
    },
    "createdAt": "2026-12-03T12:00:17Z"
   },
@@ -463,7 +469,9 @@
     "status": "paid",
     "approvalId": 1,
     "orderKey": "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
-    "txHash": "0x7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a"
+    "txHash": "0x7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+    "merchantAddress": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+    "amountBaseUnits": "2680000"
    },
    "createdAt": "2026-12-03T12:01:02Z"
   },
