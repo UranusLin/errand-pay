@@ -18,7 +18,7 @@ export function TaskStatusPill({ status, className }: { status: AgentStatus; cla
           className,
         )}
       >
-        <span aria-hidden className="inline-block size-1.5 animate-none rounded-full bg-paper" />
+        <span aria-hidden className="inline-block size-1.5 rounded-full bg-paper" />
         {s.label}
       </span>
     );

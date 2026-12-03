@@ -71,7 +71,8 @@ export function createStepStream(o: StepStreamOptions) {
 
   const retry = () => {
     failures++;
-    state("retrying");
+    // One quick reconnect after a normal close is routine; say "retrying" only when it repeats.
+    state(failures >= 2 ? "retrying" : "connecting");
     timer = setTimer(() => {
       timer = null;
       if (!stopped) connect();

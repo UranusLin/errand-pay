@@ -2,13 +2,14 @@
 
 import Link from "next/link";
 import { PageHeader, EmptyState, ListError, PrimaryLink, RowsSkeleton, TaskStatusPill, formatWhen } from "@/components/agent/bits";
+import { formatUsd } from "@/lib/amount";
 import { constraintsLine, effectiveStatus, type AgentTask } from "@/lib/agent";
 import { useAgentTasks, useNow } from "@/lib/agentQueries";
 import { cx } from "@/components/ui";
 
 function budgetText(t: AgentTask): string {
   if (!t.budgetUsd) return "—";
-  return `$${t.budgetUsd}`;
+  return formatUsd(t.budgetUsd);
 }
 
 function TaskRow({ t, now }: { t: AgentTask; now: number }) {

@@ -167,3 +167,8 @@ export function canonicalUsd(usd: string): string {
   const cents = parseUnits(usd, 2);
   return `${cents / 100n}.${(cents % 100n).toString().padStart(2, "0")}`;
 }
+
+/** "$2,000.00" from a USD decimal string (display only). */
+export function formatUsd(usd: string): string {
+  return `$${groupUSD(usd)}`;
+}

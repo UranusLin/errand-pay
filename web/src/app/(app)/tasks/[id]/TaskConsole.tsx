@@ -20,7 +20,7 @@ import {
   useTaskSteps,
 } from "@/lib/agentQueries";
 import { apiFetch, errorMessage } from "@/lib/api";
-import { baseToUsd, formatDual, formatToken } from "@/lib/amount";
+import { baseToUsd, formatDual, formatToken, formatUsd } from "@/lib/amount";
 import { explorerTx } from "@/lib/chain";
 import type { SummaryLine } from "@/lib/describeOp";
 import { useKnownMerchants } from "@/lib/queries";
@@ -236,7 +236,7 @@ function Console({ id }: { id: string }) {
           </h1>
           <p className="mt-2 text-sm text-ink-2">
             {constraintsLine(t.constraints)}
-            {t.budgetUsd ? ` · budget $${t.budgetUsd}` : ""}
+            {t.budgetUsd ? ` · budget ${formatUsd(t.budgetUsd)}` : ""}
           </p>
         </div>
         <div className="flex flex-wrap gap-3 lg:justify-end">{!terminal && t.status !== "draft" ? <CancelRun id={id} /> : null}</div>
