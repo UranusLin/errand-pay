@@ -795,6 +795,11 @@ func (rn *run) pay(ctx context.Context, quoteID string) toolOutcome {
 				return toolOutcome{end: ctx.Err()}
 			}
 			rn.log.Warn("agent payment not submitted", "quote", quoteID, "err", err)
+			if !preSubmit(err) {
+				// The error came from inside the relayer submit: a row may
+				// still be committing. Unknown until a later lookup settles it.
+				return rn.resolveInsideSubmitError(ctx, vq, quoteID, key)
+			}
 			// Did the relayer keep a row anyway? Only a confirmed absence resolves the attempt.
 			return rn.resolveAfterSubmitError(ctx, vq, quoteID, key)
 		}
@@ -832,6 +837,49 @@ func (rn *run) resolveAfterSubmitError(ctx context.Context, vq verifiedQuote, qu
 	}
 }
 
+// resolveInsideSubmitError handles an error from inside the relayer submit
+// (after signing). The attempt is recorded "unknown" with the time, then
+// resolved like any unknown payment: a "no row" lookup counts only once a
+// second lookup at least Timing.SubmitRecheck later agrees.
+func (rn *run) resolveInsideSubmitError(ctx context.Context, vq verifiedQuote, quoteID, key string) toolOutcome {
+	p := stepPayment{Status: "unknown", IdempotencyKey: key, UncertainAt: rn.s.d.Now().UnixMilli()}
+	if e := rn.recordPayment(ctx, vq, quoteID, p); e != nil {
+		return toolOutcome{end: e}
+	}
+	out, notReceived := rn.resolveSubmission(ctx, quoteID)
+	if notReceived {
+		return rn.infraFailure(quoteID)
+	}
+	return out
+}
+
+// preSubmitError is a submit failure before anything reached the relayer
+// (head time, nonce, hashing, signing): nothing can have been stored.
+type preSubmitError struct{ err error }
+
+func (e *preSubmitError) Error() string { return e.err.Error() }
+func (e *preSubmitError) Unwrap() error { return e.err }
+
+// preSubmit reports whether a submit error is known to precede the relayer
+// insert: our own pre-relay steps, or vaultops' validation before it calls the
+// relayer. Anything else may have left a row behind.
+func preSubmit(err error) bool {
+	var pe *preSubmitError
+	if errors.As(err, &pe) {
+		return true
+	}
+	for _, v := range []error{
+		vaultops.ErrNoAction, vaultops.ErrDeadlineExpired, vaultops.ErrDeadlineTooFar, vaultops.ErrTaskMismatch,
+		vaultops.ErrUnknownVault, vaultops.ErrVaultNotDeployed, vaultops.ErrTaskNotFound, vaultops.ErrBadSigner,
+		vaultops.ErrSelectorNotAllowed, vaultops.ErrNestedRelay,
+	} {
+		if errors.Is(err, v) {
+			return true
+		}
+	}
+	return false
+}
+
 // resolveSubmission settles a "submitting" or "unknown" payment from the
 // relayer: a row under its idempotency key is adopted (then waited for and
 // classified); a confirmed absence makes it not_submitted (notReceived true:
@@ -856,6 +904,32 @@ func (rn *run) resolveSubmission(ctx context.Context, quoteID string) (out toolO
 			return toolOutcome{end: e}, false
 		}
 		return rn.settle(ctx, vq, quoteID, res), false
+	case errors.Is(err, relayer.ErrNotFound) && ps.UncertainAt != 0:
+		// The submit failed inside the relayer: ask again once the recheck
+		// time has passed since that failure.
+		wait := time.Duration(ps.UncertainAt)*time.Millisecond + rn.s.r.tm.SubmitRecheck - time.Duration(rn.s.d.Now().UnixMilli())*time.Millisecond
+		if wait > 0 {
+			if err := rn.s.r.d.Sleep(ctx, wait); err != nil {
+				return toolOutcome{end: ctx.Err()}, false
+			}
+		}
+		res, err = rn.s.r.d.Relayer.Lookup(ctx, key)
+		switch {
+		case err == nil:
+			if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{RelayTxID: res.ID.String(), Status: "submitted", IdempotencyKey: key}); e != nil {
+				return toolOutcome{end: e}, false
+			}
+			return rn.settle(ctx, vq, quoteID, res), false
+		case errors.Is(err, relayer.ErrNotFound):
+			if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{Status: "not_submitted", IdempotencyKey: key}); e != nil {
+				return toolOutcome{end: e}, false
+			}
+			return toolOutcome{}, true
+		}
+		if ctx.Err() != nil {
+			return toolOutcome{end: ctx.Err()}, false
+		}
+		return terr("payment_unavailable", "the payment state is still unknown; call pay again with the same quoteId later"), false
 	case errors.Is(err, relayer.ErrNotFound):
 		if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{Status: "not_submitted", IdempotencyKey: key}); e != nil {
 			return toolOutcome{end: e}, false
@@ -885,11 +959,11 @@ func (rn *run) infraFailure(quoteID string) toolOutcome {
 func (rn *run) submit(ctx context.Context, vq verifiedQuote, key string) (relayer.Result, error) {
 	head, err := rn.s.r.d.Vault.HeadTime(ctx)
 	if err != nil {
-		return relayer.Result{}, err
+		return relayer.Result{}, &preSubmitError{err}
 	}
 	var nb [16]byte
 	if _, err := rand.Read(nb[:]); err != nil {
-		return relayer.Result{}, err
+		return relayer.Result{}, &preSubmitError{err}
 	}
 	req := vaultops.SessionOpRequest{
 		Vault: rn.task.Vault, TaskID: rn.chainTask, Nonce: new(big.Int).SetBytes(nb[:]),
@@ -898,17 +972,17 @@ func (rn *run) submit(ctx context.Context, vq verifiedQuote, key string) (relaye
 	dom := eip712.VaultDomain(rn.s.r.d.ChainID, rn.task.Vault)
 	ah, err := req.Action.Hash(dom)
 	if err != nil {
-		return relayer.Result{}, err
+		return relayer.Result{}, &preSubmitError{err}
 	}
 	digest, err := eip712.SessionOpDigest(dom, rn.chainTask, ah, req.Nonce, req.Deadline)
 	if err != nil {
-		return relayer.Result{}, err
+		return relayer.Result{}, &preSubmitError{err}
 	}
 	if rn.sign == nil {
-		return relayer.Result{}, errors.New("no session key")
+		return relayer.Result{}, &preSubmitError{errors.New("no session key")}
 	}
 	if req.Signature, err = rn.sign(digest); err != nil {
-		return relayer.Result{}, errors.New("signing failed")
+		return relayer.Result{}, &preSubmitError{errors.New("signing failed")}
 	}
 	return rn.s.r.d.Relay.RelaySessionOp(ctx, req)
 }

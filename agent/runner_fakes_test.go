@@ -587,6 +587,7 @@ func newRunHarness(t *testing.T, steps []func(agent.ModelRequest) (agent.ModelRe
 			Timing: agent.Timing{
 				WaitTimeout: 2 * time.Second, OrderPollFor: 300 * time.Millisecond, OrderPollEvery: 10 * time.Millisecond,
 				ParkPoll: 20 * time.Millisecond, ResyncEvery: 50 * time.Millisecond, CancelWait: 5 * time.Second, ChainLag: 5 * time.Millisecond,
+				SubmitRecheck: 20 * time.Millisecond,
 			},
 		},
 	}

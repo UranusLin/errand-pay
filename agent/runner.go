@@ -144,6 +144,10 @@ type Timing struct {
 	ResyncEvery    time.Duration // Watch reconciles with the database this often (60 s)
 	CancelWait     time.Duration // Cancel waits this long for the goroutine (10 s)
 	ChainLag       time.Duration // pause between chain reads that tolerate node lag (500 ms)
+	// SubmitRecheck is how long after an error inside the relayer submit a
+	// "no row" lookup must be repeated before the payment counts as not
+	// submitted (5 s; the relayer may still be committing the row).
+	SubmitRecheck time.Duration
 }
 
 func (t Timing) withDefaults() Timing {
@@ -159,6 +163,7 @@ func (t Timing) withDefaults() Timing {
 	def(&t.ResyncEvery, 60*time.Second)
 	def(&t.CancelWait, 10*time.Second)
 	def(&t.ChainLag, 500*time.Millisecond)
+	def(&t.SubmitRecheck, 5*time.Second)
 	return t
 }
 
@@ -178,6 +183,19 @@ type RunnerDeps struct {
 	Effort  string // output_config.effort for runner turns (default "medium")
 	// MaxTokens per model turn (default 8192; thinking counts toward it).
 	MaxTokens int
+	// Sleep waits d or until ctx ends (default: a timer). Tests inject it.
+	Sleep func(ctx context.Context, d time.Duration) error
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 // ---- service-level runner state ----------------------------------------------
@@ -248,6 +266,9 @@ func newRunnerState(d RunnerDeps) (*runnerState, error) {
 	}
 	if d.MaxTokens <= 0 {
 		d.MaxTokens = 8192
+	}
+	if d.Sleep == nil {
+		d.Sleep = sleepCtx
 	}
 	base, stop := context.WithCancel(context.Background())
 	return &runnerState{
@@ -1060,6 +1081,10 @@ type stepPayment struct {
 	ErrorName      string `json:"errorName,omitempty"`
 	Reason         string `json:"reason,omitempty"`
 	CreatedAt      uint64 `json:"approvalCreatedAt,omitempty"`
+	// UncertainAt (unix ms, service clock) marks an "unknown" payment whose
+	// submit failed inside the relayer: a "no row" answer is trusted only
+	// Timing.SubmitRecheck after it.
+	UncertainAt int64 `json:"uncertainAt,omitempty"`
 }
 
 type stepError struct {
@@ -1084,12 +1109,13 @@ type quoteNote struct {
 }
 
 type payState struct {
-	Key       string // idempotency key of the latest attempt
-	Attempt   int
-	RelayID   uuid.UUID
-	Status    string
-	Blocked   bool
-	ErrorName string
+	UncertainAt int64  // see stepPayment.UncertainAt
+	Key         string // idempotency key of the latest attempt
+	Attempt     int
+	RelayID     uuid.UUID
+	Status      string
+	Blocked     bool
+	ErrorName   string
 }
 
 type paidOrder struct {
@@ -1189,6 +1215,12 @@ func (s *runState) applyPayment(p stepPayment) {
 	}
 	ps.Status = p.Status
 	ps.ErrorName = p.ErrorName
+	switch {
+	case p.Status != "unknown":
+		ps.UncertainAt = 0
+	case p.UncertainAt != 0:
+		ps.UncertainAt = p.UncertainAt
+	}
 	if p.Blocked {
 		ps.Blocked = true
 	}

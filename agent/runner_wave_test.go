@@ -3,13 +3,16 @@ package agent_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/UranusLin/errand-pay/agent"
+	"github.com/UranusLin/errand-pay/core/relayer"
 	"github.com/UranusLin/errand-pay/core/vaultops"
 )
 
@@ -148,4 +151,108 @@ func TestStore_appendStepIfLiveSkipsFinishedTasks(t *testing.T) {
 	if _, err := s.AppendStepIfLive(ctx, uuid.New(), agent.StepStatus, map[string]any{}); !errors.Is(err, agent.ErrNotFound) {
 		t.Fatalf("unknown task: %v", err)
 	}
+}
+
+// lateLookup hides the relayer's row from the first n lookups (a row still
+// being committed when the submit call returned an error).
+type lateLookup struct {
+	*fakeRelay
+	mu   sync.Mutex
+	hide int
+	seen int
+}
+
+func (l *lateLookup) Lookup(ctx context.Context, key string) (relayer.Result, error) {
+	l.mu.Lock()
+	l.seen++
+	hidden := l.seen <= l.hide
+	l.mu.Unlock()
+	if hidden {
+		return relayer.Result{}, fmt.Errorf("lookup: %w", relayer.ErrNotFound)
+	}
+	return l.fakeRelay.Lookup(ctx, key)
+}
+
+func paymentStatuses(h *runHarness) string {
+	var out []string
+	for _, p := range h.payloads(agent.StepPayment) {
+		out = append(out, p["status"].(string))
+	}
+	return strings.Join(out, ",")
+}
+
+// sleepRecorder replaces the runner's sleep: it records each wait and moves the
+// service clock by it.
+func sleepRecorder(h *runHarness, waits *[]time.Duration) func(context.Context, time.Duration) error {
+	var mu sync.Mutex
+	return func(_ context.Context, d time.Duration) error {
+		mu.Lock()
+		*waits = append(*waits, d)
+		mu.Unlock()
+		h.advance(d)
+		return nil
+	}
+}
+
+// Prelive wave F2: an error from inside the relayer submit is not resolved by
+// one "no row" lookup. The payment is recorded unknown; a second lookup at
+// least SubmitRecheck later decides.
+func TestPay_insideSubmitErrorNeedsSecondLookup(t *testing.T) {
+	t.Run("row appears on the second lookup", func(t *testing.T) {
+		h := newRunHarness(t, []step{search("Aevum Air"), quote("Aevum Air", "off_a1"), pay("q_off_a1"), orderOf(), finish("booked")})
+		bookedOrders(h.a)
+		var waits []time.Duration
+		h.deps.Runner.Timing.SubmitRecheck = 5 * time.Second
+		h.deps.Runner.Sleep = sleepRecorder(h, &waits)
+		h.relay.afterAccept = func(context.Context) error { return errors.New("relayer: commit acknowledgement lost") }
+		// Lookups: before submit (none yet), right after the error (hidden), then the recheck.
+		h.deps.Runner.Relayer = &lateLookup{fakeRelay: h.relay, hide: 2}
+		h.svc = h.newService()
+		h.start()
+		h.wait()
+		h.wantStatus(agent.StatusSucceeded)
+		if got := paymentStatuses(h); got != "submitting,unknown,submitted,paid" {
+			t.Fatalf("payment statuses = %s", got)
+		}
+		if len(waits) != 1 || waits[0] < 5*time.Second {
+			t.Fatalf("recheck waits = %v, want one wait of at least 5s", waits)
+		}
+		if calls, _ := h.relay.count(); calls != 1 {
+			t.Fatalf("relay submissions = %d, want 1", calls)
+		}
+	})
+	t.Run("still absent after the recheck", func(t *testing.T) {
+		h := newRunHarness(t, []step{search("Aevum Air"), quote("Aevum Air", "off_a1"), pay("q_off_a1"), finish("gave_up")})
+		var waits []time.Duration
+		h.deps.Runner.Timing.SubmitRecheck = 5 * time.Second
+		h.deps.Runner.Sleep = sleepRecorder(h, &waits)
+		h.relay.outcome = func(int, vaultops.SessionOpRequest) string { return "infra" }
+		h.svc = h.newService()
+		h.start()
+		h.wait()
+		if got := paymentStatuses(h); got != "submitting,unknown,not_submitted" {
+			t.Fatalf("payment statuses = %s", got)
+		}
+		if len(waits) != 1 || waits[0] < 5*time.Second {
+			t.Fatalf("recheck waits = %v", waits)
+		}
+		if res := lastResult(t, h.model, 3); !res.IsError || !strings.Contains(res.Text, "payment_unavailable") {
+			t.Fatalf("pay result = %+v", res)
+		}
+	})
+	t.Run("pre-submit validation error stays definitive", func(t *testing.T) {
+		h := newRunHarness(t, []step{search("Aevum Air"), quote("Aevum Air", "off_a1"), pay("q_off_a1"), finish("gave_up")})
+		var waits []time.Duration
+		h.deps.Runner.Sleep = sleepRecorder(h, &waits)
+		h.relay.beforeAccept = func(context.Context) error { return vaultops.ErrDeadlineTooFar }
+		h.svc = h.newService()
+		h.start()
+		h.wait()
+		if got := paymentStatuses(h); got != "submitting,not_submitted" {
+			t.Fatalf("payment statuses = %s", got)
+		}
+		if len(waits) != 0 {
+			t.Fatalf("a pre-submit error must not wait: %v", waits)
+		}
+	})
 }
