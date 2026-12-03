@@ -13,7 +13,7 @@ import {
   type FormErrors,
   type IntentFormValues,
 } from "@/lib/agent";
-import { formatDual, tryParseUnits, usdToBase } from "@/lib/amount";
+import { canonicalUsd, formatDual, tryParseUnits, usdToBase } from "@/lib/amount";
 import { cx } from "../ui";
 
 function localToday(): string {
@@ -108,6 +108,14 @@ export function IntentForm({
     setTouched((t) => ({ ...t, [k]: true }));
     onChange({ ...values, [k]: v });
   };
+  // "300" → "300.00" when the field is left (only for a valid amount; errors stay as typed).
+  const normalizeUsd = (k: "budgetUsd" | "maxPerPurchaseUsd") => {
+    const v = values[k];
+    if (/^\d{1,9}(\.\d{1,2})?$/.test(v) && tryParseUnits(v, 2).ok) {
+      const c = canonicalUsd(v);
+      if (c !== v) onChange({ ...values, [k]: c });
+    }
+  };
   const budgetHint = dualHint(values.budgetUsd, rate);
   const maxHint = dualHint(values.maxPerPurchaseUsd, rate);
 
@@ -134,6 +142,7 @@ export function IntentForm({
               autoComplete="off"
               value={values.budgetUsd}
               onChange={(e) => set("budgetUsd", e.target.value.trim())}
+              onBlur={() => normalizeUsd("budgetUsd")}
               aria-invalid={!!err("budgetUsd") || undefined}
               aria-describedby={describedBy(ids("budget"), true, err("budgetUsd"))}
               className="num min-h-16 w-full min-w-0 bg-transparent px-2 text-4xl font-medium text-ink outline-none"
@@ -157,6 +166,7 @@ export function IntentForm({
               autoComplete="off"
               value={values.maxPerPurchaseUsd}
               onChange={(e) => set("maxPerPurchaseUsd", e.target.value.trim())}
+              onBlur={() => normalizeUsd("maxPerPurchaseUsd")}
               aria-invalid={!!err("maxPerPurchaseUsd") || undefined}
               aria-describedby={describedBy(ids("max"), true, err("maxPerPurchaseUsd"))}
               className="num min-h-10 w-full min-w-0 bg-transparent px-2 text-lg text-ink outline-none"

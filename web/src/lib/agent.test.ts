@@ -337,6 +337,19 @@ describe("hashes match the Go implementation (vectors printed from core/commerce
   });
 });
 
+describe("merchantsInProblem", () => {
+  it("names refused merchants only by validated address from the merchants field", async () => {
+    const { merchantsInProblem } = await import("./agent");
+    expect(
+      merchantsInProblem([
+        { field: "merchants", message: `not on the payee allowlist: ${SHADY.toLowerCase()}, 0x12, ${AEVUM}` },
+        { field: "budgetUsd", message: AEVUM },
+      ]),
+    ).toEqual([SHADY, AEVUM]);
+    expect(merchantsInProblem(undefined)).toEqual([]);
+  });
+});
+
 describe("task views", () => {
   const view = {
     id: UUID,

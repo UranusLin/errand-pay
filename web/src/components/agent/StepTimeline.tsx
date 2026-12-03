@@ -215,7 +215,7 @@ function TxLink({ hash, label = "Transaction" }: { hash: string | null; label?: 
   const href = hash ? explorerTx(hash) : null;
   if (!href || !hash) return null;
   return (
-    <ExternalLink href={href} className="num text-xs text-ink-2">
+    <ExternalLink href={href} className="num text-xs text-ink-2" title={hash}>
       {label} {hash.slice(0, 10)}…
     </ExternalLink>
   );

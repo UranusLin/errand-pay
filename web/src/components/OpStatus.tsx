@@ -175,7 +175,7 @@ export function OpStatus({ state, success, className, onRetry, focusSummary = fa
       <span className={cx(tone === "fail" ? "text-fail" : "text-ink-2")}>{text}</span>
       {state.state === "signing" ? <SigningSummary summary={state.summary} focus={focusSummary} /> : null}
       {hash ? (
-        <ExternalLink href={explorerTx(hash)} className="num text-xs text-ink-2">
+        <ExternalLink href={explorerTx(hash)} className="num text-xs text-ink-2" title={hash}>
           {`${hash.slice(0, 10)}…`}
         </ExternalLink>
       ) : null}

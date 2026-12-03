@@ -90,9 +90,12 @@ function ResultCard({ t, rate }: { t: AgentTask; rate: string | null }) {
             </Link>
           ) : null}
           {r.txHash ? (
-            <ExternalLink href={explorerTx(r.txHash)} className="num text-xs text-ink-2">
-              Payment tx {r.txHash.slice(0, 10)}…
-            </ExternalLink>
+            <span className="inline-flex items-center gap-2">
+              <ExternalLink href={explorerTx(r.txHash)} className="num text-xs text-ink-2" title={r.txHash}>
+                Payment tx {r.txHash.slice(0, 10)}…
+              </ExternalLink>
+              <CopyButton value={r.txHash} />
+            </span>
           ) : null}
         </div>
       </div>

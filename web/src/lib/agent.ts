@@ -472,6 +472,19 @@ export function fieldErrorsFromProblem(fields: { field: string; message: string 
   return e;
 }
 
+/**
+ * The merchant addresses an `agent-merchant-not-allowed` (or a merchants validation) problem
+ * names in its field data, validated and checksummed; shown as text with their directory names.
+ */
+export function merchantsInProblem(fields: { field: string; message: string }[] | undefined): string[] {
+  const out = new Set<string>();
+  for (const f of fields ?? []) {
+    if (f.field !== "merchants") continue;
+    for (const m of f.message.match(/0x[0-9a-fA-F]{40}/g) ?? []) if (isAddress(m, { strict: false })) out.add(getAddress(m));
+  }
+  return [...out];
+}
+
 /* ------------------------------------------------------------------ createTask signing */
 
 /** The confirm response disagrees with what the owner confirmed: refused before verification. */

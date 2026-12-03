@@ -157,11 +157,12 @@ export function Skeleton({ className }: { className?: string }) {
 /* ------------------------------------------------------------------ links / copy */
 
 /** External link (new tab, noopener). A null href (an unvalidated value) renders plain text. */
-export function ExternalLink({ href, children, className }: { href: string | null; children: ReactNode; className?: string }) {
-  if (!href) return <span className={className}>{children}</span>;
+export function ExternalLink({ href, children, className, title }: { href: string | null; children: ReactNode; className?: string; title?: string }) {
+  if (!href) return <span className={className} title={title}>{children}</span>;
   return (
     <a
       href={href}
+      title={title}
       target="_blank"
       rel="noopener noreferrer"
       className={cx("underline decoration-rule-strong underline-offset-4 hover:decoration-current", className)}

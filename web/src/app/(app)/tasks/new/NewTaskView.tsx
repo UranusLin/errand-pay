@@ -14,6 +14,7 @@ import {
   demoRateOf,
   draftToForm,
   fieldErrorsFromProblem,
+  merchantsInProblem,
   parseDraftResponse,
   toConfirmInput,
   validateForm,
@@ -68,6 +69,12 @@ export function NewTaskView() {
     }
   }, [st, phase, router, op.state]);
 
+  // A refused merchant, named by address in the problem's field data.
+  const notAllowed =
+    op.state.state === "error" && op.state.problem && ["agent-merchant-not-allowed", "validation-failed"].includes(problemKind(op.state.problem))
+      ? merchantsInProblem(op.state.problem.fields)
+      : [];
+  const merchantNames = new Map((draftRaw?.merchants ?? []).map((m) => [m.merchant.toLowerCase(), m.name]));
   // A validation-failed confirm maps back onto the form.
   const serverErrors: FormErrors =
     op.state.state === "error" && op.state.problem && problemKind(op.state.problem) === "validation-failed" ? fieldErrorsFromProblem(op.state.problem.fields) : {};
@@ -222,6 +229,17 @@ export function NewTaskView() {
                   )}
                 </p>
               </div>
+              {notAllowed.length ? (
+                <p className="mt-2 text-sm text-ink" data-testid="not-allowed-merchants">
+                  Not on your vault&apos;s allowlist:{" "}
+                  {notAllowed.map((a, i) => (
+                    <span key={a}>
+                      {i ? ", " : ""}
+                      {merchantNames.get(a.toLowerCase()) ?? "merchant"} <span className="num text-xs break-all">{a}</span>
+                    </span>
+                  ))}
+                </p>
+              ) : null}
               <OpStatus state={op.state} success="Task created on chain. Opening the console…" onRetry={() => void confirm()} focusSummary />
               {showAll && Object.keys(errorsNow).length ? <p className="mt-2 text-sm text-fail">Fix the highlighted fields first.</p> : null}
             </div>
