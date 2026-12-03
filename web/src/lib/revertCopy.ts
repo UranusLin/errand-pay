@@ -1,3 +1,4 @@
+import { hasCopy, lookupCopy } from "./copy";
 /**
  * Plain-language copy for the contracts' custom errors. One table for owner operations (the op
  * status strip) and for agent payments the vault refused (the "Blocked by your vault" row).
@@ -58,7 +59,7 @@ export function safeErrorName(n: unknown): string | null {
 }
 
 export function revertCopy(errorName?: string, reason?: string): string {
-  if (errorName && REVERT_COPY[errorName]) return REVERT_COPY[errorName]!;
+  if (hasCopy(REVERT_COPY, errorName)) return REVERT_COPY[errorName]!;
   if (reason) return `The contract rejected it: ${reason}`;
   if (errorName) return `The contract rejected it: ${errorName}`;
   return "The transaction failed on chain.";
@@ -66,6 +67,5 @@ export function revertCopy(errorName?: string, reason?: string): string {
 
 /** One line for a blocked agent payment; never echoes the payload's free text. */
 export function blockedCopy(errorName: string | null): string {
-  if (errorName && REVERT_COPY[errorName]) return REVERT_COPY[errorName]!;
-  return "The vault's rules refused this payment.";
+  return lookupCopy(REVERT_COPY, errorName, "The vault's rules refused this payment.");
 }

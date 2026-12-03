@@ -6,7 +6,8 @@ import { formatDual, formatToken, formatUnits } from "@/lib/amount";
 import { explorerTx } from "@/lib/chain";
 import { blockedCopy } from "@/lib/revertCopy";
 import { stepErrorCopy, toolErrorCopy, type PaymentItem, type StatusLine, type TimelineItem, type ToolItem } from "@/lib/timeline";
-import { MERCHANT_STATUS } from "@/lib/orders";
+import { merchantStatusLabel } from "@/lib/orders";
+import { lookupCopy } from "@/lib/copy";
 import type { Approval } from "@/lib/approvals";
 import { ApprovalDecision } from "./ApprovalDecision";
 import { ExternalLink, StatusPill, Tick, cx } from "../ui";
@@ -95,7 +96,7 @@ const TOOL_TITLE: Record<string, (m: string) => string> = {
 
 function ToolCard({ t, rate }: { t: ToolItem; rate: string | null }) {
   const merchant = (t.view.tool === "search_flights" || t.view.tool === "get_quote" ? t.view.merchant : "") || t.merchantArg;
-  const title = (TOOL_TITLE[t.name] ?? (() => "Used a tool"))(merchant);
+  const title = lookupCopy(TOOL_TITLE, t.name, () => "Used a tool")(merchant);
   return (
     <Rail seq={t.seq}>
       <div className={cx("rounded-sm border bg-sheet", t.ok ? "border-rule" : "border-fail/40")} data-testid={`tool-${t.name}`}>
@@ -180,7 +181,7 @@ function ToolBody({ t, rate }: { t: ToolItem; rate: string | null }) {
     case "order_status":
       return (
         <p className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-rule px-3 py-2 text-sm">
-          <span className="text-ink">{MERCHANT_STATUS[v.status] ?? "Status unknown"}</span>
+          <span className="text-ink">{merchantStatusLabel(v.status)}</span>
           {v.bookingReference ? (
             <span className="num font-medium text-ink">
               Ref {v.bookingReference}

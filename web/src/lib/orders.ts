@@ -1,3 +1,4 @@
+import { lookupCopy } from "./copy";
 /**
  * Orders: the indexed escrow orders (GET /v1/orders) joined with the merchant's status
  * (GET /v1/agent/orders/{orderKey}), mapped to our own words. Merchant text is never shown:
@@ -49,7 +50,7 @@ export const ESCROW_LABEL: Record<string, { label: string; tone: "pending" | "mi
   disputed: { label: "Disputed", tone: "fail" },
   refunded: { label: "Refunded to your vault", tone: "neutral" },
 };
-export const escrowLabel = (s: string) => ESCROW_LABEL[s] ?? { label: "Unknown escrow state", tone: "neutral" as const };
+export const escrowLabel = (s: string) => lookupCopy(ESCROW_LABEL, s, { label: "Unknown escrow state", tone: "neutral" as const });
 
 /**
  * Confirm receipt / Dispute are offered while the escrow says `fulfilled`. The dispute window's
@@ -96,7 +97,8 @@ export const MERCHANT_FAILURE: Record<string, string> = {
   checking_order: "The merchant is checking the order with the airline.",
   chain_lagging: "The merchant is waiting for the chain.",
 };
-export const merchantFailureCopy = (code: string) => MERCHANT_FAILURE[code] ?? "The merchant reported a problem with this order.";
+export const merchantFailureCopy = (code: string) => lookupCopy(MERCHANT_FAILURE, code, "The merchant reported a problem with this order.");
+export const merchantStatusLabel = (status: string) => lookupCopy(MERCHANT_STATUS, status, "Status unknown");
 
 export type MerchantView =
   | { kind: "ok"; status: string; label: string; bookingReference: string; rebooked: boolean; failure: string | null }
@@ -113,7 +115,7 @@ export function parseMerchantOrder(v: unknown): MerchantView {
   return {
     kind: "ok",
     status,
-    label: MERCHANT_STATUS[status] ?? "Status unknown",
+    label: merchantStatusLabel(status),
     bookingReference: typeof o.bookingReference === "string" && BOOKING_REF.test(o.bookingReference) ? o.bookingReference : "",
     rebooked: o.rebooked === true,
     failure: failure ? merchantFailureCopy(failure) : null,

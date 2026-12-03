@@ -8,6 +8,7 @@ import { apiFetch } from "./api";
 import { AmountError, canonicalUsd, parseUnits, usdToBase } from "./amount";
 import type { Confirm, OwnerOpDeps } from "./ownerOp";
 import { cleanLabel } from "./text";
+import { lookupCopy } from "./copy";
 import type { PreparedOp } from "./verifyPrepared";
 import { VAULT_OWNER_ABI } from "./vaultAbi";
 
@@ -277,7 +278,7 @@ export function constraintsLine(c: Partial<Constraints> | null): string {
   const parts: string[] = [];
   if (c.origin && c.destination) parts.push(`${c.origin} → ${c.destination}`);
   if (c.date) parts.push(c.date);
-  if (c.cabin) parts.push(CABIN_LABEL[c.cabin as Cabin] ?? c.cabin);
+  if (c.cabin) parts.push(lookupCopy<string>(CABIN_LABEL, c.cabin, c.cabin));
   if (c.adults !== undefined) parts.push(c.adults === 1 ? "1 adult" : `${c.adults} adults`);
   if (c.maxStops !== undefined) parts.push(c.maxStops === 0 ? "nonstop" : `≤ ${c.maxStops} stop${c.maxStops === 1 ? "" : "s"}`);
   return cleanLabel(parts.join(" · "), 200);

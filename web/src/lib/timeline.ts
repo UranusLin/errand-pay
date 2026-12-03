@@ -1,3 +1,4 @@
+import { hasCopy, lookupCopy } from "./copy";
 /**
  * The task console's timeline: a reducer over stored steps (ordered and de-duplicated by seq,
  * whatever order the initial load and the stream deliver them in) and a pure projection into
@@ -515,7 +516,7 @@ const VERIFY_CODES = ["bad_quote_id", "task_mismatch", "intent_mismatch", "order
 
 export function toolErrorCopy(code: string | null): string {
   if (!code) return "The tool call failed.";
-  if (TOOL_ERROR_COPY[code]) return TOOL_ERROR_COPY[code]!;
+  if (hasCopy(TOOL_ERROR_COPY, code)) return TOOL_ERROR_COPY[code]!;
   if (VERIFY_CODES.includes(code)) return "The merchant's quote failed our checks and was discarded.";
   return "The tool call failed.";
 }
@@ -525,4 +526,4 @@ export const STEP_ERROR_COPY: Record<string, string> = {
   internal_error: "Something failed inside the agent.",
 };
 
-export const stepErrorCopy = (code: string) => STEP_ERROR_COPY[code] ?? "The agent hit an error.";
+export const stepErrorCopy = (code: string) => lookupCopy(STEP_ERROR_COPY, code, "The agent hit an error.");
