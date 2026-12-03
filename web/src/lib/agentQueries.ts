@@ -152,7 +152,7 @@ export function useMerchantOrder(order: Order, visible: boolean) {
 
 const PAGE = 200;
 
-async function loadSteps(id: string, after: number, signal: AbortSignal): Promise<{ items: RawStep[]; next: number }> {
+export async function loadSteps(id: string, after: number, signal: AbortSignal): Promise<{ items: RawStep[]; next: number }> {
   const out: RawStep[] = [];
   let cursor = after;
   for (let page = 0; page < 20; page++) {
@@ -251,4 +251,25 @@ export function useTaskSteps(id: string, live: boolean, EventSourceImpl?: EventS
   }, [id, live, generation, qc, EventSourceImpl]);
 
   return { state, status, error, retry: () => setGeneration((g) => g + 1) };
+}
+
+/**
+ * When an approval was requested (chain time), from the agent task's payment step: the
+ * approvals list itself has no timestamp. Null when unknown (no agent task, agent off).
+ */
+export function useApprovalCreatedAt(agentTaskId: string | null, approvalId: string) {
+  return useQuery({
+    queryKey: ["approval-created", agentTaskId, approvalId],
+    enabled: !!agentTaskId,
+    queryFn: async ({ signal }) => {
+      const { items } = await loadSteps(agentTaskId!, 0, signal);
+      for (const s of items) {
+        const p = s.payload as { approvalId?: unknown; approvalCreatedAt?: unknown } | null;
+        if (s.kind === "payment" && p && String(p.approvalId) === approvalId && typeof p.approvalCreatedAt === "number") return p.approvalCreatedAt;
+      }
+      return null;
+    },
+    staleTime: Infinity,
+    retry: false,
+  });
 }

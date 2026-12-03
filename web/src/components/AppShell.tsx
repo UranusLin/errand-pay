@@ -6,6 +6,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { useConnection } from "wagmi";
 import { errorMessage } from "@/lib/api";
 import { shortAddress } from "@/lib/chain";
+import { usePendingApprovals } from "@/lib/agentQueries";
 import { pendingTxs } from "@/lib/pendingTxs";
 import { useVault } from "@/lib/queries";
 import { useSession, useSessionOwner, useSignOut } from "@/lib/session";
@@ -88,6 +89,19 @@ function OwnerMismatch({ signOut }: { signOut: ReturnType<typeof useSignOut> }) 
         </button>
       </div>
     </div>
+  );
+}
+
+/** Count of approvals waiting for the owner (polls every 15 s while the tab is visible). */
+function ApprovalsBadge() {
+  const { data } = usePendingApprovals(15_000);
+  const n = data?.length ?? 0;
+  if (!n) return null;
+  return (
+    <span data-testid="approvals-badge" className="num ml-1.5 inline-flex min-w-5 items-center justify-center rounded-sm bg-pending px-1 text-[0.6875rem] font-semibold text-paper">
+      {n}
+      <span className="sr-only"> waiting</span>
+    </span>
   );
 }
 
@@ -194,6 +208,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                 )}
               >
                 {item.label}
+                {item.href === "/approvals" ? <ApprovalsBadge /> : null}
                 {active ? <span aria-hidden className="absolute inset-x-3 bottom-0 h-0.5 bg-leash" /> : null}
               </Link>
             );
