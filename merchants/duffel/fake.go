@@ -3,6 +3,7 @@ package duffel
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -402,6 +403,14 @@ func (f *Fake) CreateOrder(_ context.Context, r OrderRequest) (Order, error) {
 	if err := validateOrderRequest(r); err != nil {
 		return Order{}, err
 	}
+	for i, p := range r.Passengers {
+		if p.PhoneNumber != "" && !fakePhoneOK(p.PhoneNumber) {
+			return Order{}, &APIError{
+				Status: 422, Type: "validation_error", Code: "invalid_phone_number", Title: "Invalid phone number",
+				Message: "fake: phone_number must be a valid E.164 number", Pointer: fmt.Sprintf("/passengers/%d/phone_number", i),
+			}
+		}
+	}
 	if f.honourIdem && r.IdempotencyKey != "" {
 		if o, ok := f.findLocked(r.IdempotencyKey); ok {
 			return o, nil
@@ -475,4 +484,24 @@ func (f *Fake) CancelOrder(_ context.Context, orderID string) error {
 		}
 	}
 	return &APIError{Status: 404, Type: "invalid_request_error", Code: "not_found", Title: "Not found", Message: "order " + orderID}
+}
+
+var (
+	e164RE = regexp.MustCompile(`^\+[1-9][0-9]{6,14}$`)
+	nanpRE = regexp.MustCompile(`^\+1([2-9][0-9]{2})[2-9][0-9]{6}$`)
+)
+
+// fakePhoneOK approximates the sandbox's phone check: E.164, and a NANP
+// (+1) number needs a valid area code and exchange, area code 555 excluded.
+// Observed live: +15555550123 rejected (invalid_phone_number), +14155550123
+// accepted (an exchange of 555 is fine).
+func fakePhoneOK(p string) bool {
+	if !e164RE.MatchString(p) {
+		return false
+	}
+	if !strings.HasPrefix(p, "+1") {
+		return true
+	}
+	m := nanpRE.FindStringSubmatch(p)
+	return m != nil && m[1] != "555"
 }

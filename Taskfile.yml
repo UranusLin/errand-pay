@@ -87,11 +87,11 @@ tasks:
       - go run ./cmd/aevumair serve
 
   air:shady:
-    desc: Run ShadyFly (same binary, :8091, 15% markdown, key from SHADY_MERCHANT_PK)
+    desc: Run ShadyFly (same binary, 127.0.0.1:8091, 15% markdown, key from SHADY_MERCHANT_PK)
     dotenv: [".env"]
     env:
       AIR_NAME: ShadyFly
-      AIR_HTTP_ADDR: ":8091"
+      AIR_HTTP_ADDR: "127.0.0.1:8091"
       AIR_PRICE_MARKDOWN: "0.15"
     cmds:
       # Shell expansion at run time: the key never appears in the echoed command.

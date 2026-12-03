@@ -31,7 +31,7 @@ type Config struct {
 	Name            string            // AIR_NAME
 	MerchantKey     *ecdsa.PrivateKey // AIR_MERCHANT_PK (required)
 	Merchant        common.Address    // derived from MerchantKey
-	HTTPAddr        string            // AIR_HTTP_ADDR
+	HTTPAddr        string            // AIR_HTTP_ADDR (default 127.0.0.1:8090: quote/search are unauthenticated, so loopback unless exposed on purpose)
 	DatabaseURL     string            // AIR_DATABASE_URL, default ERRAND_DATABASE_URL
 	RPCURL          string            // AIR_RPC_URL, default ERRAND_RPC_URL
 	DeploymentsPath string            // AIR_DEPLOYMENTS, default ERRAND_DEPLOYMENTS
@@ -99,7 +99,7 @@ func LoadConfigFrom(lookup func(string) (string, bool)) (Config, error) {
 
 	c := Config{
 		Name:            str("AIR_NAME", "Aevum Air"),
-		HTTPAddr:        str("AIR_HTTP_ADDR", ":8090"),
+		HTTPAddr:        str("AIR_HTTP_ADDR", "127.0.0.1:8090"),
 		DatabaseURL:     str("AIR_DATABASE_URL", str("ERRAND_DATABASE_URL", "")),
 		RPCURL:          str("AIR_RPC_URL", str("ERRAND_RPC_URL", "https://rpc-test.qday.info")),
 		DeploymentsPath: str("AIR_DEPLOYMENTS", str("ERRAND_DEPLOYMENTS", "contracts/script/deployments/44005.json")),
@@ -119,7 +119,7 @@ func LoadConfigFrom(lookup func(string) (string, bool)) (Config, error) {
 			FamilyName: str("AIR_DEMO_PASSENGER_FAMILY_NAME", "Aevum"),
 			BornOn:     str("AIR_DEMO_PASSENGER_BORN_ON", "1990-01-01"),
 			Email:      str("AIR_DEMO_PASSENGER_EMAIL", "ada.aevum@example.com"),
-			Phone:      str("AIR_DEMO_PASSENGER_PHONE", "+15555550123"),
+			Phone:      str("AIR_DEMO_PASSENGER_PHONE", "+14155550123"),
 		},
 	}
 

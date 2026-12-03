@@ -314,3 +314,38 @@ func TestFake_findPrefersLiveOrder(t *testing.T) {
 		t.Fatalf("all cancelled: %+v", res)
 	}
 }
+
+// TestFake_rejectsInvalidPhone mirrors the sandbox: a passenger phone that is
+// not E.164, or a NANP number with area code 555, is a 422
+// validation_error/invalid_phone_number (observed live 2026-12-03 for
+// +15555550123; +14155550123, exchange 555, was accepted).
+func TestFake_rejectsInvalidPhone(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		phone string
+		ok    bool
+	}{
+		{"+14155550123", true},
+		{"+886912345678", true},
+		{"", true},
+		{"+15555550123", false},
+		{"14155550123", false},
+		{"+1415555012", false},
+		{"+0123456789", false},
+		{"+1 415 555 0123", false},
+		{"+14155550123x", false},
+		{"+11155550123", false},
+	} {
+		f := NewFake(fakeOffers())
+		r := inst("off_a", "100.00", "k")
+		r.Passengers = []Passenger{{ID: "pas_1", GivenName: "Ada", FamilyName: "Lovelace", BornOn: "1990-01-01", PhoneNumber: tc.phone}}
+		_, err := f.CreateOrder(ctx, r)
+		var ae *APIError
+		switch {
+		case tc.ok && err != nil:
+			t.Errorf("%q: %v", tc.phone, err)
+		case !tc.ok && (!errors.As(err, &ae) || ae.Status != 422 || ae.Type != "validation_error" || ae.Code != "invalid_phone_number"):
+			t.Errorf("%q: err %v, want 422 validation_error/invalid_phone_number", tc.phone, err)
+		}
+	}
+}

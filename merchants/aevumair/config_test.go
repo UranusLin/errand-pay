@@ -35,7 +35,8 @@ func TestConfig_defaults(t *testing.T) {
 		got, want any
 	}{
 		{"name", c.Name, "Aevum Air"},
-		{"addr", c.HTTPAddr, ":8090"},
+		{"addr", c.HTTPAddr, "127.0.0.1:8090"},       // loopback by default: quote/search are unauthenticated
+		{"phone", c.Passenger.Phone, "+14155550123"}, // live-verified; +1 555… is rejected by Duffel
 		{"db", c.DatabaseURL, "postgres://u:p@localhost:55432/errand"},
 		{"chain", c.ChainID, uint64(44005)},
 		{"rate", c.Rate, "0.01"},
