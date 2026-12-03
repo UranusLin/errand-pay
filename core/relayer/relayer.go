@@ -108,6 +108,9 @@ type Options struct {
 	Backend Backend
 	// Logger receives operational logs (default slog.Default()).
 	Logger *slog.Logger
+	// BindRetry is the first pause after a transient RPC error while Run
+	// binds the relayer state (default 1s; doubling, capped at 30s).
+	BindRetry time.Duration
 }
 
 func (o Options) withDefaults() Options {
@@ -137,6 +140,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.Logger == nil {
 		o.Logger = slog.Default()
+	}
+	if o.BindRetry <= 0 {
+		o.BindRetry = time.Second
 	}
 	return o
 }
@@ -319,7 +325,7 @@ func (r *Relayer) Wait(ctx context.Context, id uuid.UUID) (Result, error) {
 func (r *Relayer) Bind(ctx context.Context) error {
 	pending, err := r.eth.PendingNonceAt(ctx, r.addr)
 	if err != nil {
-		return fmt.Errorf("pending nonce: %w", err)
+		return &rpcError{fmt.Errorf("pending nonce: %w", err)}
 	}
 	bound, err := r.st.BindRelayer(ctx, r.addr, pending)
 	if err != nil {
@@ -339,17 +345,40 @@ func (r *Relayer) Bind(ctx context.Context) error {
 	return nil
 }
 
+// rpcError marks a node call failure in Bind (transient: Run retries it).
+type rpcError struct{ err error }
+
+func (e *rpcError) Error() string { return e.err.Error() }
+func (e *rpcError) Unwrap() error { return e.err }
+
 // Run is the single sender loop. On start it binds relayer_state to this
 // account (store.BindRelayer: raises next_nonce to the node's pending nonce,
 // resets it after a key change, and fails if the key changed while rows of the
 // old account are outstanding), then repeatedly watches `sent` rows (including ones left by a
 // previous process) and sends `queued` ones. It returns nil when ctx ends.
 func (r *Relayer) Run(ctx context.Context) error {
-	if err := r.Bind(ctx); err != nil {
+	// A transient RPC error (the node's pending nonce) is retried with
+	// backoff; a store error or a key change with outstanding rows ends Run.
+	for wait := r.opts.BindRetry; ; wait = min(wait*2, 30*time.Second) {
+		err := r.Bind(ctx)
+		if err == nil {
+			break
+		}
 		if ctx.Err() != nil {
 			return nil
 		}
-		return err
+		var re *rpcError
+		if !errors.As(err, &re) {
+			return err
+		}
+		r.log.Warn("relayer bind failed; retrying", "err", err, "in", wait)
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil
+		case <-t.C:
+		}
 	}
 
 	timer := time.NewTimer(0)
