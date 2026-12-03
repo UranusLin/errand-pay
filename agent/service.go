@@ -60,11 +60,14 @@ type Deps struct {
 	Now       func() time.Time // default time.Now
 	Rate      string           // demo rate tUSD8 per USD; default DefaultRate
 	Log       *slog.Logger     // default slog.Default()
+	// Runner enables Start/Watch/Resume/Cancel/CheckRunCaps (nil: drafting only).
+	Runner *RunnerDeps
 }
 
 // Service drafts and creates agent tasks.
 type Service struct {
 	d Deps
+	r *runnerState // nil without Deps.Runner
 }
 
 // NewService validates deps and builds a Service.
@@ -103,7 +106,15 @@ func NewService(d Deps) (*Service, error) {
 	if d.Log == nil {
 		d.Log = slog.Default()
 	}
-	return &Service{d: d}, nil
+	svc := &Service{d: d}
+	if d.Runner != nil {
+		r, err := newRunnerState(*d.Runner)
+		if err != nil {
+			return nil, err
+		}
+		svc.r = r
+	}
+	return svc, nil
 }
 
 // Typed errors. The HTTP layer maps PromptError and ValidationError to 400,
