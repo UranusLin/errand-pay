@@ -152,3 +152,93 @@ func TestService_secondStartIsNoop(t *testing.T) {
 		t.Fatalf("model requests = %d (a second goroutine ran)", n)
 	}
 }
+
+func chainOpenSteps(h *runHarness) []map[string]any {
+	var out []map[string]any
+	for _, p := range h.payloads(agent.StepStatus) {
+		if p["event"] == agent.EventChainTaskOpen {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// Prelive wave H: the owner cancels while the createTask signature is pending,
+// then the createTask lands. The watcher does not run the task; it appends
+// ONE status step telling the owner to close it.
+func TestWatch_createdAfterCancelIsNotedOnce(t *testing.T) {
+	t.Run("event", func(t *testing.T) {
+		h := newRunHarness(t, []step{finish("gave_up")})
+		onchain := hideOnChain(h)
+		watch(t, h)
+		if err := h.svc.Cancel(context.Background(), ownerA, h.id); err != nil {
+			t.Fatal(err)
+		}
+		h.vault.mu.Lock()
+		h.vault.tasks[h.chain] = onchain
+		h.vault.mu.Unlock()
+		h.events.publish(taskCreated(h, runVault, h.sessAddr))
+		waitFor(t, "chain_task_open step", func() bool { return len(chainOpenSteps(h)) == 1 })
+		h.events.publish(taskCreated(h, runVault, h.sessAddr))
+		time.Sleep(150 * time.Millisecond) // the second event and a few resyncs
+		steps := chainOpenSteps(h)
+		if len(steps) != 1 || steps[0]["chainTaskOpen"] != true ||
+			steps[0]["message"] != "This task was created on chain after it was cancelled here. Close the task to reclaim its budget." {
+			t.Fatalf("steps = %v", steps)
+		}
+		if st := h.task().Status; st != agent.StatusCancelled {
+			t.Fatalf("status = %s", st)
+		}
+		if n := len(h.model.Requests()); n != 0 {
+			t.Fatalf("model called %d times", n)
+		}
+	})
+	t.Run("resync", func(t *testing.T) {
+		h := newRunHarness(t, []step{finish("gave_up")})
+		onchain := hideOnChain(h)
+		if err := h.svc.Cancel(context.Background(), ownerA, h.id); err != nil {
+			t.Fatal(err)
+		}
+		watch(t, h)
+		time.Sleep(80 * time.Millisecond)
+		if n := len(chainOpenSteps(h)); n != 0 {
+			t.Fatalf("noted before the chain task exists: %d", n)
+		}
+		h.vault.mu.Lock()
+		h.vault.tasks[h.chain] = onchain
+		h.vault.mu.Unlock()
+		waitFor(t, "chain_task_open step from resync", func() bool { return len(chainOpenSteps(h)) == 1 })
+	})
+	t.Run("closed on chain is not noted", func(t *testing.T) {
+		h := newRunHarness(t, []step{finish("gave_up")})
+		onchain := hideOnChain(h)
+		if err := h.svc.Cancel(context.Background(), ownerA, h.id); err != nil {
+			t.Fatal(err)
+		}
+		onchain.Closed = true
+		h.vault.mu.Lock()
+		h.vault.tasks[h.chain] = onchain
+		h.vault.mu.Unlock()
+		watch(t, h)
+		h.events.publish(taskCreated(h, runVault, h.sessAddr))
+		time.Sleep(150 * time.Millisecond)
+		if n := len(chainOpenSteps(h)); n != 0 {
+			t.Fatalf("closed chain task noted: %d", n)
+		}
+	})
+}
+
+// A task the watcher itself failed before it ran (here: the run cap) is not
+// given a chain_task_open step: its failure already says why it did not start.
+func TestWatch_failedUnstartedIsNotNoted(t *testing.T) {
+	h := newRunHarness(t, []step{finish("gave_up")}, withLimits(agent.Limits{RunsPerHour: 1}))
+	other := running(t, h.st, h.kv, ownerA) // uses up the owner's hourly run
+	_ = other
+	h.setNow(time.Now())
+	watch(t, h)
+	waitFor(t, "failed", func() bool { return h.task().Status == agent.StatusFailed })
+	time.Sleep(150 * time.Millisecond)
+	if n := len(h.steps()); n != 0 {
+		t.Fatalf("steps on the unstarted failed task = %d", n)
+	}
+}

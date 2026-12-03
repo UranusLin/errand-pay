@@ -23,6 +23,42 @@ const (
 	failOwnerCancelled  = "cancelled by the owner"
 )
 
+// EventChainTaskOpen is the status step event written once on a task that
+// ended here without running while its on-chain task was created (and is
+// open): the owner must close it to reclaim the budget.
+const EventChainTaskOpen = "chain_task_open"
+
+// Texts of the chain_task_open step, by the task's final status. A task that
+// never ran can only be failed by the watcher itself (FailUnstarted), which
+// happens because its createTask was seen, never before it: failed tasks
+// already say why they did not start and are not noted again.
+var chainTaskOpenText = map[Status]string{
+	StatusCancelled: "This task was created on chain after it was cancelled here. Close the task to reclaim its budget.",
+	StatusExpired:   "This task was created on chain after it expired here. Close the task to reclaim its budget.",
+}
+
+// strandedLookback bounds the resync's search for ended tasks whose on-chain
+// task appeared later (task expiry is at most 2 h; createTask after expiry
+// cannot succeed).
+const strandedLookback = 24 * time.Hour
+
+// noteChainTaskOpen writes the chain_task_open step (once) when task ended
+// without running and its on-chain task exists and is open. No on-chain action.
+func (s *Service) noteChainTaskOpen(ctx context.Context, task Task) {
+	text, ok := chainTaskOpenText[task.Status]
+	if !ok || task.RunStartedAt != nil || task.ChainTaskID == nil {
+		return
+	}
+	onchain, err := s.r.d.Vault.Task(ctx, task.Vault, *task.ChainTaskID)
+	if err != nil || onchain.SessionKey == (common.Address{}) || onchain.Closed {
+		return // not readable now (the resync retries), not created, or already closed
+	}
+	if _, err := s.r.d.Store.AppendStatusOnce(ctx, task.ID, EventChainTaskOpen,
+		stepStatus{Event: EventChainTaskOpen, Message: text, ChainTaskOpen: true}); err != nil {
+		s.d.Log.Error("agent: note open chain task", "task", task.ID, "err", err)
+	}
+}
+
 // Watch drives runs from indexer events until ctx ends: TaskCreated starts a
 // run, ApprovalResolved wakes a parked run, TaskClosed/TaskRevoked stop a run
 // (status cancelled, key wiped). It reconciles with the database and the chain
@@ -121,8 +157,11 @@ func (s *Service) handleEvent(ctx context.Context, ev store.Event) {
 			return
 		}
 		task, ok := s.taskOf(ctx, *ev.Vault, p.TaskID)
-		if ok && task.Status == StatusAwaitingSignature {
+		switch {
+		case ok && task.Status == StatusAwaitingSignature:
 			s.beginRun(ctx, task, p.SessionKey)
+		case ok && task.Status.Terminal():
+			s.noteChainTaskOpen(ctx, task)
 		}
 	case "ApprovalResolved":
 		var p struct {
@@ -235,6 +274,7 @@ func (s *Service) resync(ctx context.Context) {
 		return
 	}
 	now := s.d.Now()
+	defer s.resyncStranded(ctx, now)
 	for _, t := range tasks {
 		if ctx.Err() != nil {
 			return
@@ -263,5 +303,26 @@ func (s *Service) resync(ctx context.Context) {
 				s.d.Log.Error("agent: resume run", "task", t.ID, "err", err)
 			}
 		}
+	}
+}
+
+// resyncStranded catches TaskCreated events missed for tasks that ended
+// without running (see noteChainTaskOpen).
+func (s *Service) resyncStranded(ctx context.Context, now time.Time) {
+	if ctx.Err() != nil {
+		return
+	}
+	tasks, err := s.r.d.Store.UnstartedEndedTasks(ctx, now.Add(-strandedLookback))
+	if err != nil {
+		if ctx.Err() == nil {
+			s.d.Log.Error("agent: resync ended tasks", "err", err)
+		}
+		return
+	}
+	for _, t := range tasks {
+		if ctx.Err() != nil {
+			return
+		}
+		s.noteChainTaskOpen(ctx, t)
 	}
 }

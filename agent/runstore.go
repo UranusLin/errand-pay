@@ -2,9 +2,12 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 // Runner-only Store queries. They live in their own file so store.go (Task 4)
@@ -54,4 +57,69 @@ func (s *Store) FailUnstarted(ctx context.Context, id uuid.UUID, failure string,
 		return fmt.Errorf("agent: fail unstarted task: %w", err)
 	}
 	return s.transitionResult(ctx, tag, id)
+}
+
+// UnstartedEndedTasks lists tasks that ended (cancelled or expired)
+// without ever running, that have an on-chain task id, whose expiry is at or
+// after since and that have no "chain_task_open" status step yet. These are the
+// tasks whose on-chain createTask may have landed after they ended here (at
+// most 200, oldest first).
+func (s *Store) UnstartedEndedTasks(ctx context.Context, since time.Time) ([]Task, error) {
+	rows, err := s.db.Pool().Query(ctx, `SELECT `+taskCols+` FROM agent_tasks t
+		WHERE status IN ('cancelled', 'expired') AND task_id IS NOT NULL AND run_started_at IS NULL
+		AND expires_at >= $1
+		AND NOT EXISTS (SELECT 1 FROM agent_steps s WHERE s.task = t.id AND s.kind = 'status' AND s.payload->>'event' = $2)
+		ORDER BY created_at, id LIMIT 200`, since, EventChainTaskOpen)
+	if err != nil {
+		return nil, fmt.Errorf("agent: list unstarted ended tasks: %w", err)
+	}
+	defer rows.Close()
+	var out []Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// AppendStatusOnce appends a status step with payload unless the task already
+// has a status step with the same event (checked under the task's row lock,
+// so concurrent callers write it once). ok reports whether it was written.
+func (s *Store) AppendStatusOnce(ctx context.Context, id uuid.UUID, event string, payload any) (ok bool, err error) {
+	body := Redact(payload)
+	b, err := capPayload(body)
+	if err != nil {
+		return false, fmt.Errorf("agent: marshal step: %w", err)
+	}
+	tx, err := s.db.Pool().Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("agent: append step: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var locked uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT id FROM agent_tasks WHERE id = $1 FOR NO KEY UPDATE`, id).Scan(&locked); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, ErrNotFound
+		}
+		return false, fmt.Errorf("agent: append step: %w", err)
+	}
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM agent_steps WHERE task = $1 AND kind = 'status' AND payload->>'event' = $2)`,
+		id, event).Scan(&exists); err != nil {
+		return false, fmt.Errorf("agent: append step: %w", err)
+	}
+	if exists {
+		return false, nil
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO agent_steps (task, seq, kind, payload)
+		SELECT $1, COALESCE(MAX(seq), 0) + 1, 'status', $2 FROM agent_steps WHERE task = $1`, id, b); err != nil {
+		return false, fmt.Errorf("agent: append step: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("agent: append step: %w", err)
+	}
+	return true, nil
 }

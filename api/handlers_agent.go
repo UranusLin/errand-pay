@@ -189,6 +189,9 @@ type agentTaskView struct {
 	CreatedAt      string          `json:"createdAt"`
 	Result         json.RawMessage `json:"result,omitempty"`
 	Failure        string          `json:"failure,omitempty"`
+	// ChainTaskOpen (detail only): the indexed on-chain task exists and is
+	// open (not closed or revoked).
+	ChainTaskOpen *bool `json:"chainTaskOpen,omitempty"`
 }
 
 func rfc3339(t time.Time) string { return t.UTC().Format(time.RFC3339) }
@@ -418,7 +421,23 @@ func (s *Server) handleAgentTask(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, s.newTaskView(t))
+	v := s.newTaskView(t)
+	open := false
+	if t.ChainTaskID != nil {
+		ts, err := s.store.ListTasks(r.Context(), t.Vault)
+		if err != nil {
+			s.internal(w, r, err)
+			return
+		}
+		for _, ct := range ts {
+			if ct.TaskID == *t.ChainTaskID {
+				open = ct.Status == "open"
+				break
+			}
+		}
+	}
+	v.ChainTaskOpen = &open
+	writeJSON(w, http.StatusOK, v)
 }
 
 // intParam reads an optional integer query parameter in [lo, hi].

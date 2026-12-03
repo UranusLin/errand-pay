@@ -41,6 +41,8 @@ type RunStore interface {
 	AppendStepWithSecrets(ctx context.Context, id uuid.UUID, kind StepKind, payload any, secrets ...[]byte) (int, error)
 	AppendStepIfLive(ctx context.Context, id uuid.UUID, kind StepKind, payload any) (bool, error)
 	ListSteps(ctx context.Context, id uuid.UUID, afterSeq, limit int) ([]Step, error)
+	UnstartedEndedTasks(ctx context.Context, since time.Time) ([]Task, error)
+	AppendStatusOnce(ctx context.Context, id uuid.UUID, event string, payload any) (bool, error)
 	SaveQuote(ctx context.Context, id uuid.UUID, q Quote) error
 	GetQuote(ctx context.Context, id uuid.UUID, quoteID string) (Quote, error)
 	CountRunsSince(ctx context.Context, owner common.Address, since time.Time) (int, error)
@@ -1033,6 +1035,9 @@ type stepStatus struct {
 	Approved   *bool          `json:"approved,omitempty"`
 	// Payment is set on terminal status steps when a payment exists.
 	Payment *stepPaymentRef `json:"payment,omitempty"`
+	// ChainTaskOpen is set on the chain_task_open event: the on-chain task
+	// exists and is open although this task ended without running.
+	ChainTaskOpen bool `json:"chainTaskOpen,omitempty"`
 }
 
 type stepThought struct {

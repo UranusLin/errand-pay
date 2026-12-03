@@ -239,7 +239,7 @@ Errors: 400 `validation-failed` (with `fields`); 400 `agent-merchant-not-allowed
      "failure":"..."}
 200 {"items":[ ...task views... ]}   (the list)
 ```
-`taskId` and `sessionAddress` are `null` for a draft; `result` only on success, `failure` only on failure/cancel/expiry. The session key itself is never exposed.
+`taskId` and `sessionAddress` are `null` for a draft; `result` only on success, `failure` only on failure/cancel/expiry. The session key itself is never exposed. The detail (not the list) also has `chainTaskOpen` (bool): the indexed on-chain task exists and is still open (not closed or revoked). A task cancelled or expired here before its `createTask` landed can still have an open on-chain task: the watcher then appends one `status` step `{"event":"chain_task_open","chainTaskOpen":true,"message":"This task was created on chain after it was cancelled here. Close the task to reclaim its budget."}` (`...after it expired here...` for an expired task) and takes no on-chain action; close the task from the dashboard.
 
 ### GET /v1/agent/tasks/{id}/steps?after=<seq>&limit=100
 Stored steps after `after` (a non-negative integer below 2^31; default 0), `limit` 1-200. `next` is the last returned `seq` (or `after` when none): pass it as the next `after`.
@@ -282,7 +282,7 @@ Merchant `status` values: `quoted`, `expired`, `funded`, `booking`, `fulfilled`,
 
 | kind | example payload |
 |---|---|
-| `status` | `{"event":"run_started","merchants":[{"name":"Aevum Air","address":"0x..","allowlisted":true}]}`; other events: `resumed`, `no_finish`, `waiting_approval` (`approvalId`, `message`), `approval_resolved` (`approvalId`, `approved`), `cap` (`message`), and the endings `succeeded`, `failed`, `expired`, `cancelled` (`message`) |
+| `status` | `{"event":"run_started","merchants":[{"name":"Aevum Air","address":"0x..","allowlisted":true}]}`; other events: `resumed`, `no_finish`, `chain_task_open` (`chainTaskOpen: true`, `message`; on a cancelled or expired task that never ran, see above), `waiting_approval` (`approvalId`, `message`), `approval_resolved` (`approvalId`, `approved`), `cap` (`message`), and the endings `succeeded`, `failed`, `expired`, `cancelled` (`message`; plus `payment` `{state, orderKey?, relayTxId?, approvalId?, idempotencyKey?}` when a payment exists; an in-flight payment with no relay row yet reads "relay tx pending" in the message) |
 | `thought` | `{"turn":3,"text":"Calling pay.","thinkingBlocks":1,"inputTokens":1000,"outputTokens":100,"activeMs":4200,"stopReason":"tool_use"}` |
 | `tool_call` | `{"turn":3,"id":"toolu_..","name":"pay","args":{"quoteId":"q_off_a1"}}` (`"invalid":true` when the arguments failed validation) |
 | `tool_result` | `{"id":"toolu_..","name":"get_quote","ok":true,"summary":"quote q_off_a1: $105.00 -> 1.05 tUSD8 (demo rate 1:100)","data":{...},"activeMs":4300}`; on error `{"ok":false,"code":"unknown_quote","summary":"..."}` |

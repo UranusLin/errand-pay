@@ -411,6 +411,46 @@ func TestAgentAPI_rateFromOneSource(t *testing.T) {
 	}
 }
 
+// Prelive wave H: GET /v1/agent/tasks/{id} says whether the indexed on-chain
+// task is open.
+func TestAgentAPI_chainTaskOpen(t *testing.T) {
+	fa := newFakeAgent()
+	e := agentEnv(t, fa)
+	c, owner := e.session(t)
+	id := fa.addTask(owner, agent.StatusCancelled)
+	fa.mu.Lock()
+	tk := fa.tasks[id]
+	tk.Vault = vaultFor(owner)
+	fa.tasks[id] = tk
+	fa.mu.Unlock()
+	get := func() map[string]any {
+		var out map[string]any
+		decode(t, e.call("GET", "/v1/agent/tasks/"+id.String(), nil, withCookie(c)), &out)
+		return out
+	}
+	if v := get(); v["chainTaskOpen"] != false {
+		t.Fatalf("not indexed: %v", v["chainTaskOpen"])
+	}
+	e.store.mu.Lock()
+	e.store.tasks = []store.Task{{Vault: vaultFor(owner), TaskID: common.HexToHash("0x77"), Budget: big.NewInt(1), Spent: big.NewInt(0), Status: "open"}}
+	e.store.mu.Unlock()
+	if v := get(); v["chainTaskOpen"] != true {
+		t.Fatalf("open: %v", v["chainTaskOpen"])
+	}
+	e.store.mu.Lock()
+	e.store.tasks[0].Status = "closed"
+	e.store.mu.Unlock()
+	if v := get(); v["chainTaskOpen"] != false {
+		t.Fatalf("closed: %v", v["chainTaskOpen"])
+	}
+	// The list view does not carry it.
+	var list struct{ Items []map[string]any }
+	decode(t, e.call("GET", "/v1/agent/tasks", nil, withCookie(c)), &list)
+	if _, ok := list.Items[0]["chainTaskOpen"]; ok {
+		t.Fatal("list items must not carry chainTaskOpen")
+	}
+}
+
 func TestAgentAPI_draftPromptValidation(t *testing.T) {
 	fa := newFakeAgent()
 	e := agentEnv(t, fa)
