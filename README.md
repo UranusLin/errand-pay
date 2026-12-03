@@ -106,6 +106,8 @@ task go:e2e                 # go test -tags e2e -count=1 -timeout 10m ./e2e/...
 E2E_FORK_BLOCK=<n> task go:e2e   # optional: fork at a fixed block
 ```
 
+`TestMainDemo` (`e2e/maindemo_*_test.go`, part of `task go:e2e`) runs the whole main demo on the same kind of fork: the real `errand serve` graph (relayer, indexer, API, agent service with Resume/Watch) and two real merchant services (Aevum Air and ShadyFly, `AIR_FAKE_DUFFEL=1`), with a scripted model instead of the Anthropic API. Each scenario drives the public API like the dashboard does (SIWE, draft, confirm, sign the createTask typed data, relay) and checks the chain and the API against each other. The scenarios are happy path and release, approval, blocked merchant, Duffel failure and refund, budget below fare, restart mid-payment, second pay while in flight, draft and run caps, and cross-owner isolation. After every scenario it scans for leaked session keys. One scenario: `go test -tags e2e -count=1 -run 'TestMainDemo/^g_' -v ./e2e/`. The live checklist is `docs/demo-runbook.md`.
+
 ## Web dashboard
 
 `web/` is the owner dashboard: Next.js 16 (App Router), React 19, TypeScript strict, Tailwind CSS v4, wagmi 3 + viem, TanStack Query. Design direction and tokens: `web/DESIGN.md`. The owner's wallet only signs (`personal_sign` for Sign-In with Ethereum, `eth_signTypedData_v4` for owner operations); the relayer sends every transaction.
