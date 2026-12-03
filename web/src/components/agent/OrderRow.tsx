@@ -110,6 +110,11 @@ export function OrderRow({ order, name, rate, highlighted }: { order: Order; nam
           <p className="mt-1">
             <StatusPill tone={escrow.tone}>{escrow.label}</StatusPill>
           </p>
+          {order.fulfilledAt ? (
+            <p className="mt-1 text-xs text-ink-2">
+              Delivered {new Date(order.fulfilledAt * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+            </p>
+          ) : null}
         </div>
         <div>
           <p className="label">Merchant</p>

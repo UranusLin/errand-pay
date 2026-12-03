@@ -17,6 +17,8 @@ export interface Order {
   fulfillBy: number | null;
   status: string;
   proofHash: string | null;
+  /** Unix seconds when the merchant marked it fulfilled, when the API sends it. */
+  fulfilledAt?: number;
 }
 
 const TOKEN = /^[a-z][a-z0-9_]{0,40}$/;
@@ -37,6 +39,7 @@ export function parseOrders(v: unknown): Order[] {
       fulfillBy: typeof o.fulfillBy === "number" && Number.isSafeInteger(o.fulfillBy) ? o.fulfillBy : null,
       status: typeof o.status === "string" && TOKEN.test(o.status) ? o.status : "unknown",
       proofHash: isBytes32(o.proofHash) ? o.proofHash : null,
+      ...(typeof o.fulfilledAt === "number" && Number.isSafeInteger(o.fulfilledAt) && o.fulfilledAt > 0 ? { fulfilledAt: o.fulfilledAt } : {}),
     });
   }
   return out;

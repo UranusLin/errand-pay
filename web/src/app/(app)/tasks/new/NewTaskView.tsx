@@ -11,7 +11,7 @@ import { OpStatus } from "@/components/OpStatus";
 import { Button, ErrorPanel, Skeleton } from "@/components/ui";
 import {
   confirmAndPrepare,
-  demoRateOf,
+  draftRate,
   draftToForm,
   fieldErrorsFromProblem,
   merchantsInProblem,
@@ -56,7 +56,7 @@ export function NewTaskView() {
   const onChain = payees.data ? new Map(payees.data.map((p) => [p.payee.toLowerCase(), p.allowed])) : null;
   const disagreements = draftRaw && onChain ? draftRaw.merchants.filter((m) => (onChain.get(m.merchant.toLowerCase()) ?? false) !== m.allowlisted) : [];
   const draft = draftRaw && onChain ? { ...draftRaw, merchants: draftRaw.merchants.map((m) => ({ ...m, allowlisted: onChain.get(m.merchant.toLowerCase()) ?? false })) } : draftRaw;
-  const rate = draft ? demoRateOf(draft.merchants) : null;
+  const rate = draft ? draftRate(draft) : null;
   const st = op.state.state;
   const locked = op.busy || st === "indexed" || st === "mined-not-indexed";
 

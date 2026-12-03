@@ -77,3 +77,12 @@ describe("createLimiter", () => {
     await expect(limit(async () => 2)).resolves.toBe(2);
   });
 });
+
+describe("optional fields the API may add", () => {
+  it("fulfilledAt is used when present and absent otherwise", () => {
+    const base = { orderKey: K, merchant: M, amount: "1", status: "fulfilled" };
+    expect(parseOrders({ items: [{ ...base, fulfilledAt: 1796400000 }] })[0]!.fulfilledAt).toBe(1796400000);
+    expect(parseOrders({ items: [{ ...base }] })[0]!.fulfilledAt).toBeUndefined();
+    expect(parseOrders({ items: [{ ...base, fulfilledAt: "soon" }] })[0]!.fulfilledAt).toBeUndefined();
+  });
+});

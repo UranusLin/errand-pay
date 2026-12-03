@@ -404,3 +404,15 @@ describe("task views", () => {
     expect(failureRefs("x; a payment is in flight (relay tx 00000000-0000-0000-0000-000000000000): check it")).toEqual({});
   });
 });
+
+describe("draft rate", () => {
+  it("prefers the API's top-level rate, else a merchant that agrees with the server", async () => {
+    const { draftRate, parseDraftResponse: parse } = await import("./agent");
+    const withRate = parse({ id: UUID, draft: { ...draft, rate: "0.02" } })!;
+    expect(draftRate(withRate.draft)).toBe("0.02");
+    const without = parse({ id: UUID, draft })!;
+    expect(without.draft.rate).toBeUndefined();
+    expect(draftRate(without.draft)).toBe("0.01");
+    expect(draftRate({ merchants: [{ ...draft.merchants[0]!, rateMismatch: true }] })).toBeNull();
+  });
+});

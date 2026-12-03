@@ -73,6 +73,8 @@ export interface DraftMerchant {
 }
 
 export interface Draft {
+  /** The server's demo rate, when the API sends it (preferred over the merchants' rates). */
+  rate?: string;
   constraints: Constraints;
   budgetUsd: string;
   merchants: DraftMerchant[];
@@ -228,9 +230,11 @@ export function parseDraftResponse(v: unknown): { id: string; draft: Draft } | n
   const d = obj(o?.draft);
   if (!o || !d || !isTaskUuid(o.id)) return null;
   const c = parseConstraints(d.constraints) ?? {};
+  const rate = isRate(d.rate) ? d.rate : isRate(o.rate) ? o.rate : undefined;
   return {
     id: o.id,
     draft: {
+      ...(rate ? { rate } : {}),
       constraints: {
         kind: "flight",
         origin: c.origin ?? "",
@@ -335,7 +339,12 @@ export const MAX_BUDGET_USD = "100000.00";
 export const MAX_TASK_MERCHANTS = 8;
 export const PROMPT_MAX = 500;
 
-/** The demo rate the dashboard shows: the rate of a merchant that agrees with the server. */
+/** The demo rate: the draft's own `rate` when the API sends one, else a merchant that agrees with the server. */
+export function draftRate(d: Pick<Draft, "rate" | "merchants">): string | null {
+  return d.rate ?? demoRateOf(d.merchants);
+}
+
+/** The rate of a merchant that agrees with the server. */
 export function demoRateOf(merchants: readonly Pick<DraftMerchant, "rate" | "rateMismatch">[]): string | null {
   return merchants.find((m) => !m.rateMismatch)?.rate ?? null;
 }
