@@ -216,3 +216,64 @@ func TestFinal_writeAheadOnlyWhileLive(t *testing.T) {
 		t.Fatalf("after the refused write-ahead: steps %v, %d model calls", h.kinds(), len(h.model.Requests()))
 	}
 }
+
+// Final wave G5: a relay row that ended failed or dropped is checked against
+// chain truth before the payment is unlocked: a funded escrow order for the
+// cart means paid (e.g. an earlier broadcast of the same op was mined).
+func TestFinal_failedRowButOrderFundedIsPaid(t *testing.T) {
+	for _, kind := range []string{"fail:CartUsed", "drop"} {
+		t.Run(kind, func(t *testing.T) {
+			h := newRunHarness(t, []step{search("Aevum Air"), quote("Aevum Air", "off_a1"), pay("q_off_a1"), orderOf(), finish("booked")})
+			bookedOrders(h.a)
+			h.relay.outcome = func(_ int, req vaultops.SessionOpRequest) string {
+				cart := req.Action.(vaultops.PayCart).Cart
+				h.vault.mu.Lock()
+				h.vault.charge(cart.TaskID, cart.Amount)
+				h.vault.fund(cart)
+				h.vault.mu.Unlock()
+				return kind
+			}
+			h.start()
+			h.wait()
+			h.wantStatus(agent.StatusSucceeded)
+			ps := h.payloads(agent.StepPayment)
+			if last := ps[len(ps)-1]; last["status"] != "paid" || last["orderKey"] == nil {
+				t.Fatalf("payments %v", ps)
+			}
+			for _, p := range ps {
+				if p["status"] == "rejected" || p["status"] == "not_submitted" {
+					t.Fatalf("unlocked before reading the chain: %v", ps)
+				}
+			}
+		})
+	}
+}
+
+// G5: a dropped row while the task's chain budget holds the amount but no
+// escrow order exists (an approval reservation the runner cannot identify)
+// stays unresolved: never unlocked, never re-signed.
+func TestFinal_droppedRowWithReservedBudgetStaysUnresolved(t *testing.T) {
+	h := newRunHarness(t, []step{search("Aevum Air"), quote("Aevum Air", "off_a1"), pay("q_off_a1"), quote("Aevum Air", "off_a2"), pay("q_off_a2"), finish("gave_up")})
+	h.relay.outcome = func(_ int, req vaultops.SessionOpRequest) string {
+		cart := req.Action.(vaultops.PayCart).Cart
+		h.vault.mu.Lock()
+		h.vault.charge(cart.TaskID, cart.Amount)
+		h.vault.mu.Unlock()
+		return "drop"
+	}
+	h.start()
+	h.wait()
+	h.wantStatus(agent.StatusFailed)
+	if calls, _ := h.relay.count(); calls != 1 {
+		t.Fatalf("relay calls %d, want 1", calls)
+	}
+	if b := lastResult(t, h.model, 3); !b.IsError || !strings.Contains(b.Text, "payment_unavailable") {
+		t.Fatalf("pay = %s", b.Text)
+	}
+	if b := lastResult(t, h.model, 5); !b.IsError || !strings.Contains(b.Text, "payment_in_flight") {
+		t.Fatalf("second pay = %s", b.Text)
+	}
+	if pay, _ := h.terminalStatus()["payment"].(map[string]any); pay["state"] != "in_flight" {
+		t.Fatalf("terminal status %v", h.terminalStatus())
+	}
+}

@@ -1130,6 +1130,13 @@ func (rn *run) settle(ctx context.Context, vq verifiedQuote, quoteID string, res
 		}
 		res = r
 	}
+	if res.Status == relayer.StatusFailed || res.Status == relayer.StatusDropped {
+		// Before unlocking, ask the chain: the op (or an earlier broadcast of
+		// it) may have paid or queued an approval anyway.
+		if out, decided := rn.chainTruthAfterFailure(ctx, vq, quoteID, res); decided {
+			return out
+		}
+	}
 	switch res.Status {
 	case relayer.StatusMined:
 		return rn.classifyMined(ctx, vq, quoteID, res)
@@ -1164,6 +1171,64 @@ func (rn *run) settle(ctx context.Context, vq verifiedQuote, quoteID string, res
 		}
 		return rn.infraFailure(quoteID)
 	}
+}
+
+// chainTruthAfterFailure reads chain truth for a relay row that ended failed
+// or dropped. A funded escrow order for the cart is paid; an approval
+// requested by the row's tx is parked on; budget reserved on the task with no
+// order (an approval the runner cannot identify) or an unreadable chain keeps
+// the payment unresolved ("unknown": never unlocked on an unknown). decided
+// is false only when the chain shows nothing of this payment.
+func (rn *run) chainTruthAfterFailure(ctx context.Context, vq verifiedQuote, quoteID string, res relayer.Result) (toolOutcome, bool) {
+	vs := rn.s.r.d.Vault
+	unknown := func() (toolOutcome, bool) {
+		if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{Status: "unknown", RelayTxID: res.ID.String()}); e != nil {
+			return toolOutcome{end: e}, true
+		}
+		return terr("payment_unavailable", "the payment state is unknown; call pay again with the same quoteId to check it"), true
+	}
+	key := OrderKeyOf(rn.task.Vault, vq.cart.OrderID)
+	o, err := vs.EscrowOrder(ctx, key, 0)
+	if err != nil {
+		return unknown()
+	}
+	if o.Status != 0 && o.Buyer == rn.task.Vault && o.Amount != nil && o.Amount.Cmp(vq.cart.Amount) == 0 {
+		p := stepPayment{Status: "paid", RelayTxID: res.ID.String(), OrderKey: key.Hex()}
+		if e := rn.recordPayment(ctx, vq, quoteID, p); e != nil {
+			return toolOutcome{end: e}, true
+		}
+		return toolOutcome{data: payResult{Status: "paid", OrderKey: key.Hex(), Message: "paid into escrow; use order_status with this orderKey"}, summary: "paid"}, true
+	}
+	if res.TxHash != (common.Hash{}) {
+		id, ok, err := vs.ApprovalRequested(ctx, rn.task.Vault, res.TxHash)
+		if err != nil {
+			return unknown()
+		}
+		if ok {
+			ap, err := vs.Approval(ctx, rn.task.Vault, id)
+			if err != nil {
+				return unknown()
+			}
+			if ap.TaskID == rn.chainTask && ap.OrderID == vq.cart.OrderID {
+				p := stepPayment{Status: "needs_approval", RelayTxID: res.ID.String(), ApprovalID: id, CreatedAt: ap.CreatedAt, TxHash: hashOrEmpty(res.TxHash)}
+				if e := rn.recordPayment(ctx, vq, quoteID, p); e != nil {
+					return toolOutcome{end: e}, true
+				}
+				return rn.park(ctx), true
+			}
+		}
+	}
+	// No order and no identifiable approval. Nothing else of this run holds
+	// task budget (a paid run never pays again; a declined approval releases
+	// its reservation), so budget covering this amount is its reservation.
+	t, err := vs.Task(ctx, rn.task.Vault, rn.chainTask)
+	if err != nil {
+		return unknown()
+	}
+	if t.Spent != nil && t.Spent.Cmp(vq.cart.Amount) >= 0 {
+		return unknown()
+	}
+	return toolOutcome{}, false
 }
 
 func hashOrEmpty(h common.Hash) string {
