@@ -128,7 +128,6 @@ func overrideLimits(l, o agent.Limits) agent.Limits {
 	set(&l.MaxInputTokens, o.MaxInputTokens)
 	set(&l.MaxOutputTokens, o.MaxOutputTokens)
 	set(&l.MaxSearches, o.MaxSearches)
-	set(&l.MaxPayments, o.MaxPayments)
 	set(&l.RunsPerHour, o.RunsPerHour)
 	set(&l.RunsPerDay, o.RunsPerDay)
 	if o.MaxActive > 0 {

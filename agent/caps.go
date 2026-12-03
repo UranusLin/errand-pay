@@ -10,7 +10,8 @@ import (
 )
 
 // Limits are the per-run and per-owner caps. The zero value of a field means
-// the default below.
+// the default below. A run pays at most once; that rule is built into pay
+// (already_paid), not a knob.
 type Limits struct {
 	MaxTurns        int           // model calls per run (25)
 	MaxToolCalls    int           // executed tool calls per run (40)
@@ -18,7 +19,6 @@ type Limits struct {
 	MaxOutputTokens int           // summed output tokens per run, thinking included (60,000)
 	MaxActive       time.Duration // active wall clock per run, parked time excluded (10 min)
 	MaxSearches     int           // search_flights calls per run (6)
-	MaxPayments     int           // successful payments per run (1)
 	RunsPerHour     int           // runs started per owner per hour (5)
 	RunsPerDay      int           // runs started globally per 24 h (config AgentMaxRunsPerDay, default 200)
 }
@@ -26,7 +26,7 @@ type Limits struct {
 // DefaultLimits are the caps from the plan's global constraints.
 var DefaultLimits = Limits{
 	MaxTurns: 25, MaxToolCalls: 40, MaxInputTokens: 200_000, MaxOutputTokens: 60_000,
-	MaxActive: 10 * time.Minute, MaxSearches: 6, MaxPayments: 1, RunsPerHour: 5, RunsPerDay: 200,
+	MaxActive: 10 * time.Minute, MaxSearches: 6, RunsPerHour: 5, RunsPerDay: 200,
 }
 
 func (l Limits) withDefaults() Limits {
@@ -48,9 +48,6 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.MaxSearches > 0 {
 		d.MaxSearches = l.MaxSearches
-	}
-	if l.MaxPayments > 0 {
-		d.MaxPayments = l.MaxPayments
 	}
 	if l.RunsPerHour > 0 {
 		d.RunsPerHour = l.RunsPerHour
