@@ -5,7 +5,7 @@ import { markSignedOut, probeSession } from "./session";
 import golden from "./__fixtures__/prepare-setPaused.json";
 import { FIXTURE_NOW_S, FIXTURE_VAULT } from "./__fixtures__/prepared";
 import { runOwnerOp } from "./ownerOp";
-import { MAX_ATTEMPTS, MAX_TASKS, createSignedTaskStore, newAttemptId, nextAttempt, signedTasks, summarize, type Attempt, type OpStateLike } from "./signedTasks";
+import { MAX_ATTEMPTS, MAX_TASKS, createSignedTaskStore, newAttemptId, nextAttempt, signedTasks, signingTap, summarize, type Attempt, type OpStateLike } from "./signedTasks";
 
 const ID = "5b0c2a7e-1d2f-4c3b-9a8e-7f6d5c4b3a21";
 const OWNER = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
@@ -162,8 +162,8 @@ describe("recorded synchronously at emit time, before the relay POST", () => {
         sleep: async () => {},
         uuid: () => "k",
         now: () => FIXTURE_NOW_S * 1000,
-        // The tap useOwnerOp.run passes through: called synchronously as each state is emitted.
-        onState: (state) => store.update(OWNER, ID, attemptId, { state: state.state, txId: "txId" in state ? (state.txId ?? null) : null }),
+        // The exported tap New task passes to useOwnerOp.run: called synchronously as each state is emitted.
+        onState: signingTap(store, OWNER, ID, attemptId),
       },
     );
     return { st, store, out };
@@ -238,9 +238,66 @@ describe("store hardening", () => {
     const s = createSignedTaskStore(st, () => 1);
     expect(() => s.get(OWNER, ID)).not.toThrow();
     expect(s.get(OWNER, ID)).toBeNull();
-    expect(({} as Record<string, unknown>).at).toBeUndefined(); // Object.prototype untouched
+    // Object.prototype untouched, and no hostile key became an entry or an attempt.
+    expect(Object.getOwnPropertyNames(Object.prototype)).not.toContain("attempts");
+    expect(Object.getOwnPropertyNames(Object.prototype)).not.toContain("stage");
+    expect(Object.getPrototypeOf({})).toBe(Object.prototype);
+    expect(s.get(OWNER, "__proto__")).toBeNull();
     // and it still works afterwards
     s.update(OWNER, ID, "a1", S("relaying"));
     expect(s.get(OWNER, ID)?.kind).toBe("in-flight");
+  });
+});
+
+describe("eviction never drops what may be in flight (unless everything is)", () => {
+  const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+  const mem2 = () => {
+    const m = new Map<string, string>();
+    return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v), removeItem: (k: string) => void m.delete(k) };
+  };
+
+  it("tasks: settled ones go first; an old in-flight task survives", () => {
+    let t = 0;
+    const s = createSignedTaskStore(mem2(), () => t);
+    s.update(OWNER, id(0), "a1", S("relaying")); // oldest, in flight
+    for (let n = 1; n <= MAX_TASKS + 3; n++) {
+      t = n;
+      s.update(OWNER, id(n), "a1", S("rejected"));
+    }
+    expect(s.get(OWNER, id(0))?.kind).toBe("in-flight");
+    expect(s.get(OWNER, id(1))).toBeNull();
+  });
+
+  it("tasks: when every task may be in flight, the oldest goes (documented exception)", () => {
+    let t = 0;
+    const s = createSignedTaskStore(mem2(), () => t);
+    for (let n = 0; n <= MAX_TASKS; n++) {
+      t = n;
+      s.update(OWNER, id(n), "a1", S("relaying"));
+    }
+    expect(s.get(OWNER, id(0))).toBeNull();
+    expect(s.get(OWNER, id(1))?.kind).toBe("in-flight");
+  });
+
+  it("attempts: when every attempt may be in flight, the oldest in-flight one goes", () => {
+    const s = createSignedTaskStore(mem2(), () => 1);
+    s.update(OWNER, ID, "a00", S("relaying", "X0"));
+    for (let n = 1; n <= MAX_ATTEMPTS; n++) s.update(OWNER, ID, `a${String(n).padStart(2, "0")}`, S("relaying", `X${n}`));
+    const sum = s.get(OWNER, ID);
+    expect(sum?.kind).toBe("in-flight");
+    if (sum?.kind !== "in-flight") return;
+    expect(sum.txIds).not.toContain("X0");
+    expect(sum.txIds).toHaveLength(MAX_ATTEMPTS);
+  });
+});
+
+describe("signingTap never aborts signing", () => {
+  it("swallows a throwing store and warns once", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const tap = signingTap({ update: () => { throw new Error("quota"); } }, OWNER, ID, "a1");
+    expect(() => tap({ state: "relaying" })).not.toThrow();
+    expect(() => tap({ state: "error" })).not.toThrow();
+    expect(warn.mock.calls.length).toBeLessThanOrEqual(1);
+    warn.mockRestore();
   });
 });

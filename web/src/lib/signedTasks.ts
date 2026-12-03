@@ -118,9 +118,15 @@ export function createSignedTaskStore(storage: MiniStorage | null, now: () => nu
   const save = () => {
     const m = load();
     for (const [k, v] of Object.entries(m)) if (!fresh(v)) delete m[k];
-    // At most MAX_TASKS tasks: the oldest go first.
-    const keys = Object.keys(m).sort((a, b) => m[a]!.at - m[b]!.at);
-    for (const k of keys.slice(0, Math.max(0, keys.length - MAX_TASKS))) delete m[k];
+    // At most MAX_TASKS tasks. A task that may be in flight is never evicted while another can
+    // go; only when every task may be in flight does the oldest one go (documented exception).
+    const flying = (e: Entry) => Object.values(e.attempts).some((a) => a.stage === "in-flight");
+    let keys = Object.keys(m).sort((a, b) => m[a]!.at - m[b]!.at);
+    while (keys.length > MAX_TASKS) {
+      const victim = keys.find((k) => !flying(m[k]!)) ?? keys[0]!;
+      delete m[victim];
+      keys = keys.filter((k) => k !== victim);
+    }
     try {
       storage?.setItem(KEY, JSON.stringify(m));
     } catch {
@@ -143,7 +149,8 @@ export function createSignedTaskStore(storage: MiniStorage | null, now: () => nu
       if (!next) return;
       if (prev && prev.stage === next.stage && prev.txId === next.txId) return;
       const attempts = Object.assign(Object.create(null) as Record<string, Attempt>, e.attempts, { [attemptId]: next });
-      // At most MAX_ATTEMPTS per task: drop the oldest that cannot still be in flight first.
+      // At most MAX_ATTEMPTS per task: the oldest settled attempt goes first; only when every
+      // attempt may be in flight does the oldest in-flight one go (documented exception).
       let ids = Object.keys(attempts);
       while (ids.length > MAX_ATTEMPTS) {
         const victim = ids.find((id) => attempts[id]!.stage !== "in-flight" && id !== attemptId) ?? ids[0]!;
@@ -225,6 +232,27 @@ function sessionStorageOrNull(): MiniStorage | null {
 }
 
 export const signedTasks = createSignedTaskStore(sessionStorageOrNull(), () => Date.now());
+
+let warned = false;
+
+/**
+ * The synchronous tap for one signing attempt (pass it as `onState` to useOwnerOp.run /
+ * runOwnerOp): records each emitted state. It never throws — a storage or runtime failure must
+ * not abort signing — and warns once (no values logged).
+ */
+export function signingTap(store: Pick<ReturnType<typeof createSignedTaskStore>, "update">, owner: string | null | undefined, taskId: string, attemptId: string) {
+  return (s: { state: string; txId?: string | null }) => {
+    try {
+      store.update(owner, taskId, attemptId, { state: s.state, txId: "txId" in s ? (s.txId ?? null) : null });
+    } catch {
+      if (!warned) {
+        warned = true;
+        // oxlint-disable-next-line no-console -- one warning, no values; signing goes on
+        console.warn("errand: could not record the signing attempt in this tab");
+      }
+    }
+  };
+}
 
 let attemptCounter = 0;
 /** A fresh id for one signing attempt in this tab. */

@@ -26,7 +26,7 @@ import { AGENT_TASKS_KEY, isAgentUnavailable } from "@/lib/agentQueries";
 import { ApiError, apiFetch, problemKind } from "@/lib/api";
 import { formatDual, usdToBase } from "@/lib/amount";
 import { usePayees, useVault } from "@/lib/queries";
-import { newAttemptId, signedTasks } from "@/lib/signedTasks";
+import { newAttemptId, signedTasks, signingTap } from "@/lib/signedTasks";
 import { useSessionOwner } from "@/lib/session";
 import { useOwnerOp } from "@/lib/useOwnerOp";
 
@@ -111,9 +111,7 @@ export function NewTaskView() {
     // What this tab knows about this signing attempt is recorded synchronously at every emitted
     // state (sessionStorage), before the runner issues the relay POST: a fast 5xx/429 or a reload
     // can never lose "it may have been sent".
-    const attemptId = newAttemptId();
-    const taskId = phase.id;
-    const record = (s: { state: string; txId?: string | null }) => signedTasks.update(owner, taskId, attemptId, { state: s.state, txId: s.txId ?? null });
+    const record = signingTap(signedTasks, owner, phase.id, newAttemptId());
     await op.run(
       {
       allowlist,
@@ -125,7 +123,7 @@ export function NewTaskView() {
       display: { usdBudget: input.budgetUsd, usdMaxPerPurchase: input.maxPerPurchaseUsd, rate },
       names,
       },
-      { onState: (s) => record({ state: s.state, txId: "txId" in s ? (s.txId ?? null) : null }) },
+      { onState: record },
     );
   };
 

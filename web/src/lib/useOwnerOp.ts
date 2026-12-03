@@ -72,7 +72,11 @@ export function useOwnerOp(refresh: readonly (readonly unknown[])[]) {
             {
               ...deps,
               onState: (s) => {
-                opts.onState?.(s);
+                try {
+                  opts.onState?.(s);
+                } catch {
+                  // A tap must never abort signing.
+                }
                 deps.onState?.(s);
               },
               signTypedData: (v) => signTypedDataWithWallet(v, owner),
