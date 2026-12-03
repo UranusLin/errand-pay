@@ -83,7 +83,7 @@ export function NewTaskView() {
   };
 
   const confirm = async () => {
-    if (phase.kind !== "draft" || !values || !draft) return;
+    if (phase.kind !== "draft" || !values || !draft || !rate) return;
     setShowAll(true);
     const errors = validateForm(values, draft.merchants, today(), rate);
     if (Object.keys(errors).length) return;
@@ -94,7 +94,8 @@ export function NewTaskView() {
       prepare: confirmAndPrepare(phase.id, input, rate),
       // Replaced by the injected prepare with GET /tasks/{taskId} once the task id is known.
       confirm: { path: "/api/v1/tasks", predicate: () => false },
-      display: rate ? { usdBudget: input.budgetUsd, usdMaxPerPurchase: input.maxPerPurchaseUsd, rate } : undefined,
+      // The USD the owner saw, cross-checked by verifyPrepared against the signed tUSD8.
+      display: { usdBudget: input.budgetUsd, usdMaxPerPurchase: input.maxPerPurchaseUsd, rate },
       names,
     });
   };
@@ -177,13 +178,18 @@ export function NewTaskView() {
               ))}
             </ul>
           ) : null}
-          {!rate ? <p className="text-sm text-pending">The demo rate is unknown (every merchant disagrees with the server), so amounts are shown in USD only until you sign.</p> : null}
+          {!rate ? (
+            <p className="rounded-md border border-pending/40 bg-pending-soft px-4 py-3 text-sm text-ink" data-testid="no-rate">
+              The demo rate is unknown (every merchant disagrees with the server), so the USD amounts could not be checked against what you
+              would sign. Signing is disabled for this draft.
+            </p>
+          ) : null}
 
           <div className="rounded-md border border-rule bg-sheet p-4 sm:p-6">
             <IntentForm draft={draft!} values={values!} onChange={setValues} rate={rate} serverErrors={serverErrors} showAll={showAll} locked={locked} />
             <div className="mt-6 border-t border-rule pt-5">
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-                <Button variant="primary" busy={op.busy} onClick={() => void confirm()} disabled={vault.data === null || locked} data-testid="confirm-task" className="min-h-11">
+                <Button variant="primary" busy={op.busy} onClick={() => void confirm()} disabled={vault.data === null || locked || !rate} data-testid="confirm-task" className="min-h-11">
                   Review and sign
                 </Button>
                 <p className="text-sm text-ink-2">

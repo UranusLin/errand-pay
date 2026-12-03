@@ -374,8 +374,11 @@ export function validateForm(v: IntentFormValues, merchants: DraftMerchant[], to
   if (!(CABINS as readonly string[]).includes(v.cabin)) e.cabin = "Pick a cabin.";
   if (!/^[1-4]$/.test(v.adults)) e.adults = "1 to 4 adults.";
   if (!/^[0-2]$/.test(v.maxStops)) e.maxStops = "0, 1 or 2 stops.";
-  if ([...v.note].length > 280) e.note = "At most 280 characters.";
-  else if (v.note !== cleanLabel(v.note, 280)) e.note = "Plain text on one line, without leading or trailing spaces.";
+  // The confirm body trims the note; only what the backend rejects (control / format / line
+  // separator characters) is an error.
+  const note = v.note.trim();
+  if ([...note].length > 280) e.note = "At most 280 characters.";
+  else if (/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(note)) e.note = "Plain text on one line, please.";
 
   const be = usdError(v.budgetUsd, "a budget");
   if (be) e.budgetUsd = be;

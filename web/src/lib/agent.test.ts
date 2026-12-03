@@ -67,7 +67,9 @@ describe("draft → form → confirm body", () => {
     expect(validateForm({ ...v, merchants: [SHADY] }, draft.merchants, today, null).merchants).toMatch(/not on your allowlist/);
     expect(validateForm({ ...v, merchants: [SHADY], allowBlockedDemo: true }, draft.merchants, today, null).merchants).toBeUndefined();
     expect(validateForm({ ...v, budgetUsd: "0.001" }, draft.merchants, today, null).budgetUsd).toBeDefined();
-    expect(validateForm({ ...v, note: " padded" }, draft.merchants, today, null).note).toBeDefined();
+    expect(validateForm({ ...v, note: " window seat " }, draft.merchants, today, null).note).toBeUndefined(); // trimmed on send
+    expect(validateForm({ ...v, note: "a\u202Eb" }, draft.merchants, today, null).note).toBeDefined();
+    expect(validateForm({ ...v, note: "two\nlines" }, draft.merchants, today, null).note).toBeDefined();
   });
 
   it("the confirm body is canonical: cents, upper-case IATA, merchants sorted bytewise ascending", () => {

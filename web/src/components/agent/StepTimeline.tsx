@@ -353,6 +353,8 @@ export interface TimelineContext {
   prompt: string;
   /** Indexed pending approvals by id (undefined while loading). */
   approvals: Map<string, Approval> | undefined;
+  /** Every approval record listed so far (kept after it leaves the pending list). */
+  known?: Map<string, Approval>;
 }
 
 function Item({ it, ctx }: { it: TimelineItem; ctx: TimelineContext }) {
@@ -364,7 +366,7 @@ function Item({ it, ctx }: { it: TimelineItem; ctx: TimelineContext }) {
     case "tool":
       return <ToolCard t={it} rate={ctx.rate} />;
     case "payment": {
-      const approval = it.approvalId ? ctx.approvals?.get(it.approvalId) : undefined;
+      const approval = it.approvalId ? (ctx.approvals?.get(it.approvalId) ?? ctx.known?.get(it.approvalId)) : undefined;
       const stillPending = ctx.approvals === undefined || !it.approvalId ? undefined : ctx.approvals.has(it.approvalId);
       return <PaymentRow p={it} approval={approval} stillPending={stillPending} rate={ctx.rate} prompt={ctx.prompt} />;
     }

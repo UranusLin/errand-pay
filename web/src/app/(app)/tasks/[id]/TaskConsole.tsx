@@ -24,6 +24,7 @@ import { baseToUsd, formatDual, formatToken, formatUsd } from "@/lib/amount";
 import { explorerTx } from "@/lib/chain";
 import type { SummaryLine } from "@/lib/describeOp";
 import { useKnownMerchants } from "@/lib/queries";
+import type { Approval } from "@/lib/approvals";
 import { buildTimeline, finalPaymentRef, pendingApprovals } from "@/lib/timeline";
 import { useOwnerOp } from "@/lib/useOwnerOp";
 
@@ -204,6 +205,17 @@ function Console({ id }: { id: string }) {
   const waiting = pendingApprovals(items);
   const approvals = usePendingApprovals(waiting.length ? 4000 : 15_000);
   const approvalMap = useMemo(() => (approvals.data ? new Map(approvals.data.map((a) => [a.id, a])) : undefined), [approvals.data]);
+  // Every approval record ever listed: an inline decision keeps its record (and stays mounted,
+  // showing its own outcome) after the indexed pending list has dropped it.
+  const [seen, setSeen] = useState<{ data: unknown; map: Map<string, Approval> }>({ data: undefined, map: new Map() });
+  if (approvals.data && seen.data !== approvals.data) {
+    const map = new Map(seen.map);
+    for (const a of approvals.data) map.set(a.id, a);
+    setSeen({ data: approvals.data, map });
+  }
+  // Waiting for the owner = a needs-approval row whose request is still pending in the indexed
+  // list (or not listed yet). Listed once and gone since = decided; the agent just has not caught up.
+  const waitingNow = waiting.filter((p) => !(p.approvalId && seen.map.has(p.approvalId) && approvalMap && !approvalMap.has(p.approvalId)));
   const ref = finalPaymentRef(items);
 
   if (task.isPending) return <ConsoleSkeleton />;
@@ -242,13 +254,13 @@ function Console({ id }: { id: string }) {
         <div className="flex flex-wrap gap-3 lg:justify-end">{!terminal && t.status !== "draft" ? <CancelRun id={id} /> : null}</div>
       </header>
 
-      {waiting.length && !terminal ? (
+      {waitingNow.length && !terminal ? (
         <div className="mb-8 flex flex-wrap items-center justify-between gap-3 rounded-md border border-pending bg-pending-soft px-4 py-3" data-testid="approval-banner" aria-live="polite">
           <p className="text-sm text-ink">
             <span className="font-semibold">The agent is waiting for you.</span> A purchase of{" "}
-            <span className="num">{waiting[0]!.display || "this amount"}</span> needs your approval.
+            <span className="num">{waitingNow[0]!.display || "this amount"}</span> needs your approval.
           </p>
-          <a href={`#${waiting[0]!.key}`} className="text-sm font-semibold text-ink underline underline-offset-4">
+          <a href={`#${waitingNow[0]!.key}`} className="text-sm font-semibold text-ink underline underline-offset-4">
             Review it
           </a>
         </div>
@@ -256,8 +268,13 @@ function Console({ id }: { id: string }) {
 
       {status === "draft" ? (
         <div className="mb-8 rounded-md border border-dashed border-rule-strong bg-sheet p-5">
-          <p className="font-medium text-ink">This task is still a draft.</p>
-          <p className="mt-1 text-sm text-ink-2">Review and sign it to start the agent.</p>
+          <p className="font-medium text-ink">This task is still a draft: it was never signed, so nothing runs.</p>
+          <p className="mt-1 text-sm text-ink-2">
+            Drafts cannot be resumed.{" "}
+            <Link href="/tasks/new" className="font-semibold text-ink underline underline-offset-4">
+              Start a new task
+            </Link>
+          </p>
         </div>
       ) : null}
 
@@ -287,9 +304,9 @@ function Console({ id }: { id: string }) {
             <StepTimeline
               items={items}
               live={live}
-              waitingForOwner={waiting.length > 0}
+              waitingForOwner={waitingNow.length > 0}
               lastSeq={steps.state.lastSeq}
-              ctx={{ rate, prompt: t.prompt, approvals: approvalMap }}
+              ctx={{ rate, prompt: t.prompt, approvals: approvalMap, known: seen.map }}
             />
           )}
           <ReconnectNotice status={steps.status} />

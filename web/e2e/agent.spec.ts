@@ -103,6 +103,8 @@ test("agent disabled on the stack: empty states and the agent-unavailable copy",
 type Scene = keyof typeof STEPS.scenes;
 
 interface FixtureState {
+  /** Serve an empty task list (the /tasks empty state). */
+  noTasks: boolean;
   vault: Hex;
   scene: Scene;
   approved: boolean;
@@ -167,6 +169,7 @@ async function installFixtures(page: Page, fx: FixtureState) {
   await page.route("**/api/v1/agent/merchants", (r) => json(r, FX.merchants));
   await page.route(/\/api\/v1\/agent\/tasks(\?.*)?$/, (r) => {
     if (r.request().method() === "POST") return json(r, FX.draft);
+    if (fx.noTasks) return json(r, { items: [] });
     return json(r, { items: fx.created ? [taskView(fx), ...FX.otherTasks] : FX.otherTasks });
   });
   await page.route(`**/api/v1/agent/tasks/${id}`, (r) => json(r, taskView(fx)));
@@ -251,11 +254,14 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
     if (m.type() === "error") consoleErrors.push(m.text());
   });
   const vault = (await signIn(page, wallet, true))!;
-  const fx: FixtureState = { vault, scene: "running", approved: false, created: false, relayed: [] };
+  const fx: FixtureState = { noTasks: true, vault, scene: "running", approved: false, created: false, relayed: [] };
   await installFixtures(page, fx);
 
-  // Tasks list (before the new task exists).
+  // Tasks list: the empty state, then earlier tasks.
   await page.goto("/tasks");
+  await expect(page.getByTestId("tasks-empty")).toContainText("No tasks yet.");
+  fx.noTasks = false;
+  await page.reload();
   await expect(page.getByTestId("task-row")).toHaveCount(2);
 
   // Compose → draft.
@@ -330,15 +336,29 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await noHorizontalScroll(page);
   await shoot(page, "approvals");
 
+  // Approve inline in the console (the same control as on the Approvals page).
+  await page.goto(`/tasks/${FX.taskUuid}`);
+  const row = page.getByTestId("payment-needs-approval");
+  await expect(row.getByRole("button", { name: "Approve" })).toBeEnabled({ timeout: 20_000 });
   wallet.signDelayMs = 1500;
-  await card.getByRole("button", { name: "Approve" }).click();
-  await expect(card.getByRole("button", { name: "Reject" })).toBeDisabled();
-  await expect(page.getByTestId("op-summary-text")).toContainText("You are approving payment request #1.");
-  await expect(page.getByTestId("op-summary-text")).toContainText("From the dashboard (not part of the signature): Merchant: 0x90F79bf6EB2c4f870365E785982E1f101E93b906");
-  await expect(page.getByTestId("op-summary-text")).toContainText(`Task: ${FX.prompt}`);
+  await row.getByRole("button", { name: "Approve" }).click();
+  await expect(row.getByRole("button", { name: "Reject" })).toBeDisabled();
+  const sum = row.getByTestId("op-summary-text");
+  await expect(sum).toContainText("You are approving payment request #1.");
+  await expect(sum).toContainText("From the dashboard (not part of the signature): Merchant: 0x90F79bf6EB2c4f870365E785982E1f101E93b906");
+  await expect(sum).toContainText("Amount: 2.68 tUSD8 ($268.00 at the demo rate)");
+  await expect(sum).toContainText(`Task: ${FX.prompt}`);
   wallet.signDelayMs = 0;
-  await expect(page.getByTestId("approvals-empty")).toBeVisible({ timeout: 30_000 });
+  // Indexed: the request left the pending list, the agent has not written `paid` yet.
+  await expect(row.getByTestId("approval-decided")).toContainText("Approved. Waiting for the agent to continue…", { timeout: 30_000 });
+  await expect(row.locator('[data-op-state="indexed"]')).toContainText("Approved. The agent continues.");
+  await expect(page.getByTestId("approval-banner")).toHaveCount(0);
+  await expect(page.getByText("Paused until you decide on the purchase above")).toHaveCount(0);
   expect(fx.relayed).toContain("fx-approve");
+
+  await page.goto("/approvals");
+  await expect(page.getByTestId("approvals-empty")).toBeVisible();
+  await expect(page.getByTestId("approvals-badge")).toHaveCount(0);
   await expect(page.getByTestId("approvals-history")).toContainText("Approved");
 
   // Back to the console: paid, booked.

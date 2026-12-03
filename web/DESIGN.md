@@ -144,6 +144,19 @@ uppercase, `letter-spacing: .08em`, `--ink-2`.
   ("You are signing: …"). After "Confirmed on chain. Waiting for the indexer…" a form keeps the
   submitted values (read-only) and a list keeps a pending row until the read reflects them.
 
+- **Task console (the run as a ledger).** One numbered line per stored step on a hairline rail
+  (seq in mono, `--ink-3`); quiet steps (status lines, the agent's thoughts in italic `--ink-2`)
+  stay small, tool calls are compact `--sheet` cards, offers a hairline table (stacked below 640 px).
+  The loud rows are payments, each with its own look: pending (`--pending` pill, relay tx id),
+  paid (`--leash-soft`, order + explorer links), needs approval (`--pending-soft`, amber border,
+  inline Approve / Reject), and **blocked by your vault** — the guardrail moment: `--ink` border,
+  a 45° hatched left edge, the display serif headline "Blocked by your vault", the contract error
+  name, one plain sentence, "No money moved." It is calm and unmistakable, never error red.
+  The task meter reuses the leash track: committed (`--ink`, never "spent") and remaining (`--leash`).
+- **Owner-action pill.** "Needs your approval" is the one solid pill: `--paper` text on `--pending`
+  (checked in `contrast.test.ts`), also used for the Approvals nav count.
+- **Result.** The booking reference is the anchor of a finished task: mono, large, tracked, copyable.
+
 ## What we avoid
 - Purple/blue gradients, neon on black, glass, glow, blobs, 3D coins, rockets.
 - Emoji as icons; stock or AI illustrations; avatars of fake users; testimonials; fake metrics.

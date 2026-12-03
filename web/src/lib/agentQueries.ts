@@ -54,7 +54,12 @@ export function useAgentTask(id: string) {
       return t;
     },
     retry: retry4xx,
-    refetchInterval: (q) => (q.state.data && isTerminal(q.state.data.displayStatus) ? false : 4000),
+    // Terminal → stop, except `succeeded` seen before its result is written (a brief window).
+    refetchInterval: (q) => {
+      const d = q.state.data;
+      if (!d || !isTerminal(d.displayStatus)) return 4000;
+      return d.displayStatus === "succeeded" && !d.result ? 2000 : false;
+    },
   });
 }
 

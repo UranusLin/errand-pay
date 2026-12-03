@@ -50,6 +50,8 @@ const PAIRS: [fg: string, bg: string, min: number][] = [
   ["ink", "leash-soft", 4.5],
   ["pending", "pending-soft", 4.5],
   ["pending", "sheet", 4.5],
+  // The solid "Needs your approval" pill and the Approvals nav badge: paper text on pending.
+  ["paper", "pending", 4.5],
   ["mined", "mined-soft", 4.5],
   ["mined", "sheet", 4.5],
   ["fail", "fail-soft", 4.5],

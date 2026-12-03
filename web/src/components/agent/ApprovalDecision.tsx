@@ -78,9 +78,16 @@ export function ApprovalDecision({
   const disabled = cardDisabled(card) || op.busy;
   const which = card.phase === "running" || card.phase === "held" || card.phase === "gone" ? card.op : null;
   const big = size === "lg";
+  // The indexed list no longer has it (decided here or elsewhere): no more buttons.
+  const decided = stillPending === false && card.phase !== "running";
   return (
-    <div data-testid={`approval-decision-${approval.id}`} data-phase={card.phase}>
-      <div className={cx("flex gap-2", big ? "flex-col-reverse min-[420px]:flex-row" : "flex-wrap")}>
+    <div data-testid={`approval-decision-${approval.id}`} data-phase={decided ? "decided" : card.phase}>
+      {decided ? (
+        <p className="text-sm font-medium text-ink" data-testid="approval-decided">
+          {which === "reject" ? "Rejected." : which === "approve" ? "Approved." : "Decided."} Waiting for the agent to continue…
+        </p>
+      ) : null}
+      <div className={cx("flex gap-2", decided && "hidden", big ? "flex-col-reverse min-[420px]:flex-row" : "flex-wrap")}>
         {expired ? null : (
           <Button
             variant="primary"

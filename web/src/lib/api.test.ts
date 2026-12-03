@@ -4,6 +4,7 @@ import {
   NetworkError,
   apiFetch,
   formatRetryAfter,
+  parseProblem,
   problemKind,
   problemMessage,
   setUnauthorizedHandler,
@@ -124,6 +125,26 @@ describe("apiFetch", () => {
   });
 });
 
+describe("parseProblem fields", () => {
+  it("keeps well-formed validation fields, capped, and drops the rest", async () => {
+    const res = new Response(
+      JSON.stringify({
+        type: "urn:errand:problem:validation-failed",
+        title: "Bad",
+        status: 400,
+        detail: "d",
+        fields: [{ field: "budgetUsd", message: "must be positive" }, { field: 3, message: "x" }, "junk", { field: "merchants", message: "m".repeat(500) }],
+      }),
+      { status: 400, headers: { "content-type": "application/problem+json" } },
+    );
+    const p = await parseProblem(res);
+    expect(p.fields).toEqual([
+      { field: "budgetUsd", message: "must be positive" },
+      { field: "merchants", message: "m".repeat(200) },
+    ]);
+  });
+});
+
 describe("problemMessage", () => {
   const base = { title: "Too Many Requests", status: 429, detail: "x" };
   it.each([
@@ -132,6 +153,11 @@ describe("problemMessage", () => {
     ["urn:errand:problem:rate-limited-task", 61, "This task hit its operation limit. Try again in 1 min 1 s."],
     ["urn:errand:problem:daily-vault-cap", 3600, "The demo's daily budget for new vaults is used up. Try again in 1 h."],
     ["urn:errand:problem:daily-relay-cap", 3600, "The demo relayer's daily transaction budget is used up. Try again in 1 h."],
+    ["urn:errand:problem:agent-runs-hourly", 900, "You started the most agent runs allowed in an hour. Try again in 15 min."],
+    ["urn:errand:problem:agent-runs-daily", 3600, "The demo's agent runs for today are used up. Try again in 1 h."],
+    ["urn:errand:problem:agent-drafts-daily", 3600, "You drafted the most tasks allowed in 24 hours. Try again in 1 h."],
+    ["urn:errand:problem:agent-drafts-global", 3600, "The demo's task drafts for today are used up. Try again in 1 h."],
+    ["urn:errand:problem:some-new-limit", 7, "Slow down. Try again in 7 s."],
   ])("%s", (type, retryAfter, want) => {
     expect(problemMessage({ ...base, type, retryAfter })).toBe(want);
   });
@@ -146,6 +172,15 @@ describe("problemMessage", () => {
     expect(problemMessage({ type: "urn:errand:problem:bad-request", title: "Bad Request", status: 400, detail: "params is required" })).toBe(
       "params is required",
     );
+  });
+
+  it("agent problems get our copy, never the detail (which may name env vars)", () => {
+    const p = (type: string, status: number) => problemMessage({ type: `urn:errand:problem:${type}`, title: "t", status, detail: "missing: ANTHROPIC_API_KEY" });
+    expect(p("agent-unavailable", 503)).toBe("The agent is not configured on this server.");
+    expect(p("agent-task-status", 409)).toBe("This draft is no longer open. Start a new task.");
+    expect(p("agent-merchant-not-allowed", 400)).toMatch(/not on your vault's allowlist/);
+    expect(p("merchant-unavailable", 502)).toBe("The merchant could not be reached.");
+    expect(p("agent-intent-expired", 409)).not.toContain("ANTHROPIC");
   });
 
   it("formatRetryAfter", () => {
