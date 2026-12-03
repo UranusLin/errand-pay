@@ -9,6 +9,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -220,13 +221,36 @@ func (s *Service) recoverPanics(next http.Handler) http.Handler {
 
 func (s *Service) ipLimit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if ok, wait := s.ipLim.allow(ipKey(clientIP(r))); !ok {
+		ip := clientIP(r)
+		if s.isTrusted(ip) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if ok, wait := s.ipLim.allow(ipKey(ip)); !ok {
 			w.Header().Set("Retry-After", strconv.Itoa(max(int(math.Ceil(wait.Seconds())), 1)))
 			writeProblem(w, http.StatusTooManyRequests, "rate-limited", "too many requests from this address")
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// isTrusted reports whether the socket peer is in AIR_TRUSTED_CLIENTS.
+func (s *Service) isTrusted(ip string) bool {
+	if len(s.trusted) == 0 {
+		return false
+	}
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return false
+	}
+	a = a.Unmap().WithZone("")
+	for _, p := range s.trusted {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
 }
 
 // ---- per-IP token bucket ----
@@ -236,7 +260,8 @@ func (s *Service) ipLimit(next http.Handler) http.Handler {
 
 type limiter struct {
 	mu        sync.Mutex
-	perMinute float64
+	perMinute float64 // refill per minute
+	burst     float64 // bucket size
 	now       func() time.Time
 	buckets   map[string]*bucket
 	lastSweep time.Time
@@ -247,8 +272,8 @@ type bucket struct {
 	at     time.Time
 }
 
-func newLimiter(perMinute int, now func() time.Time) *limiter {
-	return &limiter{perMinute: float64(perMinute), now: now, buckets: map[string]*bucket{}}
+func newLimiter(perMinute, burst int, now func() time.Time) *limiter {
+	return &limiter{perMinute: float64(perMinute), burst: float64(burst), now: now, buckets: map[string]*bucket{}}
 }
 
 func (l *limiter) allow(key string) (bool, time.Duration) {
@@ -258,7 +283,7 @@ func (l *limiter) allow(key string) (bool, time.Duration) {
 	rate := l.perMinute / 60
 	if now.Sub(l.lastSweep) > time.Minute {
 		for k, b := range l.buckets {
-			if b.tokens+now.Sub(b.at).Seconds()*rate >= l.perMinute {
+			if b.tokens+now.Sub(b.at).Seconds()*rate >= l.burst {
 				delete(l.buckets, k)
 			}
 		}
@@ -272,10 +297,10 @@ func (l *limiter) allow(key string) (bool, time.Duration) {
 				break
 			}
 		}
-		b = &bucket{tokens: l.perMinute, at: now}
+		b = &bucket{tokens: l.burst, at: now}
 		l.buckets[key] = b
 	}
-	b.tokens = math.Min(l.perMinute, b.tokens+now.Sub(b.at).Seconds()*rate)
+	b.tokens = math.Min(l.burst, b.tokens+now.Sub(b.at).Seconds()*rate)
 	b.at = now
 	if b.tokens >= 1 {
 		b.tokens--

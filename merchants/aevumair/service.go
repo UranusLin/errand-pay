@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -54,6 +55,7 @@ type Service struct {
 	now      func() time.Time
 	log      *slog.Logger
 	ipLim    *limiter
+	trusted  []netip.Prefix // exempt from ipLim (socket peer address)
 
 	headMu  sync.Mutex
 	head    Head
@@ -97,11 +99,19 @@ func New(d Deps) (*Service, error) {
 		d.Logger = slog.New(slog.DiscardHandler)
 	}
 	merchant := crypto.PubkeyToAddress(d.Config.MerchantKey.PublicKey)
+	perMin, burst := d.Config.RatePerMin, d.Config.RateBurst
+	if perMin == 0 {
+		perMin = ipRequestsPerMinute
+	}
+	if burst == 0 {
+		burst = perMin
+	}
 	s := &Service{
 		cfg: d.Config, key: d.Config.MerchantKey, merchant: merchant, duffel: d.Duffel, chain: d.Chain, now: d.Now,
-		log:   d.Config.RedactLogger(d.Logger).With("merchant", d.Config.Name),
-		store: &db{pool: d.DB, merchant: merchant.Bytes(), now: d.Now},
-		ipLim: newLimiter(ipRequestsPerMinute, d.Now),
+		log:     d.Config.RedactLogger(d.Logger).With("merchant", d.Config.Name),
+		store:   &db{pool: d.DB, merchant: merchant.Bytes(), now: d.Now},
+		ipLim:   newLimiter(int(perMin), int(burst), d.Now),
+		trusted: d.Config.TrustedClients,
 	}
 	s.cfg.Merchant = merchant
 	return s, nil

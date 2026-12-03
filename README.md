@@ -82,6 +82,9 @@ Local dev database: `task db:up`, then `ERRAND_DATABASE_URL=postgres://errand:er
 | `AIR_DEPLOYMENTS` | `ERRAND_DEPLOYMENTS` or `contracts/script/deployments/44005.json` | contract addresses, start block |
 | `ERRAND_CHAIN_ID` | `44005` | expected chain id |
 | `DEMO_USD_RATE` | `0.01` | tUSD8 per USD |
+| `AIR_RATE_PER_MIN` | `60` | requests per minute per client IP (the socket peer address; `X-Forwarded-For` is never read) |
+| `AIR_RATE_BURST` | `AIR_RATE_PER_MIN` | bucket size per client IP |
+| `AIR_TRUSTED_CLIENTS` | empty | comma list of IPs/CIDRs exempt from the per-IP limit, e.g. the host running `errand serve` (loopback is not trusted implicitly); the per-vault quote cap still applies |
 | `AIR_PRICE_MARKDOWN` | `0` | fraction taken off the Duffel price, 0 <= m < 1 |
 | `AIR_QUOTE_TTL` | `10m` | cart expiry (chain time) |
 | `AIR_FULFIL_WINDOW` | `30m` | cart `fulfillBy` (chain time) |

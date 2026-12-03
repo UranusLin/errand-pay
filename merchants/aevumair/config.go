@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"regexp"
 	"strconv"
@@ -48,6 +49,11 @@ type Config struct {
 	BookableOwners  []string          // AIR_BOOKABLE_OWNERS: owner IATA codes sold (default ZZ, Duffel Airways); set but empty = no filter
 	TxTimeout       time.Duration     // AIR_TX_TIMEOUT (receipt wait)
 	Passenger       Passenger         // AIR_DEMO_PASSENGER_*
+	// Per-client HTTP limits. Clients are keyed by the socket peer address
+	// only (never X-Forwarded-For).
+	RatePerMin     uint64         // AIR_RATE_PER_MIN: requests per minute per client IP (default 60)
+	RateBurst      uint64         // AIR_RATE_BURST: bucket size per client IP (default AIR_RATE_PER_MIN)
+	TrustedClients []netip.Prefix // AIR_TRUSTED_CLIENTS: comma list of IPs/CIDRs exempt from the per-IP limit (default none; loopback is not implied)
 }
 
 const duffelTestPrefix = "duffel_test_"
@@ -135,6 +141,20 @@ func LoadConfigFrom(lookup func(string) (string, bool)) (Config, error) {
 		c.BookableOwners = append(c.BookableOwners, o)
 	}
 
+	c.RatePerMin = uintv("AIR_RATE_PER_MIN", 60)
+	if c.RatePerMin == 0 || c.RatePerMin > 1_000_000 {
+		errs = append(errs, errors.New("AIR_RATE_PER_MIN must be an integer from 1 to 1000000"))
+	}
+	c.RateBurst = uintv("AIR_RATE_BURST", c.RatePerMin)
+	if c.RateBurst == 0 || c.RateBurst > 1_000_000 {
+		errs = append(errs, errors.New("AIR_RATE_BURST must be an integer from 1 to 1000000"))
+	}
+	if tc, err := parseTrustedClients(getenv("AIR_TRUSTED_CLIENTS")); err != nil {
+		errs = append(errs, err)
+	} else {
+		c.TrustedClients = tc
+	}
+
 	switch v := strings.TrimSpace(getenv("AIR_FAKE_DUFFEL")); v {
 	case "", "0", "false":
 	case "1", "true":
@@ -196,6 +216,33 @@ func LoadConfigFrom(lookup func(string) (string, bool)) (Config, error) {
 }
 
 var ownerRE = regexp.MustCompile(`^[A-Z0-9]{2}$`)
+
+// parseTrustedClients parses AIR_TRUSTED_CLIENTS: a comma list of IP
+// addresses (a single host) and CIDR prefixes.
+func parseTrustedClients(raw string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if strings.Contains(part, "/") {
+			p, err := netip.ParsePrefix(part)
+			if err != nil {
+				return nil, fmt.Errorf("AIR_TRUSTED_CLIENTS: %q is not an IP address or CIDR prefix", part)
+			}
+			out = append(out, p.Masked())
+			continue
+		}
+		a, err := netip.ParseAddr(part)
+		if err != nil {
+			return nil, fmt.Errorf("AIR_TRUSTED_CLIENTS: %q is not an IP address or CIDR prefix", part)
+		}
+		a = a.Unmap()
+		out = append(out, netip.PrefixFrom(a, a.BitLen()))
+	}
+	return out, nil
+}
 
 // bookable reports whether an offer owner is sold (empty list: everything).
 func (c Config) bookable(ownerIATA string) bool {
