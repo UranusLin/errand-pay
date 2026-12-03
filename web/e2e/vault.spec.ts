@@ -103,10 +103,15 @@ test("connect → sign in → create vault → rules → payee → reload, witho
   await rules.getByTestId("rules-threshold").fill("5.5");
   wallet.signDelayMs = 1500;
   await rules.getByRole("button", { name: "Save rules" }).click();
-  // The summary next to the control comes from the verified calldata.
-  await expect(rules.getByTestId("op-summary-text")).toHaveText(
-    /^You are signing new rules for your vault\. Daily limit: 50\.00 tUSD8\. Auto-approve up to: 5\.50 tUSD8\. Paused: No\. Signature expires: in \d+ min\. This sends nothing from your wallet\.$/,
-  );
+  // The summary next to the control comes from the verified calldata (one visible, accessible copy).
+  const rulesSummary = rules.getByTestId("op-summary");
+  await expect(rulesSummary.getByRole("heading")).toHaveText("You are signing new rules for your vault.");
+  await expect(rulesSummary).toContainText(/Daily limit\s*50\.00 tUSD8/);
+  await expect(rulesSummary).toContainText(/Auto-approve up to\s*5\.50 tUSD8/);
+  await expect(rulesSummary).toContainText(/Paused\s*No/);
+  await expect(rulesSummary).toContainText(/Signature expires\s*in \d+ min/);
+  await expect(rulesSummary).toContainText("This sends nothing from your wallet.");
+  await expect(rules.getByTestId("op-summary-text")).toHaveCount(0);
   wallet.signDelayMs = 0;
   await expect(rules.locator('[data-op-state="indexed"]')).toContainText("Rules saved and indexed.", { timeout: 90_000 });
 
@@ -122,7 +127,7 @@ test("connect → sign in → create vault → rules → payee → reload, witho
   const summary = payees.getByTestId("op-summary");
   await expect(summary).toBeVisible();
   await expect(summary).toContainText(PAYEE);
-  await expect(payees.getByTestId("op-summary-text")).toContainText(`Payee: ${PAYEE}.`);
+  await expect(summary.getByRole("heading")).toHaveText("You are allowing your agents to pay this address.");
   if (WRITE_SHOTS) {
     await page.emulateMedia({ colorScheme: "light", reducedMotion: "reduce" });
     await payees.screenshot({ path: path.join(SHOTS, "summary-light-desktop.png"), animations: "disabled" });
@@ -134,13 +139,18 @@ test("connect → sign in → create vault → rules → payee → reload, witho
   wallet.signDelayMs = 0;
   await expect(payees.locator('[data-op-state="indexed"]')).toContainText("Payee allowed.", { timeout: 90_000 });
 
-  // Reload: everything comes back from the API (cookie session + indexer)
+  // Reload: everything comes back from the API (cookie session + indexer). The demo rate comes
+  // from the agent's merchant list, which is off on this stack: serve just the rate.
+  await page.route("**/api/v1/agent/merchants", (r) => r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [], rate: "0.01" }) }));
   await page.reload();
   await expect(page.getByTestId("rules-daily-limit")).toHaveValue("50.00");
   await expect(page.getByTestId("rules-threshold")).toHaveValue("5.50");
   await expect(page.getByTestId("payee-row")).toContainText(PAYEE);
   await expect(page.getByTestId("vault-balance")).toContainText("250.00");
   await expect(page.getByRole("meter")).toHaveAttribute("aria-valuetext", /50\.00 tUSD8 of 50\.00 tUSD8 left today/);
+  // Each rule shows its USD value at the demo rate.
+  await expect(page.getByTestId("rules-daily-limit-usd")).toHaveText("≈ $5,000.00 at the demo rate");
+  await expect(page.getByTestId("rules-threshold-usd")).toHaveText("≈ $550.00 at the demo rate");
 
   await noHorizontalScroll(page);
   await shoot(page, "vault");
@@ -182,6 +192,18 @@ test("wallet on another network: informational badge, sign-in and owner ops stil
     await page.emulateMedia({ colorScheme: "light", reducedMotion: "reduce" });
     await page.screenshot({ path: path.join(SHOTS, "vault-paused-light-desktop.png"), fullPage: true, animations: "disabled" });
   }
+
+  // Saving rules while paused keeps the vault paused, and the summary says so.
+  const rules = page.locator("#rules");
+  await rules.getByTestId("rules-daily-limit").fill("10");
+  await rules.getByTestId("rules-threshold").fill("1");
+  wallet.signDelayMs = 1500;
+  await rules.getByRole("button", { name: "Save rules" }).click();
+  await expect(rules.getByTestId("op-summary").getByRole("heading")).toHaveText("You are signing new rules for your vault.");
+  await expect(rules.getByTestId("op-summary")).toContainText(/Paused\s*Yes \(keeps your vault paused\)/);
+  wallet.signDelayMs = 0;
+  await expect(rules.locator('[data-op-state="indexed"]')).toContainText("Rules saved and indexed.", { timeout: 90_000 });
+  await expect(pause.getByRole("switch", { name: "Vault paused" })).toHaveAttribute("aria-checked", "true");
 
   // A wallet that refuses typed data for another chain: the user is told what to do.
   wallet.refuseChainMismatch = true;

@@ -84,11 +84,10 @@
  "result": {
   "bookingReference": "QX7K2M",
   "merchant": "Aevum Air",
-  "flight": "AV 802",
+  "flight": "AV802 TPE→NRT 2026-12-20 08:30",
   "priceUsd": "268.00",
   "amount": "2680000",
   "orderKey": "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
-  "txHash": "0x7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
   "summary": "Booked AV 802 TPE→NRT on 12/20 with Aevum Air for $268.00, reference QX7K2M."
  },
  "otherTasks": [
@@ -117,7 +116,7 @@
     "merchant": "Aevum Air",
     "flight": "AV 132",
     "priceUsd": "212.00",
-    "amount": "2120000",
+    "amount": "2.12",
     "orderKey": "0x6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f",
     "summary": "Booked."
    }
@@ -176,6 +175,16 @@
     "fulfillBy": 1796400000,
     "status": "refunded",
     "proofHash": null
+   },
+   {
+    "orderKey": "0x8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d",
+    "orderId": "0x8181818181818181818181818181818181818181818181818181818181818181",
+    "taskId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+    "merchant": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+    "amount": "1880000",
+    "fulfillBy": 1796400000,
+    "status": "fulfilled",
+    "proofHash": "0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"
    }
   ]
  },
@@ -194,6 +203,10 @@
   "0x7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c": {
    "status": "cancelled",
    "failure": "booking_failed"
+  },
+  "0x8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d": {
+   "status": "fulfilled",
+   "bookingReference": "MZ3R8T"
   }
  },
  "approvalPending": {
@@ -256,6 +269,125 @@
   "expiresAt": "__EXPIRES__",
   "createdAt": "__CREATED__",
   "failure": "cancelled by the owner",
+  "chainTaskOpen": true,
+  "chainTaskNote": true
+ },
+ "cancelledPaidTask": {
+  "id": "2b3c4d5e-6f70-4a81-9b2c-3d4e5f607182",
+  "taskId": "0x6666666666666666666666666666666666666666666666666666666666666666",
+  "status": "cancelled",
+  "displayStatus": "cancelled",
+  "prompt": "Book a flight TPE→KIX on 12/24, budget 300",
+  "constraints": {
+   "kind": "flight",
+   "origin": "TPE",
+   "destination": "NRT",
+   "date": "2026-12-20",
+   "cabin": "economy",
+   "adults": 1,
+   "maxStops": 1,
+   "note": ""
+  },
+  "budgetUsd": "300.00",
+  "sessionAddress": "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc",
+  "expiresAt": "__EXPIRES__",
+  "createdAt": "__CREATED__",
+  "failure": "cancelled by the owner; a payment is waiting for approval (approval 2, relay tx 8b3c4d5e-2f30-4b6c-8d9e-c2d3e4f5a6b7). Reject it from the Approvals page to release the reserved budget.",
+  "chainTaskOpen": true,
+  "chainTaskNote": false
+ },
+ "cancelledPaidSteps": [
+  {
+   "seq": 1,
+   "kind": "status",
+   "payload": {
+    "event": "run_started",
+    "merchants": [
+     {
+      "name": "Aevum Air",
+      "address": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+      "allowlisted": true
+     }
+    ]
+   },
+   "createdAt": "2026-12-03T11:00:00Z"
+  },
+  {
+   "seq": 2,
+   "kind": "payment",
+   "payload": {
+    "quoteId": "q_off_k1",
+    "merchant": "Aevum Air",
+    "merchantAddress": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+    "amountBaseUnits": "2450000",
+    "display": "$245.00 → 2.45 tUSD8 (demo rate 1:100)",
+    "attempt": 1,
+    "relayTxId": "8b3c4d5e-2f30-4b6c-8d9e-c2d3e4f5a6b7",
+    "status": "needs_approval",
+    "approvalId": 2,
+    "approvalCreatedAt": 1796300400
+   },
+   "createdAt": "2026-12-03T11:00:05Z"
+  },
+  {
+   "seq": 3,
+   "kind": "status",
+   "payload": {
+    "event": "waiting_approval",
+    "approvalId": 2,
+    "message": "waiting for the owner to approve request #2"
+   },
+   "createdAt": "2026-12-03T11:00:05Z"
+  },
+  {
+   "seq": 4,
+   "kind": "status",
+   "payload": {
+    "event": "cancelled",
+    "message": "cancelled by the owner",
+    "payment": {
+     "state": "needs_approval",
+     "approvalId": 2,
+     "relayTxId": "8b3c4d5e-2f30-4b6c-8d9e-c2d3e4f5a6b7"
+    }
+   },
+   "createdAt": "2026-12-03T11:02:00Z"
+  }
+ ],
+ "legacyOrphanTask": {
+  "id": "3c4d5e6f-7081-4b92-8c3d-4e5f60718293",
+  "taskId": "0x7777777777777777777777777777777777777777777777777777777777777777",
+  "status": "expired",
+  "displayStatus": "expired",
+  "prompt": "Book a flight TPE→ICN on 12/26, budget 350",
+  "constraints": {
+   "kind": "flight",
+   "origin": "TPE",
+   "destination": "NRT",
+   "date": "2026-12-20",
+   "cabin": "economy",
+   "adults": 1,
+   "maxStops": 1,
+   "note": ""
+  },
+  "budgetUsd": "350.00",
+  "sessionAddress": "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc",
+  "expiresAt": "__EXPIRES__",
+  "createdAt": "__CREATED__",
+  "failure": "the task expired before it started",
   "chainTaskOpen": true
- }
+ },
+ "legacyOrphanSteps": [
+  {
+   "seq": 1,
+   "kind": "status",
+   "payload": {
+    "event": "chain_task_open",
+    "chainTaskOpen": true,
+    "message": "This task was created on chain after it expired here. Close the task to reclaim its budget."
+   },
+   "createdAt": "2026-12-03T10:40:00Z"
+  }
+ ],
+ "windowClosedOrderKey": "0x8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d"
 }

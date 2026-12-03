@@ -81,8 +81,18 @@ test("agent disabled on the stack: empty states and the agent-unavailable copy",
   await expect(page.getByTestId("agent-unavailable")).toContainText("The agent is not configured on this server.");
   await expect(page.getByText(/ANTHROPIC|ERRAND_AGENT/)).toHaveCount(0); // detail (env var names) is never shown
 
+  // Without a vault there is no draft request: the page explains and links to the vault.
   await page.getByTestId("new-task").first().click();
   await page.waitForURL("**/tasks/new");
+  await expect(page.getByTestId("vault-required")).toContainText("Create your vault first.");
+  await expect(page.getByTestId("draft-submit")).toHaveCount(0);
+  await page.getByTestId("vault-required").getByRole("link", { name: "Set up your vault" }).click();
+  await page.waitForURL("**/vault");
+
+  // With a vault, drafting reaches the server, which says the agent is off.
+  await page.getByRole("button", { name: "Create vault" }).click();
+  await expect(page.getByTestId("vault-balance")).toBeVisible({ timeout: 90_000 });
+  await page.goto("/tasks/new");
   await page.getByRole("button", { name: /Book an economy flight/ }).click();
   await expect(page.getByTestId("prompt-input")).toHaveValue("Book an economy flight TPE→NRT on 12/20, budget 300");
   await page.getByTestId("draft-submit").click();
@@ -113,6 +123,8 @@ interface FixtureState {
   approved: boolean;
   created: boolean;
   relayed: string[];
+  /** The cancelled-with-payment task's vault task was closed from the console. */
+  closed: boolean;
 }
 
 const json = (route: Route, body: unknown, status = 200) =>
@@ -178,13 +190,26 @@ async function installFixtures(page: Page, fx: FixtureState) {
     return json(r, { items: fx.created ? [taskView(fx), ...FX.otherTasks] : FX.otherTasks });
   });
   await page.route(`**/api/v1/agent/tasks/${id}`, (r) => json(r, taskView(fx)));
-  // A task cancelled here whose vault task was created on chain anyway (chainTaskOpen).
-  const cancelled = FX.cancelledTask as { id: string; taskId: string };
-  await page.route(`**/api/v1/agent/tasks/${cancelled.id}`, (r) => json(r, FX.cancelledTask));
-  await page.route(`**/api/v1/tasks/${cancelled.taskId}`, (r) =>
-    json(r, { taskId: cancelled.taskId, sessionKey: FX.task.sessionAddress, budget: "4000000", spent: "0", expiry: 1893456000, intentHash: `0x${"ee".repeat(32)}`, status: "open" }),
-  );
-  await page.route(new RegExp(`/api/v1/agent/tasks/${cancelled.id}/(steps|stream)`), (r) => json(r, { items: [], next: 0 }));
+  // Ended tasks whose vault task is open on chain:
+  //  - cancelledTask: created on chain after it was cancelled here (chainTaskNote: true) → orphan box;
+  //  - cancelledPaidTask: cancelled with a payment awaiting approval (chainTaskNote: false) → the
+  //    normal Close card and the payment banner; closing it is relayed and then reads closed;
+  //  - legacyOrphanTask: an older server (no chainTaskNote) with the chain_task_open step → orphan box.
+  const ended: [{ id: string; taskId: string }, unknown[], string][] = [
+    [FX.cancelledTask, [], "4000000"],
+    [FX.cancelledPaidTask, FX.cancelledPaidSteps, "3000000"],
+    [FX.legacyOrphanTask, FX.legacyOrphanSteps, "3500000"],
+  ];
+  for (const [t, steps, budget] of ended) {
+    await page.route(`**/api/v1/agent/tasks/${t.id}`, (r) =>
+      json(r, t.id === FX.cancelledPaidTask.id && fx.closed ? { ...t, chainTaskOpen: false } : t),
+    );
+    await page.route(`**/api/v1/tasks/${t.taskId}`, (r) => {
+      const status = t.id === FX.cancelledPaidTask.id && fx.closed ? "closed" : "open";
+      return json(r, { taskId: t.taskId, sessionKey: FX.task.sessionAddress, budget, spent: "0", expiry: 1893456000, intentHash: `0x${"ee".repeat(32)}`, status });
+    });
+    await page.route(new RegExp(`/api/v1/agent/tasks/${t.id}/(steps|stream)`), (r) => json(r, { items: steps, next: steps.length }));
+  }
   // A task that was confirmed but never signed (nothing on chain).
   const unsigned = FX.unsignedTask as { id: string; taskId: string };
   await page.route(`**/api/v1/agent/tasks/${unsigned.id}`, (r) =>
@@ -273,23 +298,30 @@ async function installFixtures(page: Page, fx: FixtureState) {
   await page.route("**/api/v1/orders", (r) => {
     // The fulfilled order carries the API's times (window still open); the others do not.
     const nowS = Math.floor(Date.now() / 1000);
-    const items = (FX.orders.items as { status: string }[]).map((o) =>
-      o.status === "fulfilled" ? { ...o, fulfilledAt: nowS - 600, disputeWindowEndsAt: nowS + 50 * 60 } : o,
+    const items = (FX.orders.items as { status: string; orderKey: string }[]).map((o) =>
+      o.orderKey === FX.windowClosedOrderKey
+        ? { ...o, fulfilledAt: nowS - 2 * 86_400, disputeWindowEndsAt: nowS - 86_400 }
+        : o.status === "fulfilled"
+          ? { ...o, fulfilledAt: nowS - 600, disputeWindowEndsAt: nowS + 50 * 60 }
+          : o,
     );
-    return json(r, { items: fx.scene === "succeeded" ? items : items.filter((o) => o.status !== "fulfilled") });
+    return json(r, { items: fx.scene === "succeeded" ? items : items.filter((o) => o.orderKey !== FX.orderKey) });
   });
   await page.route("**/api/v1/vault/ops/prepare", (r) => {
-    const req = r.request().postDataJSON() as { op: string; params: { id?: string } };
-    if (req.op !== "approve" && req.op !== "reject") return r.continue();
-    const data = encodeFunctionData({ abi: VAULT_OWNER_ABI, functionName: req.op, args: [BigInt(req.params.id!)] } as Parameters<typeof encodeFunctionData>[0]);
+    const req = r.request().postDataJSON() as { op: string; params: { id?: string; taskId?: string } };
+    if (req.op !== "approve" && req.op !== "reject" && req.op !== "closeTask") return r.continue();
+    const args = req.op === "closeTask" ? [req.params.taskId] : [BigInt(req.params.id!)];
+    const data = encodeFunctionData({ abi: VAULT_OWNER_ABI, functionName: req.op, args } as Parameters<typeof encodeFunctionData>[0]);
     return json(r, typedFor(fx.vault, data, Math.floor(Date.now() / 1000)));
   });
   await page.route("**/api/v1/vault/ops", (r) => {
     const body = r.request().postDataJSON() as { data: string };
     const sel = body.data.slice(0, 10);
     const approveSel = encodeFunctionData({ abi: VAULT_OWNER_ABI, functionName: "approve", args: [1n] }).slice(0, 10);
-    const txId = sel === approveSel ? "fx-approve" : "fx-create";
+    const closeSel = encodeFunctionData({ abi: VAULT_OWNER_ABI, functionName: "closeTask", args: [FX.chainTaskId] }).slice(0, 10);
+    const txId = sel === approveSel ? "fx-approve" : sel === closeSel ? "fx-close" : "fx-create";
     if (txId === "fx-approve") fx.approved = true;
+    else if (txId === "fx-close") fx.closed = true;
     else fx.created = true;
     fx.relayed.push(txId);
     return json(r, { id: txId, status: "queued", txHash: null });
@@ -305,7 +337,7 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
     if (m.type() === "error") consoleErrors.push(m.text());
   });
   const vault = (await signIn(page, wallet, true))!;
-  const fx: FixtureState = { noTasks: true, vault, scene: "running", approved: false, created: false, relayed: [] };
+  const fx: FixtureState = { noTasks: true, vault, scene: "running", approved: false, created: false, relayed: [], closed: false };
   await installFixtures(page, fx);
 
   // Tasks list: the empty state, then earlier tasks.
@@ -352,10 +384,37 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await page.evaluate(() => sessionStorage.removeItem("errand.signedTasks.v2"));
   await page.goto("/tasks");
 
-  // Cancelled here, created on chain anyway: a prominent box with Close task.
+  // Cancelled here, created on chain anyway (chainTaskNote): a prominent box with Close task.
   await page.goto(`/tasks/${FX.cancelledTask.id}`);
   await expect(page.getByTestId("chain-task-open")).toContainText("This task exists on chain. Close it to reclaim its budget.");
+  await expect(page.getByTestId("chain-task-open")).toContainText("It was created on chain after it ended here");
   await expect(page.getByTestId("chain-task-open").getByRole("button", { name: "Close task" })).toBeVisible();
+  await shoot(page, "task-console-orphan", { fullPage: false });
+
+  // An older server (no chainTaskNote): the chain_task_open step is the evidence.
+  await page.goto(`/tasks/${FX.legacyOrphanTask.id}`);
+  await expect(page.getByTestId("chain-task-open")).toContainText("This task exists on chain. Close it to reclaim its budget.");
+
+  // Cancelled with a payment awaiting approval, its vault task open but no orphan note: the normal
+  // Close card (no "created after it ended" wording) and the payment banner, as for a failed run.
+  await page.goto(`/tasks/${FX.cancelledPaidTask.id}`);
+  await expect(page.getByTestId("task-failure")).toContainText("The run was cancelled");
+  await expect(page.getByTestId("failure-payment")).toContainText("A payment may still be pending.");
+  await expect(page.getByTestId("failure-payment").getByRole("link", { name: "Check approvals" })).toHaveAttribute("href", "/approvals");
+  await expect(page.getByTestId("chain-task-open")).toHaveCount(0);
+  await expect(page.getByText("created on chain after it ended here")).toHaveCount(0);
+  const closeCard = page.getByTestId("close-task");
+  await expect(closeCard).toContainText("Its vault task is still open on chain. Close it to reclaim the unspent budget.");
+  await shoot(page, "task-console-cancelled", { fullPage: false });
+  // Close it: one click, then the chain read says closed and the affordance is gone.
+  wallet.signDelayMs = 800;
+  await closeCard.getByRole("button", { name: "Close task" }).click();
+  await expect(closeCard.getByRole("button", { name: "Close task" })).toBeDisabled();
+  wallet.signDelayMs = 0;
+  await expect(closeCard.locator('[data-op-state="indexed"]')).toContainText("Task closed. Its unspent budget is free again.", { timeout: 30_000 });
+  await expect(closeCard.getByRole("button", { name: "Close task" })).toHaveCount(0);
+  await expect(page.getByText("The vault task is closed on chain.")).toBeVisible();
+  expect(fx.relayed).toContain("fx-close");
   await page.goto("/tasks");
 
   // Compose → draft.
@@ -378,6 +437,8 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await page.getByTestId("blocked-demo").check();
   await expect(page.getByTestId("merchant-ShadyFly")).toBeChecked();
   await expect(form.getByText("Nothing can be paid to it: your vault will refuse on chain.")).toBeVisible();
+  await expect(page.getByTestId("funding-balance")).toContainText("Your vault holds 0.00 tUSD8; this task could spend up to 3.00 tUSD8.");
+  await expect(page.getByTestId("funding-balance").getByRole("link", { name: "Fund your vault" })).toHaveAttribute("href", "/vault#fund");
   await noHorizontalScroll(page);
   await shoot(page, "task-new-draft");
 
@@ -386,15 +447,20 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await expect(page.getByTestId("allowlist-checking")).toHaveCount(0);
   wallet.signDelayMs = WRITE_SHOTS ? 40_000 : 2500;
   await page.getByTestId("confirm-task").click();
-  const summary = page.getByTestId("op-summary-text");
-  await expect(summary).toContainText("You are authorising up to $300.00 (= 3.00 tUSD8) for this task.");
+  const summary = page.getByTestId("op-summary");
+  await expect(page.getByRole("heading", { name: "You are authorising up to $300.00 (= 3.00 tUSD8) for this task." })).toBeFocused();
   await expect(summary).toContainText("0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65");
   await expect(summary).toContainText("0x90F79bf6EB2c4f870365E785982E1f101E93b906");
   await expect(summary).toContainText("This sends nothing from your wallet.");
-  await expect(summary).toContainText("Demo: this task names a merchant your vault does not allow. Nothing can be paid to it.");
+  await expect(summary).toContainText("this task names a merchant your vault does not allow. Nothing can be paid to it.");
   await expect(summary).toContainText('labelled "ShadyFly" by the directory; NOT on your allowlist: your vault will block payments to it');
   await expect(summary).toContainText('labelled "Aevum Air" by the directory; on your allowlist');
-  await expect(page.getByTestId("op-summary-details").locator("summary")).toHaveText("Details: session key, hot allowance, IDs");
+  await expect(summary).toContainText("$300.00 at 1 USD = 0.01 tUSD8 (demo rate 1:100)");
+  // The task's expiry in local time (the test browser's zone), the UTC value under Details.
+  await expect(summary).toContainText(/Task expires\s*\d{4}-\d{2}-\d{2} \d{2}:\d{2} \S+ \(in 30 min\)/);
+  await expect(page.getByTestId("op-summary-details").locator("summary")).toHaveText("Details: session key, hot allowance, IDs, UTC expiry");
+  await expect(page.getByTestId("op-summary-details")).toContainText(/Task expires \(UTC\)\s*\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC/);
+  await expect(page.getByTestId("op-summary-text")).toHaveCount(0);
   await shoot(page, "task-new-summary");
   wallet.signDelayMs = 0;
 
@@ -446,11 +512,13 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   wallet.signDelayMs = 1500;
   await row.getByRole("button", { name: "Approve" }).click();
   await expect(row.getByRole("button", { name: "Reject" })).toBeDisabled();
-  const sum = row.getByTestId("op-summary-text");
-  await expect(sum).toContainText("You are approving payment request #1.");
-  await expect(sum).toContainText("From the dashboard (not part of the signature): Merchant: 0x90F79bf6EB2c4f870365E785982E1f101E93b906");
-  await expect(sum).toContainText("Amount: 2.68 tUSD8 ($268.00 at the demo rate)");
-  await expect(sum).toContainText(`Task: ${FX.prompt}`);
+  const sum = row.getByTestId("op-summary");
+  await expect(sum.getByRole("heading")).toHaveText("You are approving payment request #1.");
+  const subject = sum.getByTestId("op-summary-subject");
+  await expect(subject).toContainText("From the dashboard (not part of the signature)");
+  await expect(subject).toContainText("0x90F79bf6EB2c4f870365E785982E1f101E93b906");
+  await expect(subject).toContainText("2.68 tUSD8 ($268.00 at the demo rate)");
+  await expect(subject).toContainText(FX.prompt);
   wallet.signDelayMs = 0;
   // Indexed: the request left the pending list, the agent has not written `paid` yet.
   await expect(row.getByTestId("approval-decided")).toContainText("Approved. Waiting for the agent to continue…", { timeout: 30_000 });
@@ -468,8 +536,22 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   fx.scene = "succeeded";
   await page.goto(`/tasks/${FX.taskUuid}`);
   await expect(page.getByTestId("booking-reference")).toHaveText("QX7K2M");
+  // The price is always on the result card (base units in the result, dual format).
+  await expect(page.getByTestId("result-price")).toHaveText("$268.00 → 2.68 tUSD8 (demo rate 1:100)");
+  // Approval path: the result has no payment tx hash (only the request tx was known).
+  await expect(page.getByTestId("task-result").getByText(/Payment tx/)).toHaveCount(0);
   await expect(page.getByTestId("payment-paid")).toContainText("Aevum Air");
   await expect(page.getByTestId("payment-blocked")).toBeVisible();
+  // Read top to bottom in the order it happened: blocked → waiting/approved → Paid.
+  const rail = page.locator("[data-seq]");
+  const seqs = (await rail.evaluateAll((els) => els.map((e) => Number(e.getAttribute("data-seq"))))) as number[];
+  expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
+  const seqOf = async (l: Locator) => Number(await rail.filter({ has: l }).last().getAttribute("data-seq"));
+  const blockedSeq = await seqOf(page.getByTestId("payment-blocked"));
+  const approvedSeq = await seqOf(page.getByText("You approved request #1"));
+  const paidSeq = await seqOf(page.getByTestId("payment-paid"));
+  expect(blockedSeq).toBeLessThan(approvedSeq);
+  expect(approvedSeq).toBeLessThan(paidSeq);
   await expect(page.getByTestId("close-task")).toContainText("Reclaim the unspent budget");
   await noHorizontalScroll(page);
   await shoot(page, "task-console-succeeded");
@@ -495,11 +577,16 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   // Orders: escrow + merchant status joined; confirm/dispute while fulfilled.
   await page.goto("/orders");
   const rows = page.getByTestId("order-row");
-  await expect(rows).toHaveCount(3);
+  await expect(rows).toHaveCount(4);
+  // The dispute window has closed on this one: the pill says Delivered, no confirm-or-dispute.
+  const closedRow = page.locator(`[id="order-${FX.windowClosedOrderKey}"]`);
+  await expect(closedRow.getByText("Delivered", { exact: true })).toBeVisible();
+  await expect(closedRow).not.toContainText("confirm or dispute");
+  await expect(closedRow.getByTestId("dispute-window")).toHaveText("The dispute window has closed. The payment settles to the merchant.");
   await expect(page.getByTestId("order-booking-ref").first()).toBeVisible();
   await expect(page.getByText("The airline did not accept the booking; the merchant refunds your vault.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Confirm receipt" })).toHaveCount(1);
-  await expect(page.getByTestId("dispute-window")).toContainText("Dispute window ends in 50 min");
+  await expect(page.locator(`[id="order-${FX.orderKey}"]`).getByTestId("dispute-window")).toContainText("Dispute window ends in 50 min");
   await noHorizontalScroll(page);
   await shoot(page, "orders");
 
