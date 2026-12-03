@@ -6,6 +6,7 @@ import { Payees } from "@/components/vault/Payees";
 import { PauseControl } from "@/components/vault/PauseControl";
 import { RulesForm } from "@/components/vault/RulesForm";
 import { VaultCard } from "@/components/vault/VaultCard";
+import { VaultPill } from "@/components/AppShell";
 import { ErrorPanel, Skeleton } from "@/components/ui";
 import { useVault } from "@/lib/queries";
 
@@ -30,7 +31,12 @@ export function VaultView() {
     <div>
       <div className="mb-8 flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="font-display text-4xl text-ink sm:text-5xl">Vault</h1>
+          <h1 className="flex items-center gap-3 font-display text-4xl text-ink sm:text-5xl">
+            Vault
+            <span className="font-sans sm:hidden">
+              <VaultPill />
+            </span>
+          </h1>
           <p className="mt-2 max-w-xl text-ink-2">The money your agents may spend, and the leash the contract holds them to.</p>
         </div>
       </div>

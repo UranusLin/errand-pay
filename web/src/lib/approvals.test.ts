@@ -106,3 +106,17 @@ describe("approval ↔ payment matcher", () => {
     expect(approvalMatchesPayment({ ...a, merchant: OTHER, amount: "1" }, { chainTaskId: T, merchantAddress: null, display: "" })).toBe(true);
   });
 });
+
+describe("approval times: API fields when present, agent-step fallback otherwise", () => {
+  it("both shapes", async () => {
+    const { approvalTimes, parseApprovals: parse } = await import("./approvals");
+    const base = { id: 1, taskId: T, orderId: T, merchant: M, amount: "1", status: "pending" };
+    const [withTimes] = parse({ items: [{ ...base, createdAt: "2026-12-03T12:00:00Z", expiresAt: 1796400000 }] });
+    expect(withTimes).toMatchObject({ createdAt: Date.parse("2026-12-03T12:00:00Z") / 1000, expiresAt: 1796400000 });
+    expect(approvalTimes(withTimes!, 5)).toEqual({ created: withTimes!.createdAt, deadline: 1796400000 });
+    const [without] = parse({ items: [{ ...base, createdAt: "nope", expiresAt: -1 }] });
+    expect(without!.createdAt).toBeUndefined();
+    expect(approvalTimes(without!, 1000)).toEqual({ created: 1000, deadline: 1000 + 86_400 });
+    expect(approvalTimes(without!, null)).toEqual({ created: null, deadline: null });
+  });
+});

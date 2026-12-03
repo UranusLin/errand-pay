@@ -7,7 +7,7 @@ import { EmptyState, ListError, PageHeader, RowsSkeleton } from "@/components/ag
 import { CopyButton, StatusPill, cx } from "@/components/ui";
 import { demoRateOf, type AgentTask } from "@/lib/agent";
 import { useAgentTasks, useAllApprovals, useApprovalCreatedAt, useNow, usePendingApprovals } from "@/lib/agentQueries";
-import { age, amountLine, approvalDeadline, isPastTtl, type Approval } from "@/lib/approvals";
+import { age, amountLine, approvalTimes, type Approval } from "@/lib/approvals";
 import { baseToUsd, formatToken } from "@/lib/amount";
 import { useKnownMerchants } from "@/lib/queries";
 
@@ -32,9 +32,9 @@ function PendingCard({
   pendingIds: Set<string> | undefined;
   now: number;
 }) {
-  const created = useApprovalCreatedAt(task?.id ?? null, a.id).data ?? null;
-  const expired = isPastTtl(created, now);
-  const deadline = approvalDeadline(created);
+  const fromSteps = useApprovalCreatedAt(a.createdAt === undefined ? (task?.id ?? null) : null, a.id).data ?? null;
+  const { created, deadline } = approvalTimes(a, fromSteps);
+  const expired = deadline !== null && now / 1000 >= deadline;
   return (
     <li
       data-testid="approval-card"
@@ -47,8 +47,9 @@ function PendingCard({
           {rate && baseToUsd(a.amount, rate) ? <p className="num text-sm text-ink-2">${baseToUsd(a.amount, rate)} at the demo rate</p> : null}
         </div>
         <div className="text-xs text-ink-2 sm:text-right">
-          {created ? <p>{age(created, now)}</p> : null}
+          <p>{created ? age(created, now) : "Age unknown"}</p>
           {deadline && !expired ? <p className="text-ink">expires in {untilText(deadline, now)}</p> : null}
+          {!deadline ? <p>Expires within 24 h of the request</p> : null}
         </div>
       </div>
 

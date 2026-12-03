@@ -28,6 +28,20 @@ export interface Approval {
   merchant: string;
   amount: string;
   status: ApprovalStatus;
+  /** Unix seconds, when the API provides it (preferred over the agent-step fallback). */
+  createdAt?: number;
+  /** Unix seconds, when the API provides it (preferred over createdAt + 24 h). */
+  expiresAt?: number;
+}
+
+/** Unix seconds from a number of seconds or an ISO-8601 string; undefined otherwise. */
+export function unixSeconds(v: unknown): number | undefined {
+  if (typeof v === "number" && Number.isSafeInteger(v) && v > 0 && v < 1e11) return v;
+  if (typeof v === "string" && v.length <= 40) {
+    const t = Date.parse(v);
+    if (Number.isFinite(t)) return Math.floor(t / 1000);
+  }
+  return undefined;
 }
 
 export const APPROVAL_TTL_S = 24 * 3600;
@@ -42,14 +56,19 @@ export function parseApprovals(v: unknown): Approval[] {
     const id = typeof o.id === "number" && Number.isSafeInteger(o.id) && o.id >= 0 ? String(o.id) : null;
     if (id === null || !isBytes32(o.taskId) || typeof o.merchant !== "string" || !isAddress(o.merchant, { strict: false })) continue;
     if (!isBaseUnits(o.amount) || !(APPROVAL_STATUSES as readonly unknown[]).includes(o.status)) continue;
-    out.push({
+    const a: Approval = {
       id,
       taskId: o.taskId,
       orderId: isBytes32(o.orderId) ? o.orderId : "",
       merchant: getAddress(o.merchant),
       amount: o.amount,
       status: o.status as ApprovalStatus,
-    });
+    };
+    const createdAt = unixSeconds(o.createdAt);
+    const expiresAt = unixSeconds(o.expiresAt);
+    if (createdAt !== undefined) a.createdAt = createdAt;
+    if (expiresAt !== undefined) a.expiresAt = expiresAt;
+    out.push(a);
   }
   return out;
 }
@@ -63,9 +82,15 @@ export function amountLine(base: string, rate: string | null): string {
 /** The approval's 24 h deadline (unix s) from its createdAt (chain time), if known. */
 export const approvalDeadline = (createdAt: number | null | undefined): number | null => (createdAt ? createdAt + APPROVAL_TTL_S : null);
 
-export function isPastTtl(createdAt: number | null | undefined, nowMs: number): boolean {
-  const d = approvalDeadline(createdAt);
-  return d !== null && nowMs / 1000 >= d;
+export function isPastTtl(createdAt: number | null | undefined, nowMs: number, expiresAt?: number | null): boolean {
+  const d = expiresAt ?? approvalDeadline(createdAt);
+  return d !== null && d !== undefined && nowMs / 1000 >= d;
+}
+
+/** Created / expiry times: the API's fields when present, else the agent step's createdAt. */
+export function approvalTimes(a: Pick<Approval, "createdAt" | "expiresAt">, fromSteps: number | null): { created: number | null; deadline: number | null } {
+  const created = a.createdAt ?? fromSteps;
+  return { created, deadline: a.expiresAt ?? approvalDeadline(created) };
 }
 
 /** "3 min ago", "2 h ago". */

@@ -24,7 +24,7 @@ const NAV = [
   { href: "/orders", label: "Orders" },
 ] as const;
 
-function VaultPill() {
+export function VaultPill() {
   const { data, isPending, isError } = useVault();
   if (isPending) return <Skeleton className="h-5 w-20" />;
   if (isError) return <StatusPill tone="fail">Vault unknown</StatusPill>;
@@ -215,9 +215,9 @@ export function AppShell({ children }: { children: ReactNode }) {
           })}
           <span className="ml-auto flex shrink-0 items-center gap-1.5 pb-3">
             <PendingTxsIndicator />
+            {/* Below sm the vault pill lives in the vault page header, so the nav row never clips it. */}
             <span className="contents sm:hidden">
               <NetworkBadge />
-              <VaultPill />
             </span>
           </span>
         </nav>
