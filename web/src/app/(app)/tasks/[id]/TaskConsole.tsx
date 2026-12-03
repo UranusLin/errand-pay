@@ -9,7 +9,7 @@ import { StepTimeline } from "@/components/agent/StepTimeline";
 import { TaskMeter } from "@/components/agent/TaskMeter";
 import { OpStatus } from "@/components/OpStatus";
 import { Button, Card, CopyButton, ErrorPanel, ExternalLink, Skeleton, Tick, cx } from "@/components/ui";
-import { consoleMode, constraintsLine, countdown, demoRateOf, effectiveStatus, failureRefs, isTaskUuid, isTerminal, type AgentTask } from "@/lib/agent";
+import { consoleMode, constraintsLine, countdown, effectiveStatus, failureRefs, isTaskUuid, isTerminal, type AgentTask } from "@/lib/agent";
 import {
   AGENT_TASKS_KEY,
   agentTaskKey,
@@ -24,7 +24,7 @@ import { apiFetch, errorMessage } from "@/lib/api";
 import { baseToUsd, formatDual, formatToken, formatUsd } from "@/lib/amount";
 import { explorerTx } from "@/lib/chain";
 import type { SummaryLine } from "@/lib/describeOp";
-import { useKnownMerchants } from "@/lib/queries";
+import { useDemoRate } from "@/lib/queries";
 import type { Approval } from "@/lib/approvals";
 import { buildTimeline, finalPaymentRef, pendingApprovals } from "@/lib/timeline";
 import { signedTasks } from "@/lib/signedTasks";
@@ -114,7 +114,7 @@ function FailureCard({ t, status, paymentOrderKey }: { t: AgentTask; status: str
             Check the order
           </Link>
         </p>
-      ) : refs.relayTxId || refs.approvalId ? (
+      ) : refs.relayTxId || refs.approvalId || refs.relayPending ? (
         <p className="mt-2 text-sm text-ink-2">
           A payment may still be pending.{" "}
           <Link href={refs.approvalId ? "/approvals" : "/orders"} className="font-semibold text-ink underline underline-offset-4">
@@ -231,8 +231,7 @@ function Console({ id }: { id: string }) {
   // Stream only for a run that exists (or is starting); never for a draft or an unconfirmed task.
   const live = mode === "live" || mode === "starting";
   const steps = useTaskSteps(id, live, mode === "live" || mode === "starting" || mode === "terminal");
-  const merchants = useKnownMerchants();
-  const rate = demoRateOf((merchants.data ?? []).map((m) => ({ rate: m.rate, rateMismatch: m.rateMismatch ?? false })));
+  const rate = useDemoRate();
   const items = useMemo(() => buildTimeline(steps.state.steps), [steps.state.steps]);
   const waiting = pendingApprovals(items);
   const approvals = usePendingApprovals(waiting.length ? 4000 : 15_000);
@@ -257,6 +256,8 @@ function Console({ id }: { id: string }) {
   const c = chain.data;
   const left = countdown(t.expiresAt, now);
   const chainOpen = c?.status === "open";
+  // Cancelled / expired here, but the vault task was created on chain anyway (API flag).
+  const chainOrphan = (status === "cancelled" || status === "expired") && t.chainTaskOpen === true && !!t.taskId;
 
   return (
     <div>
@@ -296,6 +297,18 @@ function Console({ id }: { id: string }) {
             Review it
           </a>
         </div>
+      ) : null}
+
+      {chainOrphan ? (
+        <section className="mb-8 rounded-md border-2 border-pending bg-pending-soft p-5" data-testid="chain-task-open" aria-labelledby="chain-task-open-title">
+          <p id="chain-task-open-title" className="text-lg font-semibold text-ink">
+            This task exists on chain. Close it to reclaim its budget.
+          </p>
+          <p className="mt-1 text-sm text-ink-2">It was created on chain after it ended here, so no agent will run it and its budget stays reserved until you close it.</p>
+          <div className="mt-4">
+            <CloseTask t={t} budgetBase={c?.budget ?? null} rate={rate} />
+          </div>
+        </section>
       ) : null}
 
       {mode === "starting" && !c ? (
@@ -422,7 +435,7 @@ function Console({ id }: { id: string }) {
             )}
           </Card>
           )}
-          {terminal && t.taskId && chainOpen ? (
+          {terminal && t.taskId && chainOpen && !chainOrphan ? (
             <Card>
               <CloseTask t={t} budgetBase={c?.budget ?? null} rate={rate} />
             </Card>

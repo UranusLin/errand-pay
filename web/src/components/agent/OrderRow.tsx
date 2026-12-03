@@ -3,11 +3,11 @@
 import { useEffect, useRef, useState } from "react";
 import { OpStatus } from "../OpStatus";
 import { Button, CopyButton, ExternalLink, Skeleton, StatusPill, cx } from "../ui";
-import { ORDERS_KEY, useMerchantOrder } from "@/lib/agentQueries";
+import { ORDERS_KEY, useMerchantOrder, useNow } from "@/lib/agentQueries";
 import { amountLine } from "@/lib/approvals";
 import { explorerAddress } from "@/lib/chain";
 import type { SummaryLine } from "@/lib/describeOp";
-import { canConfirmOrDispute, escrowLabel, type MerchantView, type Order } from "@/lib/orders";
+import { canConfirmOrDispute, disputeWindowText, escrowLabel, type MerchantView, type Order } from "@/lib/orders";
 import { useOwnerOp } from "@/lib/useOwnerOp";
 
 const REFRESH = [ORDERS_KEY] as const;
@@ -83,7 +83,9 @@ export function OrderRow({ order, name, rate, highlighted }: { order: Order; nam
       names: name ? { [order.merchant.toLowerCase()]: name } : undefined,
     });
   };
-  const canAct = canConfirmOrDispute(order);
+  const now = useNow(30_000);
+  const canAct = canConfirmOrDispute(order, now / 1000);
+  const windowText = disputeWindowText(order, now / 1000);
   return (
     <li
       ref={ref}
@@ -137,6 +139,11 @@ export function OrderRow({ order, name, rate, highlighted }: { order: Order; nam
       {canAct ? (
         <div className="mt-3">
           <p className="text-sm text-ink-2">The merchant says it is delivered. Confirm to release the payment, or dispute it while the window is open.</p>
+          {windowText ? (
+            <p className="mt-1 text-sm font-medium text-ink" data-testid="dispute-window">
+              {windowText}
+            </p>
+          ) : null}
           <div className="mt-2 flex flex-wrap gap-2">
             <Button variant="primary" busy={op.busy && last === "confirmOrder"} disabled={op.busy} onClick={() => void act("confirmOrder")}>
               Confirm receipt
@@ -157,6 +164,11 @@ export function OrderRow({ order, name, rate, highlighted }: { order: Order; nam
             )}
           </div>
         </div>
+      ) : null}
+      {!canAct && windowText ? (
+        <p className="mt-3 text-sm text-ink-2" data-testid="dispute-window">
+          {windowText}. The payment settles to the merchant.
+        </p>
       ) : null}
       <OpStatus state={op.state} success={last === "disputeOrder" ? "Disputed. The arbiter decides." : "Confirmed. The payment is released to the merchant."} />
     </li>

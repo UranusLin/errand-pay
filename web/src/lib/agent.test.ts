@@ -364,6 +364,12 @@ describe("task views", () => {
     createdAt: "2026-12-02T12:00:00Z",
   };
 
+  it("chainTaskOpen (detail only) when sent, absent otherwise", () => {
+    expect(parseTask({ ...view, status: "cancelled", displayStatus: "cancelled", chainTaskOpen: true })!.chainTaskOpen).toBe(true);
+    expect(parseTask(view)!.chainTaskOpen).toBeUndefined();
+    expect(parseTask({ ...view, chainTaskOpen: "yes" })!.chainTaskOpen).toBeUndefined();
+  });
+
   it("parses a view and drops malformed ones", () => {
     expect(parseTask(view)).toMatchObject({ id: UUID, status: "running", budgetUsd: "300.00" });
     expect(parseTask({ ...view, id: "nope" })).toBeNull();
@@ -402,6 +408,9 @@ describe("task views", () => {
     expect(failureRefs("x; a payment is in flight (relay tx 6f1c2d3e-aaaa): check it")).toEqual({ relayTxId: "6f1c2d3e-aaaa" });
     expect(failureRefs("plain")).toEqual({});
     expect(failureRefs("x; a payment is in flight (relay tx 00000000-0000-0000-0000-000000000000): check it")).toEqual({});
+    // Since the backend wave: no relay row known yet reads "relay tx pending".
+    expect(failureRefs("x; a payment is in flight (relay tx pending): check it before paying again")).toEqual({ relayPending: true });
+    expect(failureRefs("x; a payment is waiting for approval (approval 4, relay tx pending)")).toEqual({ approvalId: "4", relayPending: true });
   });
 });
 

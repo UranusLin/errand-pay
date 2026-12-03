@@ -249,3 +249,23 @@ describe("hostile payloads", () => {
     expect(ms).toBeLessThan(200);
   });
 });
+
+describe("payment steps with and without the new fields", () => {
+  it("merchantAddress and amountBaseUnits from the step win; absent → run_started lookup, null amount", () => {
+    const A = "0x90F79bf6EB2c4f870365E785982E1f101E93b906";
+    const items = buildTimeline([
+      { seq: 1, kind: "status", payload: { event: "run_started", merchants: [{ name: "Aevum Air", address: "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65", allowlisted: true }] }, createdAt: "" },
+      { seq: 2, kind: "payment", payload: { quoteId: "q1", attempt: 1, merchant: "Aevum Air", merchantAddress: A, amountBaseUnits: "2680000", status: "submitted" }, createdAt: "" },
+      { seq: 3, kind: "payment", payload: { quoteId: "q2", attempt: 1, merchant: "Aevum Air", merchantAddress: "nope", amountBaseUnits: "-1", status: "submitted" }, createdAt: "" },
+    ]);
+    const pays = items.filter((i): i is PaymentItem => i.type === "payment");
+    expect(pays[0]).toMatchObject({ merchantAddress: A, amountBaseUnits: "2680000" });
+    expect(pays[1]).toMatchObject({ merchantAddress: "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65", amountBaseUnits: null });
+  });
+
+  it("chain_task_open status event and merchant_busy copy", () => {
+    const items = buildTimeline([{ seq: 1, kind: "status", payload: { event: "chain_task_open", chainTaskOpen: true, message: "x" }, createdAt: "" }]);
+    expect(items[0]).toMatchObject({ type: "status", lines: [{ tone: "notice" }] });
+    expect(toolErrorCopy("merchant_busy")).toBe("The merchant is busy. The agent will try again.");
+  });
+});

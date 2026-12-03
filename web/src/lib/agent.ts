@@ -106,6 +106,8 @@ export interface AgentTask {
   createdAt: string;
   result?: TaskResult;
   failure?: string;
+  /** Detail only: the indexed vault task exists and is open (e.g. created after a cancel). */
+  chainTaskOpen?: boolean;
 }
 
 export interface ConfirmInput {
@@ -200,6 +202,7 @@ export function parseTask(v: unknown): AgentTask | null {
   if (result) t.result = result;
   const failure = str(o.failure, 1000);
   if (failure) t.failure = failure;
+  if (typeof o.chainTaskOpen === "boolean") t.chainTaskOpen = o.chainTaskOpen;
   return t;
 }
 
@@ -704,9 +707,11 @@ const RELAY_IN_TEXT = /relay tx ([0-9a-fA-F-]{8,64})\)/;
 const APPROVAL_IN_TEXT = /\(approval (\d{1,20}),/;
 
 /** References the backend puts into failure texts (agent/runner.go paymentNote), validated. */
-export function failureRefs(text: string | undefined): { orderKey?: string; relayTxId?: string; approvalId?: string } {
+export function failureRefs(text: string | undefined): { orderKey?: string; relayTxId?: string; approvalId?: string; relayPending?: true } {
   if (!text) return {};
-  const out: { orderKey?: string; relayTxId?: string; approvalId?: string } = {};
+  const out: { orderKey?: string; relayTxId?: string; approvalId?: string; relayPending?: true } = {};
+  // "(relay tx pending)": a payment is in flight but no relay row is known yet.
+  if (/relay tx pending\)/.test(text)) out.relayPending = true;
   const o = ORDER_IN_TEXT.exec(text);
   if (o) out.orderKey = o[1]!;
   const r = RELAY_IN_TEXT.exec(text);

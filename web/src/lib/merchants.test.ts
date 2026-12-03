@@ -15,6 +15,21 @@ function mk(res: Response | Error) {
   }) as unknown as typeof fetch;
 }
 
+describe("merchant directory rate", () => {
+  it("prefers the top-level rate, else a merchant that agrees with the server", async () => {
+    const { fetchMerchantDirectory, directoryRate } = await import("./merchants");
+    const withRate = await fetchMerchantDirectory(mk(new Response(JSON.stringify({ ...ok, rate: "0.02" }), { status: 200 })));
+    expect(withRate?.rate).toBe("0.02");
+    expect(directoryRate(withRate)).toBe("0.02");
+    const without = await fetchMerchantDirectory(mk(new Response(JSON.stringify(ok), { status: 200 })));
+    expect(without?.rate).toBeNull();
+    expect(directoryRate(without)).toBe("0.01");
+    const bad = await fetchMerchantDirectory(mk(new Response(JSON.stringify({ ...ok, rate: "1e9" }), { status: 200 })));
+    expect(bad?.rate).toBeNull();
+    expect(directoryRate({ items: [{ ...without!.items[0]!, rateMismatch: true }], rate: null })).toBeNull();
+  });
+});
+
 describe("fetchKnownMerchants", () => {
   it("returns validated items and drops malformed ones", async () => {
     const out = await fetchKnownMerchants(mk(new Response(JSON.stringify(ok), { status: 200 })));

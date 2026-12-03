@@ -2,7 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { ApiError, apiFetch } from "./api";
-import { fetchKnownMerchants } from "./merchants";
+import { directoryRate, fetchMerchantDirectory } from "./merchants";
 
 export interface Vault {
   vault: string;
@@ -49,6 +49,13 @@ export function usePayees() {
   });
 }
 
+const directoryQuery = { queryKey: MERCHANTS_KEY, queryFn: () => fetchMerchantDirectory(), staleTime: 5 * 60_000, retry: false } as const;
+
 export function useKnownMerchants() {
-  return useQuery({ queryKey: MERCHANTS_KEY, queryFn: () => fetchKnownMerchants(), staleTime: 5 * 60_000, retry: false });
+  return useQuery({ ...directoryQuery, select: (d) => d?.items ?? null });
+}
+
+/** The demo rate: the server's top-level `rate` when sent, else derived from the merchants. */
+export function useDemoRate(): string | null {
+  return useQuery({ ...directoryQuery, select: (d) => directoryRate(d) }).data ?? null;
 }

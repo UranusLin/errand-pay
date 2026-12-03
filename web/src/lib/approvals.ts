@@ -168,11 +168,12 @@ export function amountFromDisplay(display: string): string | null {
  */
 export function approvalMatchesPayment(
   a: Pick<Approval, "taskId" | "merchant" | "amount">,
-  p: { chainTaskId: string | null; merchantAddress: string | null; display: string },
+  p: { chainTaskId: string | null; merchantAddress: string | null; display: string; amountBaseUnits?: string | null },
 ): boolean {
   if (!p.chainTaskId || a.taskId.toLowerCase() !== p.chainTaskId.toLowerCase()) return false;
   if (p.merchantAddress && a.merchant.toLowerCase() !== p.merchantAddress.toLowerCase()) return false;
-  const amount = p.display ? amountFromDisplay(p.display) : null;
+  // The step's own base-unit amount (from the signed cart) when present, else the dual display.
+  const amount = p.amountBaseUnits ?? (p.display ? amountFromDisplay(p.display) : null);
   if (amount !== null && amount !== a.amount) return false;
   return true;
 }

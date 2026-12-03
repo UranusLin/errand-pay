@@ -5,11 +5,11 @@ import { useMemo } from "react";
 import { ApprovalDecision } from "@/components/agent/ApprovalDecision";
 import { EmptyState, ListError, PageHeader, RowsSkeleton } from "@/components/agent/bits";
 import { CopyButton, StatusPill, cx } from "@/components/ui";
-import { demoRateOf, type AgentTask } from "@/lib/agent";
+import type { AgentTask } from "@/lib/agent";
 import { useAgentTasks, useAllApprovals, useApprovalCreatedAt, useNow, usePendingApprovals } from "@/lib/agentQueries";
 import { age, amountLine, approvalTimes, type Approval } from "@/lib/approvals";
 import { baseToUsd, formatToken } from "@/lib/amount";
-import { useKnownMerchants } from "@/lib/queries";
+import { useDemoRate, useKnownMerchants } from "@/lib/queries";
 
 function untilText(deadlineS: number, nowMs: number): string {
   const s = Math.max(0, Math.floor(deadlineS - nowMs / 1000));
@@ -108,7 +108,7 @@ export function ApprovalsView() {
   const tasks = useAgentTasks();
   const merchants = useKnownMerchants();
   const now = useNow(15_000);
-  const rate = demoRateOf((merchants.data ?? []).map((m) => ({ rate: m.rate, rateMismatch: m.rateMismatch ?? false })));
+  const rate = useDemoRate();
   const names = useMemo(() => new Map((merchants.data ?? []).map((m) => [m.merchant.toLowerCase(), m.name])), [merchants.data]);
   const byTask = useMemo(() => new Map((tasks.data ?? []).filter((t) => t.taskId).map((t) => [t.taskId!.toLowerCase(), t])), [tasks.data]);
   const pendingIds = useMemo(() => (pending.data ? new Set(pending.data.map((a) => a.id)) : undefined), [pending.data]);

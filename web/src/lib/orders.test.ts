@@ -86,3 +86,19 @@ describe("optional fields the API may add", () => {
     expect(parseOrders({ items: [{ ...base, fulfilledAt: "soon" }] })[0]!.fulfilledAt).toBeUndefined();
   });
 });
+
+describe("dispute window from the API", () => {
+  it("actions only inside the window; copy for open, closed and unknown", async () => {
+    const { canConfirmOrDispute: can, disputeWindowText } = await import("./orders");
+    const parsed = parseOrders({ items: [{ orderKey: K, merchant: M, amount: "1", status: "fulfilled", fulfilledAt: 1000, disputeWindowEndsAt: 5000 }] })[0]!;
+    expect(parsed).toMatchObject({ fulfilledAt: 1000, disputeWindowEndsAt: 5000 });
+    expect(can(parsed, 4000)).toBe(true);
+    expect(can(parsed, 5000)).toBe(false);
+    expect(disputeWindowText(parsed, 4400)).toBe("Dispute window ends in 10 min");
+    expect(disputeWindowText(parsed, 5000)).toBe("The dispute window has closed");
+    const old = parseOrders({ items: [{ orderKey: K, merchant: M, amount: "1", status: "fulfilled" }] })[0]!;
+    expect(old.disputeWindowEndsAt).toBeUndefined();
+    expect(can(old, 1e12)).toBe(true); // unknown window: the contract enforces it
+    expect(disputeWindowText(old, 1)).toBeNull();
+  });
+});

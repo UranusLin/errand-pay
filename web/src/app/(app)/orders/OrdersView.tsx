@@ -3,14 +3,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState, ListError, PageHeader, RowsSkeleton } from "@/components/agent/bits";
 import { OrderRow } from "@/components/agent/OrderRow";
-import { demoRateOf } from "@/lib/agent";
 import { useOrders } from "@/lib/agentQueries";
-import { useKnownMerchants } from "@/lib/queries";
+import { useDemoRate, useKnownMerchants } from "@/lib/queries";
 
 export function OrdersView() {
   const orders = useOrders();
   const merchants = useKnownMerchants();
-  const rate = demoRateOf((merchants.data ?? []).map((m) => ({ rate: m.rate, rateMismatch: m.rateMismatch ?? false })));
+  const rate = useDemoRate();
   const names = useMemo(() => new Map((merchants.data ?? []).map((m) => [m.merchant.toLowerCase(), m.name])), [merchants.data]);
   const [hash, setHash] = useState("");
   useEffect(() => {

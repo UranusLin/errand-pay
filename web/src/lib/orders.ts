@@ -19,7 +19,11 @@ export interface Order {
   proofHash: string | null;
   /** Unix seconds when the merchant marked it fulfilled, when the API sends it. */
   fulfilledAt?: number;
+  /** Unix seconds when the dispute window closes, when the API sends it. */
+  disputeWindowEndsAt?: number;
 }
+
+const unix = (v: unknown): number | undefined => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : undefined);
 
 const TOKEN = /^[a-z][a-z0-9_]{0,40}$/;
 
@@ -39,7 +43,8 @@ export function parseOrders(v: unknown): Order[] {
       fulfillBy: typeof o.fulfillBy === "number" && Number.isSafeInteger(o.fulfillBy) ? o.fulfillBy : null,
       status: typeof o.status === "string" && TOKEN.test(o.status) ? o.status : "unknown",
       proofHash: isBytes32(o.proofHash) ? o.proofHash : null,
-      ...(typeof o.fulfilledAt === "number" && Number.isSafeInteger(o.fulfilledAt) && o.fulfilledAt > 0 ? { fulfilledAt: o.fulfilledAt } : {}),
+      ...(unix(o.fulfilledAt) ? { fulfilledAt: unix(o.fulfilledAt) } : {}),
+      ...(unix(o.disputeWindowEndsAt) ? { disputeWindowEndsAt: unix(o.disputeWindowEndsAt) } : {}),
     });
   }
   return out;
@@ -56,10 +61,24 @@ export const ESCROW_LABEL: Record<string, { label: string; tone: "pending" | "mi
 export const escrowLabel = (s: string) => lookupCopy(ESCROW_LABEL, s, { label: "Unknown escrow state", tone: "neutral" as const });
 
 /**
- * Confirm receipt / Dispute are offered while the escrow says `fulfilled`. The dispute window's
- * end is not in the API (no fulfilledAt); the contract enforces it (WindowClosed).
+ * Confirm receipt / Dispute are offered while the escrow says `fulfilled` and, when the API sends
+ * `disputeWindowEndsAt`, only before it. Without it the contract still enforces the window.
  */
-export const canConfirmOrDispute = (o: Pick<Order, "status">) => o.status === "fulfilled";
+export function canConfirmOrDispute(o: Pick<Order, "status" | "disputeWindowEndsAt">, nowS: number = Date.now() / 1000): boolean {
+  if (o.status !== "fulfilled") return false;
+  return o.disputeWindowEndsAt === undefined || nowS < o.disputeWindowEndsAt;
+}
+
+/** "Dispute window ends in 12 min" / "The dispute window has closed" / null when unknown. */
+export function disputeWindowText(o: Pick<Order, "status" | "disputeWindowEndsAt">, nowS: number): string | null {
+  if (o.status !== "fulfilled" || o.disputeWindowEndsAt === undefined) return null;
+  const left = Math.floor(o.disputeWindowEndsAt - nowS);
+  if (left <= 0) return "The dispute window has closed";
+  if (left < 3600) return `Dispute window ends in ${Math.max(1, Math.ceil(left / 60))} min`;
+  const h = Math.floor(left / 3600);
+  const m = Math.ceil((left % 3600) / 60);
+  return `Dispute window ends in ${h} h${m ? ` ${m} min` : ""}`;
+}
 
 /** Merchant order status (Aevum Air vocabulary) in our words. */
 export const MERCHANT_STATUS: Record<string, string> = {

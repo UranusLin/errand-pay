@@ -142,6 +142,8 @@ export interface PaymentItem {
   look: PaymentLook;
   merchant: string;
   merchantAddress: string | null;
+  /** tUSD8 base units of the signed cart, when the step carries it. */
+  amountBaseUnits: string | null;
   display: string;
   relayTxId: string | null;
   orderKey: string | null;
@@ -194,6 +196,8 @@ function statusText(event: string, p: Obj, merchantsCount: number): Pick<StatusL
       return { text: "A run limit was reached", tone: "notice" };
     case "grace":
       return { text: "Wrapping up after the payment", tone: "notice" };
+    case "chain_task_open":
+      return { text: "The vault task was created on chain after this task ended here; close it to reclaim its budget", tone: "notice" };
     case "succeeded":
       return { text: "Run finished: booked", tone: "ok" };
     case "failed":
@@ -422,6 +426,7 @@ export function buildTimeline(steps: readonly RawStep[]): TimelineItem[] {
             look: "pending",
             merchant,
             merchantAddress: null,
+            amountBaseUnits: null,
             display: "",
             relayTxId: null,
             orderKey: null,
@@ -439,7 +444,10 @@ export function buildTimeline(steps: readonly RawStep[]): TimelineItem[] {
         row.history.push(status);
         row.look = lookOf(status, p.blocked === true);
         if (merchant) row.merchant = merchant;
-        row.merchantAddress = merchantAddr.get(row.merchant) ?? row.merchantAddress;
+        // The step's own address (from the signed cart) wins over the run_started name lookup.
+        if (typeof p.merchantAddress === "string" && isAddress(p.merchantAddress, { strict: false })) row.merchantAddress = p.merchantAddress;
+        else row.merchantAddress = merchantAddr.get(row.merchant) ?? row.merchantAddress;
+        if (isBaseUnits(p.amountBaseUnits)) row.amountBaseUnits = p.amountBaseUnits;
         if (typeof p.display === "string" && p.display) row.display = cleanLabel(p.display, 120);
         row.relayTxId = relayId(p.relayTxId) ?? row.relayTxId;
         if (isBytes32(p.orderKey)) row.orderKey = p.orderKey;
@@ -507,6 +515,7 @@ export const TOOL_ERROR_COPY: Record<string, string> = {
   one_call_per_turn: "Only one tool call per turn is allowed.",
   concluding_only: "The run is wrapping up after the payment; no more searching, quoting or paying.",
   internal_error: "A tool failed with an internal error.",
+  merchant_busy: "The merchant is busy. The agent will try again.",
   over_max_per_purchase: "The quote is above the task's max per purchase.",
   over_budget: "The quote is above what is left of the budget.",
   quote_expired: "The quote had expired.",

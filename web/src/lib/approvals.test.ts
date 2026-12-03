@@ -120,3 +120,14 @@ describe("approval times: API fields when present, agent-step fallback otherwise
     expect(approvalTimes(without!, null)).toEqual({ created: null, deadline: null });
   });
 });
+
+describe("matcher prefers the step's base-unit amount", () => {
+  it("amountBaseUnits decides even when the display says otherwise; display is the fallback", async () => {
+    const { approvalMatchesPayment } = await import("./approvals");
+    const a = { taskId: T, merchant: M, amount: "2680000" };
+    const step = { chainTaskId: T, merchantAddress: M, display: "$1.00 → 0.01 tUSD8" };
+    expect(approvalMatchesPayment(a, { ...step, amountBaseUnits: "2680000" })).toBe(true);
+    expect(approvalMatchesPayment(a, { ...step, amountBaseUnits: "2690000" })).toBe(false);
+    expect(approvalMatchesPayment(a, { ...step, amountBaseUnits: null })).toBe(false); // display 0.01 ≠ 2.68
+  });
+});

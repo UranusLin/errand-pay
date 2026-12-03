@@ -278,7 +278,7 @@ function PaymentRow({
                 <p className="text-sm text-ink-2" data-testid="approval-checking">
                   Checking this approval…
                 </p>
-              ) : approval && !approvalMatchesPayment(approval, { chainTaskId, merchantAddress: p.merchantAddress, display: p.display }) ? (
+              ) : approval && !approvalMatchesPayment(approval, { chainTaskId, merchantAddress: p.merchantAddress, display: p.display, amountBaseUnits: p.amountBaseUnits }) ? (
                 <p className="text-sm text-ink" data-testid="approval-mismatch">
                   This approval does not match this task.{" "}
                   <Link href="/approvals" className="font-semibold underline underline-offset-4">
