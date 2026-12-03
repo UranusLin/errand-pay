@@ -259,6 +259,29 @@ export function effectiveStatus(t: Pick<AgentTask, "displayStatus" | "expiresAt"
   return t.displayStatus;
 }
 
+/**
+ * What the console should be:
+ *   draft      → never confirmed;
+ *   unsigned   → confirmed (awaiting_signature) but never signed: nothing on chain, no stream;
+ *   starting   → awaiting_signature, but this session just got its createTask on chain (record
+ *                within the window) or the vault task is already indexed: show "Starting…";
+ *   live       → running / waiting_approval (stream on);
+ *   terminal   → succeeded / failed / cancelled / expired (incl. derived expiry).
+ */
+export type ConsoleMode = "draft" | "unsigned" | "starting" | "live" | "terminal";
+
+export function consoleMode(
+  t: Pick<AgentTask, "status" | "displayStatus" | "expiresAt">,
+  nowMs: number,
+  evidence: { signedHere: boolean; chainTaskIndexed: boolean },
+): ConsoleMode {
+  const s = effectiveStatus(t, nowMs);
+  if (isTerminal(s)) return "terminal";
+  if (s === "draft") return "draft";
+  if (s === "awaiting_signature") return evidence.signedHere || evidence.chainTaskIndexed ? "starting" : "unsigned";
+  return "live";
+}
+
 /** "in 12 min", "in 1 h 5 min", "Expired". */
 export function countdown(expiresAt: string | null, nowMs: number): string | null {
   if (!expiresAt) return null;

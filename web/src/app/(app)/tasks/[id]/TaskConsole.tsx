@@ -3,12 +3,12 @@
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ListError, TaskStatusPill } from "@/components/agent/bits";
+import { ListError, PrimaryLink, TaskStatusPill } from "@/components/agent/bits";
 import { StepTimeline } from "@/components/agent/StepTimeline";
 import { TaskMeter } from "@/components/agent/TaskMeter";
 import { OpStatus } from "@/components/OpStatus";
 import { Button, Card, CopyButton, ErrorPanel, ExternalLink, Skeleton, cx } from "@/components/ui";
-import { constraintsLine, countdown, demoRateOf, effectiveStatus, failureRefs, isTaskUuid, isTerminal, type AgentTask } from "@/lib/agent";
+import { consoleMode, constraintsLine, countdown, demoRateOf, effectiveStatus, failureRefs, isTaskUuid, isTerminal, type AgentTask } from "@/lib/agent";
 import {
   AGENT_TASKS_KEY,
   agentTaskKey,
@@ -26,6 +26,7 @@ import type { SummaryLine } from "@/lib/describeOp";
 import { useKnownMerchants } from "@/lib/queries";
 import type { Approval } from "@/lib/approvals";
 import { buildTimeline, finalPaymentRef, pendingApprovals } from "@/lib/timeline";
+import { STARTING_WINDOW_MS, signedTasks } from "@/lib/signedTasks";
 import { useOwnerOp } from "@/lib/useOwnerOp";
 
 /** Shown only when the stream has been down for a while (a short reconnect is silent). */
@@ -196,8 +197,14 @@ function Console({ id }: { id: string }) {
   const now = useNow();
   const t = task.data;
   const status = t ? effectiveStatus(t, now) : null;
-  const live = !!t && !isTerminal(t.displayStatus) && t.status !== "draft";
-  const chain = useChainTask(t?.taskId ?? null, live);
+  const maybeLive = !!t && !isTerminal(t.displayStatus) && t.status !== "draft";
+  const chain = useChainTask(t?.taskId ?? null, maybeLive);
+  const signed = signedTasks.peek(id);
+  const mode = t
+    ? consoleMode(t, now, { signedHere: !!signed && now - signed.at <= STARTING_WINDOW_MS, chainTaskIndexed: !!chain.data })
+    : null;
+  // Stream only for a run that exists (or is starting); never for a draft or an unsigned task.
+  const live = mode === "live" || mode === "starting";
   const steps = useTaskSteps(id, live);
   const merchants = useKnownMerchants();
   const rate = demoRateOf((merchants.data ?? []).map((m) => ({ rate: m.rate, rateMismatch: m.rateMismatch ?? false })));
@@ -251,7 +258,7 @@ function Console({ id }: { id: string }) {
             {t.budgetUsd ? ` · budget ${formatUsd(t.budgetUsd)}` : ""}
           </p>
         </div>
-        <div className="flex flex-wrap gap-3 lg:justify-end">{!terminal && t.status !== "draft" ? <CancelRun id={id} /> : null}</div>
+        <div className="flex flex-wrap gap-3 lg:justify-end">{!terminal && mode !== "draft" ? <CancelRun id={id} /> : null}</div>
       </header>
 
       {waitingNow.length && !terminal ? (
@@ -263,6 +270,16 @@ function Console({ id }: { id: string }) {
           <a href={`#${waitingNow[0]!.key}`} className="text-sm font-semibold text-ink underline underline-offset-4">
             Review it
           </a>
+        </div>
+      ) : null}
+
+      {mode === "unsigned" ? (
+        <div className="mb-8 rounded-md border border-dashed border-rule-strong bg-sheet p-5" data-testid="task-unsigned">
+          <p className="font-medium text-ink">This task was prepared but never signed.</p>
+          <p className="mt-1 text-sm text-ink-2">Nothing is on chain and no budget is reserved. Start a new task.</p>
+          <div className="mt-4">
+            <PrimaryLink href="/tasks/new">New task</PrimaryLink>
+          </div>
         </div>
       ) : null}
 
@@ -289,6 +306,8 @@ function Console({ id }: { id: string }) {
               <FailureCard t={t} status={status} paymentOrderKey={ref?.orderKey ?? null} />
             </div>
           ) : null}
+          {mode === "unsigned" ? null : (
+            <>
           <h2 className="label mb-4">What the agent did</h2>
           {steps.status === "error" ? (
             <ErrorPanel error={steps.error} onRetry={steps.retry} />
@@ -310,9 +329,12 @@ function Console({ id }: { id: string }) {
             />
           )}
           <ReconnectNotice status={steps.status} />
+            </>
+          )}
         </div>
 
         <aside className="order-1 space-y-6 lg:sticky lg:top-6 lg:order-2">
+          {mode === "unsigned" ? null : (
           <Card label="Task budget">
             {!t.taskId ? (
               <p className="text-sm text-ink-2">Not on chain yet: sign the draft to create it.</p>
@@ -328,6 +350,7 @@ function Console({ id }: { id: string }) {
               <TaskMeter budget={BigInt(c.budget)} committed={BigInt(c.spent)} rate={rate} closed={!chainOpen || status === "expired"} />
             )}
           </Card>
+          )}
           {terminal && t.taskId && chainOpen ? (
             <Card>
               <CloseTask t={t} budgetBase={c?.budget ?? null} rate={rate} />

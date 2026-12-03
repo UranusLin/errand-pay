@@ -210,5 +210,26 @@
    "amount": "2120000",
    "status": "approved"
   }
- ]
+ ],
+ "unsignedTask": {
+  "id": "7e8f9a0b-1c2d-4e3f-8a9b-0c1d2e3f4a5b",
+  "taskId": "0x4444444444444444444444444444444444444444444444444444444444444444",
+  "status": "awaiting_signature",
+  "displayStatus": "awaiting_signature",
+  "prompt": "Book a business seat TPE→SIN on 12/28, budget 900",
+  "constraints": {
+   "kind": "flight",
+   "origin": "TPE",
+   "destination": "NRT",
+   "date": "2026-12-20",
+   "cabin": "economy",
+   "adults": 1,
+   "maxStops": 1,
+   "note": ""
+  },
+  "budgetUsd": "900.00",
+  "sessionAddress": "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc",
+  "expiresAt": "__EXPIRES__",
+  "createdAt": "__CREATED__"
+ }
 }

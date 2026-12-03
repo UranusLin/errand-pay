@@ -104,6 +104,8 @@ test("agent disabled on the stack: empty states and the agent-unavailable copy",
 type Scene = keyof typeof STEPS.scenes;
 
 interface FixtureState {
+  /** Set if the console ever asked for steps/stream of the unsigned task (it must not). */
+  unsignedStreamed?: boolean;
   /** Serve an empty task list (the /tasks empty state). */
   noTasks: boolean;
   vault: Hex;
@@ -176,6 +178,16 @@ async function installFixtures(page: Page, fx: FixtureState) {
     return json(r, { items: fx.created ? [taskView(fx), ...FX.otherTasks] : FX.otherTasks });
   });
   await page.route(`**/api/v1/agent/tasks/${id}`, (r) => json(r, taskView(fx)));
+  // A task that was confirmed but never signed (nothing on chain).
+  const unsigned = FX.unsignedTask as { id: string; taskId: string };
+  await page.route(`**/api/v1/agent/tasks/${unsigned.id}`, (r) =>
+    json(r, { ...FX.unsignedTask, expiresAt: new Date(Date.now() + 25 * 60_000).toISOString(), createdAt: new Date(Date.now() - 600_000).toISOString() }),
+  );
+  await page.route(`**/api/v1/tasks/${unsigned.taskId}`, (r) => json(r, { type: "urn:errand:problem:not-found", title: "Not Found", status: 404, detail: "x" }, 404));
+  await page.route(new RegExp(`/api/v1/agent/tasks/${unsigned.id}/(steps|stream)`), (r) => {
+    fx.unsignedStreamed = true;
+    return json(r, { items: [], next: 0 });
+  });
   await page.route(`**/api/v1/agent/tasks/${id}/confirm`, (r) => {
     const body = r.request().postDataJSON() as {
       merchants: string[];
@@ -279,6 +291,17 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   fx.noTasks = false;
   await page.reload();
   await expect(page.getByTestId("task-row")).toHaveCount(2);
+
+  // A confirmed-but-never-signed task: says so, no stream, no meter, no "Working".
+  await page.goto(`/tasks/${FX.unsignedTask.id}`);
+  await expect(page.getByTestId("task-unsigned")).toContainText("This task was prepared but never signed.");
+  await expect(page.getByTestId("task-unsigned")).toContainText("Nothing is on chain and no budget is reserved.");
+  await expect(page.locator('[data-status="awaiting_signature"]')).toContainText("Waiting for your signature");
+  await expect(page.getByText("Working")).toHaveCount(0);
+  await expect(page.getByTestId("task-meter")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Cancel run" })).toBeVisible();
+  expect(fx.unsignedStreamed ?? false).toBe(false);
+  await page.goto("/tasks");
 
   // Compose → draft.
   await page.getByTestId("new-task").first().click();

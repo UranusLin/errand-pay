@@ -25,6 +25,7 @@ import { AGENT_TASKS_KEY, isAgentUnavailable } from "@/lib/agentQueries";
 import { ApiError, apiFetch, problemKind } from "@/lib/api";
 import { formatDual, usdToBase } from "@/lib/amount";
 import { usePayees, useVault } from "@/lib/queries";
+import { signedTasks } from "@/lib/signedTasks";
 import { useOwnerOp } from "@/lib/useOwnerOp";
 
 const REFRESH = [AGENT_TASKS_KEY] as const;
@@ -60,8 +61,12 @@ export function NewTaskView() {
 
   // On chain → the console (it shows "starting…" until the indexer has the vault task).
   useEffect(() => {
-    if (phase.kind === "draft" && (st === "indexed" || st === "mined-not-indexed")) router.push(`/tasks/${phase.id}`);
-  }, [st, phase, router]);
+    if (phase.kind === "draft" && (st === "indexed" || st === "mined-not-indexed")) {
+      // This session signed it: the console shows "Starting…" instead of "never signed".
+      signedTasks.mark(phase.id, "txId" in op.state ? (op.state.txId ?? null) : null);
+      router.push(`/tasks/${phase.id}`);
+    }
+  }, [st, phase, router, op.state]);
 
   // A validation-failed confirm maps back onto the form.
   const serverErrors: FormErrors =

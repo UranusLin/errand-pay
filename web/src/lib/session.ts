@@ -2,6 +2,7 @@
 
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { pendingTxs } from "./pendingTxs";
+import { signedTasks } from "./signedTasks";
 import { useVault } from "./queries";
 import { getConnection } from "wagmi/actions";
 import { ApiError, apiFetch } from "./api";
@@ -38,6 +39,7 @@ export function useSession() {
 
 export function markSignedOut(qc: QueryClient) {
   pendingTxs.clearAll();
+  signedTasks.clear();
   qc.setQueryData(SESSION_KEY, "signed-out" satisfies SessionStatus);
   qc.removeQueries({ predicate: (q) => q.queryKey[0] !== SESSION_KEY[0] });
 }
