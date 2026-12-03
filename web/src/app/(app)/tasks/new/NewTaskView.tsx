@@ -1,0 +1,207 @@
+"use client";
+
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { AgentOff, PageHeader } from "@/components/agent/bits";
+import { IntentForm } from "@/components/agent/IntentForm";
+import { TaskComposer } from "@/components/agent/TaskComposer";
+import { OpStatus } from "@/components/OpStatus";
+import { Button, ErrorPanel, Skeleton } from "@/components/ui";
+import {
+  confirmAndPrepare,
+  demoRateOf,
+  draftToForm,
+  fieldErrorsFromProblem,
+  parseDraftResponse,
+  toConfirmInput,
+  validateForm,
+  type Draft,
+  type FormErrors,
+  type IntentFormValues,
+} from "@/lib/agent";
+import { AGENT_TASKS_KEY, isAgentUnavailable } from "@/lib/agentQueries";
+import { ApiError, apiFetch, problemKind } from "@/lib/api";
+import { formatDual, usdToBase } from "@/lib/amount";
+import { useVault } from "@/lib/queries";
+import { useOwnerOp } from "@/lib/useOwnerOp";
+
+const REFRESH = [AGENT_TASKS_KEY] as const;
+
+function today(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+type Phase = { kind: "compose" } | { kind: "drafting"; prompt: string } | { kind: "draft"; id: string; prompt: string; draft: Draft };
+
+export function NewTaskView() {
+  const router = useRouter();
+  const qc = useQueryClient();
+  const vault = useVault();
+  const [phase, setPhase] = useState<Phase>({ kind: "compose" });
+  const [draftError, setDraftError] = useState<unknown>(null);
+  const [promptError, setPromptError] = useState<string | null>(null);
+  const [values, setValues] = useState<IntentFormValues | null>(null);
+  const [showAll, setShowAll] = useState(false);
+  const op = useOwnerOp(REFRESH);
+
+  const draft = phase.kind === "draft" ? phase.draft : null;
+  const rate = draft ? demoRateOf(draft.merchants) : null;
+  const st = op.state.state;
+  const locked = op.busy || st === "indexed" || st === "mined-not-indexed";
+
+  // On chain → the console (it shows "starting…" until the indexer has the vault task).
+  useEffect(() => {
+    if (phase.kind === "draft" && (st === "indexed" || st === "mined-not-indexed")) router.push(`/tasks/${phase.id}`);
+  }, [st, phase, router]);
+
+  // A validation-failed confirm maps back onto the form.
+  const serverErrors: FormErrors =
+    op.state.state === "error" && op.state.problem && problemKind(op.state.problem) === "validation-failed" ? fieldErrorsFromProblem(op.state.problem.fields) : {};
+
+  const submitPrompt = async (prompt: string) => {
+    setDraftError(null);
+    setPromptError(null);
+    setPhase({ kind: "drafting", prompt });
+    try {
+      const raw = await apiFetch<unknown>("/api/v1/agent/tasks", { method: "POST", json: { prompt } });
+      const parsed = parseDraftResponse(raw);
+      if (!parsed) throw new Error("The draft could not be read.");
+      setValues(draftToForm(parsed.draft));
+      setShowAll(false);
+      op.reset();
+      setPhase({ kind: "draft", id: parsed.id, prompt, draft: parsed.draft });
+      void qc.invalidateQueries({ queryKey: AGENT_TASKS_KEY });
+    } catch (e) {
+      setPhase({ kind: "compose" });
+      if (e instanceof ApiError && problemKind(e.problem) === "validation-failed") {
+        setPromptError("The server could not use that sentence. Write 1 to 500 characters.");
+      } else setDraftError(e);
+    }
+  };
+
+  const confirm = async () => {
+    if (phase.kind !== "draft" || !values || !draft) return;
+    setShowAll(true);
+    const errors = validateForm(values, draft.merchants, today(), rate);
+    if (Object.keys(errors).length) return;
+    const input = toConfirmInput(values);
+    const names = Object.fromEntries(draft.merchants.map((m) => [m.merchant.toLowerCase(), m.name]));
+    await op.run({
+      op: "createTask",
+      prepare: confirmAndPrepare(phase.id, input, rate),
+      // Replaced by the injected prepare with GET /tasks/{taskId} once the task id is known.
+      confirm: { path: "/api/v1/tasks", predicate: () => false },
+      display: rate ? { usdBudget: input.budgetUsd, usdMaxPerPurchase: input.maxPerPurchaseUsd, rate } : undefined,
+      names,
+    });
+  };
+
+  if (vault.isPending) return <Skeleton className="h-64 w-full rounded-md" />;
+  if (vault.isError) return <ErrorPanel error={vault.error} onRetry={() => vault.refetch()} />;
+
+  const errorsNow = values && draft ? validateForm(values, draft.merchants, today(), rate) : {};
+  const budgetDual = values && rate && !errorsNow.budgetUsd ? formatDual(values.budgetUsd, usdToBase(values.budgetUsd, rate), rate) : null;
+
+  return (
+    <div className="max-w-4xl">
+      <p className="mb-3 text-sm">
+        <Link href="/tasks" className="text-ink-2 underline-offset-4 hover:text-ink hover:underline">
+          ← All tasks
+        </Link>
+      </p>
+      <PageHeader title="New task" lede="Say what you need. You set the leash; the vault holds the agent to it on chain." />
+
+      {vault.data === null ? (
+        <div className="mb-6 rounded-md border border-pending/40 bg-pending-soft px-4 py-3 text-sm">
+          <p className="font-medium text-ink">Create your vault first.</p>
+          <p className="mt-1 text-ink-2">
+            Tasks spend from your vault.{" "}
+            <Link href="/vault" className="font-semibold text-ink underline underline-offset-4">
+              Go to the vault
+            </Link>
+          </p>
+        </div>
+      ) : null}
+
+      {phase.kind !== "draft" ? (
+        <>
+          <TaskComposer onSubmit={(p) => void submitPrompt(p)} busy={phase.kind === "drafting"} error={promptError} initial={phase.kind === "drafting" ? phase.prompt : ""} />
+          {draftError ? (
+            <div className="mt-4" data-testid="draft-error">
+              {isAgentUnavailable(draftError) ? (
+                <AgentOff what="Drafting needs the server's agent. Your vault, approvals and orders still work." />
+              ) : (
+                <ErrorPanel error={draftError} />
+              )}
+            </div>
+          ) : null}
+        </>
+      ) : (
+        <div className="space-y-6">
+          <div className="rounded-md border border-rule bg-sunk px-4 py-3">
+            <p className="label">You asked</p>
+            <p className="mt-1 text-ink">{phase.prompt}</p>
+            {!locked ? (
+              <button type="button" className="mt-2 text-xs font-semibold text-ink-2 underline underline-offset-4 hover:text-ink" onClick={() => setPhase({ kind: "compose" })}>
+                Start over
+              </button>
+            ) : null}
+          </div>
+
+          {draft!.questions.length ? (
+            <div className="rounded-md border border-pending/40 bg-pending-soft px-4 py-3" data-testid="draft-questions">
+              <p className="font-medium text-ink">The AI could not determine:</p>
+              <ul className="mt-2 space-y-1">
+                {draft!.questions.map((q) => (
+                  <li key={q} className="flex gap-2 text-sm text-ink">
+                    <span aria-hidden className="mt-1 inline-block size-3 shrink-0 rounded-[2px] border border-pending" />
+                    {q}
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-2 text-xs text-ink-2">Fill these in below before you sign.</p>
+            </div>
+          ) : null}
+          {draft!.warnings.length ? (
+            <ul className="space-y-1" data-testid="draft-warnings">
+              {draft!.warnings.map((w) => (
+                <li key={w} className="flex gap-2 text-sm text-ink-2">
+                  <span aria-hidden className="text-ink-3">
+                    Note
+                  </span>
+                  {w}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {!rate ? <p className="text-sm text-pending">The demo rate is unknown (every merchant disagrees with the server), so amounts are shown in USD only until you sign.</p> : null}
+
+          <div className="rounded-md border border-rule bg-sheet p-4 sm:p-6">
+            <IntentForm draft={draft!} values={values!} onChange={setValues} rate={rate} serverErrors={serverErrors} showAll={showAll} locked={locked} />
+            <div className="mt-6 border-t border-rule pt-5">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                <Button variant="primary" busy={op.busy} onClick={() => void confirm()} disabled={vault.data === null || locked} data-testid="confirm-task" className="min-h-11">
+                  Review and sign
+                </Button>
+                <p className="text-sm text-ink-2">
+                  {budgetDual ? (
+                    <>
+                      Authorises up to <span className="num text-ink">{budgetDual}</span>. Your wallet only signs; it sends nothing.
+                    </>
+                  ) : (
+                    "Your wallet only signs; it sends nothing."
+                  )}
+                </p>
+              </div>
+              <OpStatus state={op.state} success="Task created on chain. Opening the console…" onRetry={() => void confirm()} />
+              {showAll && Object.keys(errorsNow).length ? <p className="mt-2 text-sm text-fail">Fix the highlighted fields first.</p> : null}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
