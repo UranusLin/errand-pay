@@ -96,15 +96,6 @@ export function PrimaryLink({ href, children, testId }: { href: string; children
 }
 
 /** Small mono label + value pair. */
-export function Fact({ label, children, className }: { label: string; children: ReactNode; className?: string }) {
-  return (
-    <div className={cx("min-w-0", className)}>
-      <dt className="label">{label}</dt>
-      <dd className="mt-1 text-sm text-ink">{children}</dd>
-    </div>
-  );
-}
-
 export function formatWhen(iso: string): string {
   const t = Date.parse(iso);
   if (!Number.isFinite(t)) return "";
