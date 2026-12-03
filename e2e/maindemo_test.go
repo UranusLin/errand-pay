@@ -1646,8 +1646,8 @@ func scenarioChainTaskOpen(t *testing.T, s *demoStack) {
 		v := s.task(t, o, st.id)
 		return v.ChainTaskOpen != nil && *v.ChainTaskOpen
 	})
-	// Several Watch resyncs (ResyncEvery 3 s) must not add a second step.
-	deadline := time.Now().Add(3500 * time.Millisecond) // one Watch resync (ResyncEvery 3 s)
+	// Two Watch resyncs (ResyncEvery 3 s) must not add a second step.
+	deadline := time.Now().Add(7 * time.Second)
 	for time.Now().Before(deadline) {
 		if n := len(openSteps()); n != 1 {
 			t.Fatalf("%d chain_task_open steps, want exactly 1:\n%s", n, s.dumpSteps(t, o, st.id))
