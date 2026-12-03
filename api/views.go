@@ -9,6 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/google/uuid"
 
+	"github.com/UranusLin/errand-pay/agent"
 	"github.com/UranusLin/errand-pay/core/relayer"
 	"github.com/UranusLin/errand-pay/core/store"
 )
@@ -111,8 +112,9 @@ type approvalView struct {
 	ExpiresAt *uint64 `json:"expiresAt,omitempty"`
 }
 
-// approvalTTLSeconds is AgentVault.APPROVAL_TTL (1 day).
-const approvalTTLSeconds = 24 * 60 * 60
+// approvalTTLSeconds is AgentVault.APPROVAL_TTL, from the one constant the
+// agent runner also uses.
+const approvalTTLSeconds = uint64(agent.ApprovalTTL / time.Second)
 
 type orderView struct {
 	OrderKey  string  `json:"orderKey"`
