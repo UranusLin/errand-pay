@@ -115,14 +115,15 @@ func (c *HTTPAirClient) Order(ctx context.Context, base string, key common.Hash)
 	return out, c.call(ctx, AirOrderTimeout, http.MethodGet, base, "/air/orders/"+key.Hex(), nil, &out)
 }
 
-// call makes one request. A 429 (the merchant's rate limit; the request was
-// refused before it did anything) is retried once after the merchant's
-// Retry-After, capped at AirBusyMaxWait; a second 429 is returned as
-// Reason "busy". The wait is outside the per-call timeout.
+// call makes one request. A rate-limit 429 (problem type rate-limited, or a
+// 429 without a usable problem body: the request was refused before it did
+// anything) is retried once after the merchant's Retry-After, capped at
+// AirBusyMaxWait; a second one is returned as Reason "busy". Other 429
+// problems (too-many-quotes) are returned at once as problems. The wait is outside the per-call timeout.
 func (c *HTTPAirClient) call(ctx context.Context, timeout time.Duration, method, base, path string, in, out any) error {
 	err := c.callOnce(ctx, timeout, method, base, path, in, out)
 	var ae *AirError
-	if !errors.As(err, &ae) || ae.Status != http.StatusTooManyRequests {
+	if !errors.As(err, &ae) || ae.Reason != "busy" {
 		return err
 	}
 	wait := ae.RetryAfter
@@ -132,11 +133,7 @@ func (c *HTTPAirClient) call(ctx context.Context, timeout time.Duration, method,
 	if err := c.sleep(ctx, min(wait, AirBusyMaxWait)); err != nil {
 		return &AirError{Status: http.StatusTooManyRequests, Reason: "busy"}
 	}
-	err = c.callOnce(ctx, timeout, method, base, path, in, out)
-	if errors.As(err, &ae) && ae.Status == http.StatusTooManyRequests {
-		ae.Reason = "busy"
-	}
-	return err
+	return c.callOnce(ctx, timeout, method, base, path, in, out)
 }
 
 // retryAfter parses a Retry-After header in seconds (an HTTP date is not used
@@ -191,6 +188,16 @@ func (c *HTTPAirClient) callOnce(ctx context.Context, timeout time.Duration, met
 		return &AirError{Status: resp.StatusCode, Reason: "redirect"}
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
+		// Only the merchant's request-rate limit (or a 429 without a usable
+		// problem body) is "busy" and worth waiting for; any other 429
+		// problem (e.g. too-many-quotes, the per-vault quote cap) is a
+		// problem like any other, with its own sentence and no wait.
+		var p aevumair.Problem
+		if json.Unmarshal(raw, &p) == nil && p.Type != "" {
+			if slug := problemSlug(p.Type); slug != "rate-limited" {
+				return &AirError{Status: resp.StatusCode, Type: slug, Detail: clip(p.Detail, maxMerchantText), Reason: "problem"}
+			}
+		}
 		return &AirError{Status: resp.StatusCode, Reason: "busy", RetryAfter: retryAfter(resp.Header.Get("Retry-After"))}
 	}
 	if resp.StatusCode/100 != 2 {

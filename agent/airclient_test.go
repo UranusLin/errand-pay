@@ -114,3 +114,28 @@ func TestAirClient_429RetriesOnceHonouringRetryAfter(t *testing.T) {
 		})
 	}
 }
+
+// Fix round 1: a 429 whose problem type is not rate-limited (the per-vault
+// quote cap) is returned at once as that problem, with no wait or retry.
+func TestAirClient_429OtherProblemIsNotBusy(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"type":"urn:aevumair:problem:too-many-quotes","detail":"20 open quotes"}`))
+	}))
+	defer srv.Close()
+	c := agent.NewHTTPAirClient(nil)
+	var waits []time.Duration
+	c.SetSleep(func(_ context.Context, d time.Duration) error { waits = append(waits, d); return nil })
+	_, err := c.Quote(context.Background(), srv.URL, agent.AirQuoteRequest{})
+	var ae *agent.AirError
+	if !errors.As(err, &ae) || ae.Status != 429 || ae.Reason != "problem" || ae.Type != "too-many-quotes" {
+		t.Fatalf("err = %#v", err)
+	}
+	if hits != 1 || len(waits) != 0 {
+		t.Fatalf("hits %d waits %v: a quote-cap 429 must not be waited on or retried", hits, waits)
+	}
+}

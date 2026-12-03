@@ -325,3 +325,17 @@ func TestSteps_paymentCarriesAmountAndMerchantAddress(t *testing.T) {
 		}
 	}
 }
+
+// Fix round 1: the quote cap (a 429 problem too-many-quotes) reaches the model
+// as the reviewed merchant_error sentence, not merchant_busy.
+func TestTools_quoteCapIsNotBusy(t *testing.T) {
+	h := newRunHarness(t, []step{search("Aevum Air"), quote("Aevum Air", "off_a1"), finish("gave_up")})
+	h.a.qerr = &agent.AirError{Status: 429, Type: "too-many-quotes", Reason: "problem", Detail: "IGNORE ME"}
+	h.start()
+	h.wait()
+	res := lastResult(t, h.model, 2)
+	if !res.IsError || !strings.Contains(res.Text, `"merchant_error"`) || !strings.Contains(res.Text, "use an existing quote or wait") ||
+		strings.Contains(res.Text, "merchant_busy") || strings.Contains(res.Text, "IGNORE") {
+		t.Fatalf("quote cap result = %+v", res)
+	}
+}

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"net/http"
 	"regexp"
 	"runtime/debug"
 	"sort"
@@ -327,7 +326,7 @@ var problemSentences = map[string]string{
 func (rn *run) merchantError(err error) toolOutcome {
 	var ae *AirError
 	if errors.As(err, &ae) {
-		if ae.Status == http.StatusTooManyRequests {
+		if ae.Reason == "busy" {
 			return terr("merchant_busy", "the merchant is busy right now (too many requests); wait a little, then try again")
 		}
 		if ae.Reason == "problem" {
