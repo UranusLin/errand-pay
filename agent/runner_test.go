@@ -385,6 +385,18 @@ func TestTools_getQuoteVerification(t *testing.T) {
 			r.Cart.FulfillBy = r.Cart.Expiry
 			resign(h.a, r)
 		}},
+		// Final wave G2: an allowlisted merchant must not lock funds in escrow
+		// for long (the contract has no bound): expiry within 1 h and
+		// fulfillBy within 24 h of chain time.
+		{"expiry over an hour ahead", "bad_fulfil_window", func(h *runHarness, r *agent.AirQuoteResponse) {
+			r.Cart.Expiry = h.vault.head + 3601
+			r.Cart.FulfillBy = h.vault.head + 7200
+			resign(h.a, r)
+		}},
+		{"fulfillBy over a day ahead", "bad_fulfil_window", func(h *runHarness, r *agent.AirQuoteResponse) {
+			r.Cart.FulfillBy = h.vault.head + 86401
+			resign(h.a, r)
+		}},
 		{"offer differs", "offer_mismatch", func(h *runHarness, r *agent.AirQuoteResponse) {
 			r.Item.OfferID = "off_other"
 			r.Cart.ItemsHash = r.Item.Hash()
@@ -405,6 +417,25 @@ func TestTools_getQuoteVerification(t *testing.T) {
 				t.Fatalf("quote saved despite failed check: %v", err)
 			}
 		})
+	}
+}
+
+// The window bounds are inclusive: expiry at head + 1 h and fulfillBy at
+// head + 24 h are accepted, and paid.
+func TestTools_quoteWindowBoundsInclusive(t *testing.T) {
+	h := newRunHarness(t, []step{search("Aevum Air"), quote("Aevum Air", "off_a1"), pay("q_off_a1"), finish("gave_up")})
+	h.a.tamper = func(r *agent.AirQuoteResponse) {
+		r.Cart.Expiry = h.vault.head + 3600
+		r.Cart.FulfillBy = h.vault.head + 86400
+		resign(h.a, r)
+	}
+	h.start()
+	h.wait()
+	if b := lastResult(t, h.model, 2); b.IsError {
+		t.Fatalf("get_quote = %s", b.Text)
+	}
+	if b := lastResult(t, h.model, 3); b.IsError || !strings.Contains(b.Text, `"status":"paid"`) {
+		t.Fatalf("pay = %s", b.Text)
 	}
 }
 

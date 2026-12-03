@@ -36,6 +36,10 @@ const (
 	payDeadlineAhead = 5 * 60
 	maxPayAttempts   = 2
 	maxFinishSummary = 1000
+	// A quote's expiry and fulfilment deadline may be at most this far past
+	// the chain head (seconds; inclusive).
+	maxQuoteAhead  = 60 * 60
+	maxFulfilAhead = 24 * 60 * 60
 )
 
 var idRE = regexp.MustCompile(`^[A-Za-z0-9_\-:.]{1,120}$`)
@@ -606,6 +610,14 @@ func (rn *run) verifyQuote(ctx context.Context, m runMerchant, quoteID string, c
 	}
 	if cart.FulfillBy <= cart.Expiry {
 		return fail("bad_fulfil_window", "the merchant's fulfilment deadline is not after the quote expiry")
+	}
+	// The escrow does not bound these: a far deadline would let an
+	// allowlisted merchant hold the payment in escrow for that long.
+	if cart.Expiry > head+maxQuoteAhead {
+		return fail("bad_fulfil_window", "the quote expires too far in the future; choose another offer")
+	}
+	if cart.FulfillBy > head+maxFulfilAhead {
+		return fail("bad_fulfil_window", "the merchant's fulfilment deadline is too far in the future; choose another offer")
 	}
 	rules, err := vs.Rules(ctx, rn.task.Vault)
 	if err != nil {
