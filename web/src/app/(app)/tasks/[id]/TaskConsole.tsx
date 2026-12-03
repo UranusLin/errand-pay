@@ -202,7 +202,7 @@ function Console({ id }: { id: string }) {
     : null;
   // Stream only for a run that exists (or is starting); never for a draft or an unsigned task.
   const live = mode === "live" || mode === "starting";
-  const steps = useTaskSteps(id, live);
+  const steps = useTaskSteps(id, live, mode === "live" || mode === "starting" || mode === "terminal");
   const merchants = useKnownMerchants();
   const rate = demoRateOf((merchants.data ?? []).map((m) => ({ rate: m.rate, rateMismatch: m.rateMismatch ?? false })));
   const items = useMemo(() => buildTimeline(steps.state.steps), [steps.state.steps]);

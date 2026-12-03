@@ -181,7 +181,7 @@ export type StepsStatus = "loading" | "error" | StreamState;
  * stream closed by the server) reconnects lazily: only when the page is visible and the task is
  * still not terminal after a detail refetch. `live` false = no stream (terminal task).
  */
-export function useTaskSteps(id: string, live: boolean, EventSourceImpl?: EventSourceCtor) {
+export function useTaskSteps(id: string, live: boolean, enabled = true, EventSourceImpl?: EventSourceCtor) {
   const qc = useQueryClient();
   const [state, dispatch] = useReducer(timelineReducer, initialTimeline);
   const [status, setStatus] = useState<StepsStatus>("loading");
@@ -193,6 +193,8 @@ export function useTaskSteps(id: string, live: boolean, EventSourceImpl?: EventS
   }, [state.lastSeq]);
 
   useEffect(() => {
+    // Nothing to read for a draft or a task that was never signed.
+    if (!enabled) return;
     const ctrl = new AbortController();
     let stream: ReturnType<typeof createStepStream> | null = null;
     let onVisible: (() => void) | null = null;
@@ -260,7 +262,7 @@ export function useTaskSteps(id: string, live: boolean, EventSourceImpl?: EventS
       stream?.close();
       if (onVisible) document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [id, live, generation, qc, EventSourceImpl]);
+  }, [id, live, enabled, generation, qc, EventSourceImpl]);
 
   return { state, status, error, retry: () => setGeneration((g) => g + 1) };
 }
