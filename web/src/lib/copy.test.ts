@@ -39,3 +39,13 @@ it("known keys still map", () => {
   expect(escrowLabel("created").label).toBe("Paid into escrow");
   expect(constraintsLine({ cabin: "premium_economy" })).toBe("Premium economy");
 });
+
+it("an empty vault: the token's own errors read as our sentence (W19)", () => {
+  const empty = "Your vault does not hold enough tUSD8. No money moved.";
+  // OpenZeppelin v5 ERC20 custom error (the test token) and the v4 Error(string) reason.
+  expect(revertCopy("ERC20InsufficientBalance")).toBe(empty);
+  expect(blockedCopy("ERC20InsufficientBalance")).toBe(empty);
+  expect(revertCopy("Error", "ERC20: transfer amount exceeds balance")).toBe(empty);
+  // Other Error(string) reasons are still shown as the contract's text.
+  expect(revertCopy("Error", "ERC20: something else")).toBe("The contract rejected it: ERC20: something else");
+});

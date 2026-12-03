@@ -7,7 +7,7 @@ import { ORDERS_KEY, useMerchantOrder, useNow } from "@/lib/agentQueries";
 import { amountLine } from "@/lib/approvals";
 import { explorerAddress } from "@/lib/chain";
 import type { SummaryLine } from "@/lib/describeOp";
-import { canConfirmOrDispute, disputeWindowText, escrowLabel, type MerchantView, type Order } from "@/lib/orders";
+import { canConfirmOrDispute, disputeWindowText, escrowTickMs, orderEscrowLabel, type MerchantView, type Order } from "@/lib/orders";
 import { useOwnerOp } from "@/lib/useOwnerOp";
 
 const REFRESH = [ORDERS_KEY] as const;
@@ -65,7 +65,6 @@ export function OrderRow({ order, name, rate, highlighted }: { order: Order; nam
   const op = useOwnerOp(REFRESH);
   const [disputing, setDisputing] = useState(false);
   const [last, setLast] = useState<"confirmOrder" | "disputeOrder" | null>(null);
-  const escrow = escrowLabel(order.status);
   const bookingRef = merchant.data?.kind === "ok" ? merchant.data.bookingReference : "";
   const subject: SummaryLine[] = [
     { label: "Merchant", value: order.merchant, kind: "address", ...(name ? { note: `labelled "${name}" by the directory` } : {}) },
@@ -83,7 +82,12 @@ export function OrderRow({ order, name, rate, highlighted }: { order: Order; nam
       names: name ? { [order.merchant.toLowerCase()]: name } : undefined,
     });
   };
-  const now = useNow(30_000);
+  // Re-evaluated every 30 s, and every 5 s in the last 2 minutes of the dispute window.
+  const [tick, setTick] = useState(30_000);
+  const now = useNow(tick);
+  const nextTick = escrowTickMs(order, now / 1000);
+  if (nextTick !== tick) setTick(nextTick);
+  const escrow = orderEscrowLabel(order, now / 1000);
   const canAct = canConfirmOrDispute(order, now / 1000);
   const windowText = disputeWindowText(order, now / 1000);
   return (

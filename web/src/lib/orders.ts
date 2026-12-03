@@ -61,6 +61,24 @@ export const ESCROW_LABEL: Record<string, { label: string; tone: "pending" | "mi
 export const escrowLabel = (s: string) => lookupCopy(ESCROW_LABEL, s, { label: "Unknown escrow state", tone: "neutral" as const });
 
 /**
+ * The pill for one order at `nowS`: a delivered order whose dispute window is known to have
+ * closed reads "Delivered" (there is nothing left to confirm or dispute).
+ */
+export function orderEscrowLabel(o: Pick<Order, "status" | "disputeWindowEndsAt">, nowS: number) {
+  if (o.status === "fulfilled" && o.disputeWindowEndsAt !== undefined && nowS >= o.disputeWindowEndsAt) {
+    return { label: "Delivered", tone: "neutral" as const };
+  }
+  return escrowLabel(o.status);
+}
+
+/** How often to re-evaluate an order's window: every 5 s in its last 2 minutes, else 30 s. */
+export function escrowTickMs(o: Pick<Order, "status" | "disputeWindowEndsAt">, nowS: number): number {
+  if (o.status !== "fulfilled" || o.disputeWindowEndsAt === undefined) return 30_000;
+  const left = o.disputeWindowEndsAt - nowS;
+  return left > 0 && left <= 120 ? 5000 : 30_000;
+}
+
+/**
  * Confirm receipt / Dispute are offered while the escrow says `fulfilled` and, when the API sends
  * `disputeWindowEndsAt`, only before it. Without it the contract still enforces the window.
  */

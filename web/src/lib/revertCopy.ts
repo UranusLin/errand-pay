@@ -1,4 +1,7 @@
 import { hasCopy, lookupCopy } from "./copy";
+
+const INSUFFICIENT_BALANCE = "Your vault does not hold enough tUSD8. No money moved.";
+
 /**
  * Plain-language copy for the contracts' custom errors. One table for owner operations (the op
  * status strip) and for agent payments the vault refused (the "Blocked by your vault" row).
@@ -35,21 +38,12 @@ export const REVERT_COPY: Record<string, string> = {
   CartUsed: "This quote was already paid once.",
   IntentMismatch: "The cart does not belong to the intent you signed.",
   HotAllowanceExceeded: "The payment would go over the task's hot allowance.",
+  // the token itself (OpenZeppelin v5 ERC20, as the test token): the vault holds too little
+  ERC20InsufficientBalance: INSUFFICIENT_BALANCE,
 };
 
-/** Error names the vault uses to refuse an agent payment (the guardrail moment). */
-export const VAULT_BLOCK_ERRORS = [
-  "NotAllowedPayee",
-  "OverIntentMax",
-  "BudgetExceeded",
-  "DailyLimitExceeded",
-  "VaultPaused",
-  "TaskExpired",
-  "TaskIsClosed",
-  "CartExpired",
-  "CartUsed",
-  "IntentMismatch",
-] as const;
+/** The OpenZeppelin v4 ERC20 revert reason (Error(string)) for the same case. */
+const INSUFFICIENT_BALANCE_REASON = "ERC20: transfer amount exceeds balance";
 
 const NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 
@@ -60,6 +54,7 @@ export function safeErrorName(n: unknown): string | null {
 
 export function revertCopy(errorName?: string, reason?: string): string {
   if (hasCopy(REVERT_COPY, errorName)) return REVERT_COPY[errorName]!;
+  if (errorName === "Error" && reason === INSUFFICIENT_BALANCE_REASON) return INSUFFICIENT_BALANCE;
   if (reason) return `The contract rejected it: ${reason}`;
   if (errorName) return `The contract rejected it: ${errorName}`;
   return "The transaction failed on chain.";

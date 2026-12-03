@@ -102,3 +102,28 @@ describe("dispute window from the API", () => {
     expect(disputeWindowText(old, 1)).toBeNull();
   });
 });
+
+describe("escrow pill after the dispute window (W7)", () => {
+  it("reads Delivered once the window closed; confirm-or-dispute only while it is open or unknown", async () => {
+    const { orderEscrowLabel } = await import("./orders");
+    const open = { status: "fulfilled", disputeWindowEndsAt: 5000 };
+    expect(orderEscrowLabel(open, 4999)).toEqual({ label: "Delivered: confirm or dispute", tone: "pending" });
+    expect(orderEscrowLabel(open, 5000)).toEqual({ label: "Delivered", tone: "neutral" });
+    expect(orderEscrowLabel(open, 9999).label).not.toMatch(/confirm|dispute/);
+    // Without the field the contract enforces the window: keep the action wording.
+    expect(orderEscrowLabel({ status: "fulfilled" }, 9999)).toEqual({ label: "Delivered: confirm or dispute", tone: "pending" });
+    expect(orderEscrowLabel({ status: "released", disputeWindowEndsAt: 5000 }, 9999)).toEqual(escrowLabel("released"));
+    expect(orderEscrowLabel({ status: "constructor" }, 1)).toEqual({ label: "Unknown escrow state", tone: "neutral" });
+  });
+
+  it("ticks every 5 s in the last 2 min before the window closes, else every 30 s", async () => {
+    const { escrowTickMs } = await import("./orders");
+    const o = { status: "fulfilled", disputeWindowEndsAt: 5000 };
+    expect(escrowTickMs(o, 4000)).toBe(30_000);
+    expect(escrowTickMs(o, 4880)).toBe(5000);
+    expect(escrowTickMs(o, 4999)).toBe(5000);
+    expect(escrowTickMs(o, 5000)).toBe(30_000);
+    expect(escrowTickMs({ status: "fulfilled" }, 4999)).toBe(30_000);
+    expect(escrowTickMs({ status: "created", disputeWindowEndsAt: 5000 }, 4999)).toBe(30_000);
+  });
+});
