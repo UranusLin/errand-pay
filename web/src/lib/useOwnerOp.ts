@@ -54,7 +54,12 @@ export function useOwnerOp(refresh: readonly (readonly unknown[])[]) {
   );
 
   const run = useCallback(
-    async (req: Omit<OwnerOpRequest, "vault">): Promise<OwnerOpState> => {
+    /**
+     * `opts.onState` is a synchronous tap: called with every state as it is emitted, BEFORE the
+     * runner goes on (so "relaying" is seen before the relay POST is issued). Use it to record
+     * facts that must survive a fast failure or a reload; React state may batch them away.
+     */
+    async (req: Omit<OwnerOpRequest, "vault">, opts: { onState?: (s: OwnerOpState) => void } = {}): Promise<OwnerOpState> => {
       if (!vault) {
         const s: OwnerOpState = { state: "error", message: "Your vault isn't loaded yet. Reload and try again." };
         setState(s);
@@ -66,6 +71,10 @@ export function useOwnerOp(refresh: readonly (readonly unknown[])[]) {
             { ...req, vault },
             {
               ...deps,
+              onState: (s) => {
+                opts.onState?.(s);
+                deps.onState?.(s);
+              },
               signTypedData: (v) => signTypedDataWithWallet(v, owner),
               // vaultOf(owner) needs the owner; without a known owner the check is skipped.
               checkVault: owner ? (v) => checkVault(owner, v) : undefined,

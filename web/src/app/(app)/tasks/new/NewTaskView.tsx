@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { AgentOff, PageHeader } from "@/components/agent/bits";
 import { IntentForm } from "@/components/agent/IntentForm";
@@ -63,14 +63,10 @@ export function NewTaskView() {
   const locked = op.busy || st === "indexed" || st === "mined-not-indexed";
 
   // On chain → the console (it shows "starting…" until the indexer has the vault task).
-  // What this tab knows about each signing attempt (stopped before the relay / may be in flight /
-  // reported failed), so the console can tell starting, not-signed-here and unknown apart.
-  const attempt = useRef<string | null>(null);
+  // On chain → the console. (The signing record is written synchronously by the run's tap.)
   useEffect(() => {
-    if (phase.kind !== "draft" || !attempt.current) return;
-    signedTasks.update(owner, phase.id, attempt.current, { state: op.state.state, txId: "txId" in op.state ? (op.state.txId ?? null) : null });
-    if (st === "indexed" || st === "mined-not-indexed") router.push(`/tasks/${phase.id}`);
-  }, [st, phase, router, op.state, owner]);
+    if (phase.kind === "draft" && (st === "indexed" || st === "mined-not-indexed")) router.push(`/tasks/${phase.id}`);
+  }, [st, phase, router]);
 
   // A refused merchant, named by address in the problem's field data.
   const notAllowed =
@@ -112,8 +108,14 @@ export function NewTaskView() {
     if (!onChain) return;
     const names = Object.fromEntries(draft.merchants.map((m) => [m.merchant.toLowerCase(), m.name]));
     const allowlist = Object.fromEntries(input.merchants.map((m) => [m.toLowerCase(), onChain.get(m.toLowerCase()) ?? false]));
-    attempt.current = newAttemptId();
-    await op.run({
+    // What this tab knows about this signing attempt is recorded synchronously at every emitted
+    // state (sessionStorage), before the runner issues the relay POST: a fast 5xx/429 or a reload
+    // can never lose "it may have been sent".
+    const attemptId = newAttemptId();
+    const taskId = phase.id;
+    const record = (s: { state: string; txId?: string | null }) => signedTasks.update(owner, taskId, attemptId, { state: s.state, txId: s.txId ?? null });
+    await op.run(
+      {
       allowlist,
       op: "createTask",
       prepare: confirmAndPrepare(phase.id, input, rate),
@@ -122,7 +124,9 @@ export function NewTaskView() {
       // The USD the owner saw, cross-checked by verifyPrepared against the signed tUSD8.
       display: { usdBudget: input.budgetUsd, usdMaxPerPurchase: input.maxPerPurchaseUsd, rate },
       names,
-    });
+      },
+      { onState: (s) => record({ state: s.state, txId: "txId" in s ? (s.txId ?? null) : null }) },
+    );
   };
 
   if (vault.isPending) return <Skeleton className="h-64 w-full rounded-md" />;
