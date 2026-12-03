@@ -296,14 +296,18 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await page.reload();
   await expect(page.getByTestId("task-row")).toHaveCount(2);
 
-  // A confirmed-but-never-signed task: says so, no stream, no meter, no "Working".
+  // A confirmed task with no signature seen from this browser (maybe signed elsewhere): it must
+  // not claim "nothing is on chain" and must not offer Discard; no stream, no meter, no "Working".
   await page.goto(`/tasks/${FX.unsignedTask.id}`);
-  await expect(page.getByTestId("task-unsigned")).toContainText("This task was prepared but never signed.");
-  await expect(page.getByTestId("task-unsigned")).toContainText("Nothing is on chain and no budget is reserved.");
+  await expect(page.getByTestId("task-unknown")).toContainText("No signature seen from this browser.");
+  await expect(page.getByTestId("task-unknown")).toContainText("If you just signed, this page updates when the transaction is indexed.");
+  await expect(page.getByTestId("task-unknown")).toContainText("Otherwise this task expires on its own at");
   await expect(page.locator('[data-status="awaiting_signature"]')).toContainText("Waiting for your signature");
+  await expect(page.getByText("Nothing is on chain")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /Discard/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Cancel run" })).toHaveCount(0);
   await expect(page.getByText("Working")).toHaveCount(0);
   await expect(page.getByTestId("task-meter")).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Discard task" })).toBeVisible(); // cancel: drops the server-side draft and key
   expect(fx.unsignedStreamed ?? false).toBe(false);
   await page.goto("/tasks");
 
@@ -330,7 +334,9 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await noHorizontalScroll(page);
   await shoot(page, "task-new-draft");
 
-  // Sign: the summary leads with the budget and lists both merchants in full.
+  // Sign: the summary leads with the budget and lists both merchants in full; technical lines
+  // sit under the collapsed Details.
+  await expect(page.getByTestId("allowlist-checking")).toHaveCount(0);
   wallet.signDelayMs = WRITE_SHOTS ? 40_000 : 2500;
   await page.getByTestId("confirm-task").click();
   const summary = page.getByTestId("op-summary-text");
@@ -341,6 +347,7 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await expect(summary).toContainText("Demo: this task names a merchant your vault does not allow. Nothing can be paid to it.");
   await expect(summary).toContainText('labelled "ShadyFly" by the directory; NOT on your allowlist: your vault will block payments to it');
   await expect(summary).toContainText('labelled "Aevum Air" by the directory; on your allowlist');
+  await expect(page.getByTestId("op-summary-details").locator("summary")).toHaveText("Details: session key, hot allowance, IDs");
   await shoot(page, "task-new-summary");
   wallet.signDelayMs = 0;
 

@@ -15,6 +15,7 @@ import {
   draftToForm,
   fieldErrorsFromProblem,
   merchantsInProblem,
+  signedStateOf,
   parseDraftResponse,
   toConfirmInput,
   validateForm,
@@ -61,12 +62,13 @@ export function NewTaskView() {
   const locked = op.busy || st === "indexed" || st === "mined-not-indexed";
 
   // On chain → the console (it shows "starting…" until the indexer has the vault task).
+  // What this tab knows about the createTask op (pending once relayed; failed when it is known
+  // that nothing went out), so the console can tell starting / unknown / declined apart.
   useEffect(() => {
-    if (phase.kind === "draft" && (st === "indexed" || st === "mined-not-indexed")) {
-      // This session signed it: the console shows "Starting…" instead of "never signed".
-      signedTasks.mark(phase.id, "txId" in op.state ? (op.state.txId ?? null) : null);
-      router.push(`/tasks/${phase.id}`);
-    }
+    if (phase.kind !== "draft") return;
+    const known = signedStateOf(op.state);
+    if (known) signedTasks.mark(phase.id, known, "txId" in op.state ? (op.state.txId ?? null) : null);
+    if (st === "indexed" || st === "mined-not-indexed") router.push(`/tasks/${phase.id}`);
   }, [st, phase, router, op.state]);
 
   // A refused merchant, named by address in the problem's field data.
@@ -109,6 +111,8 @@ export function NewTaskView() {
     if (!onChain) return;
     const names = Object.fromEntries(draft.merchants.map((m) => [m.merchant.toLowerCase(), m.name]));
     const allowlist = Object.fromEntries(input.merchants.map((m) => [m.toLowerCase(), onChain.get(m.toLowerCase()) ?? false]));
+    // Kept in memory for "Sign again" on the console.
+    signedTasks.rememberInput(phase.id, { input, rate, names, allowlist });
     await op.run({
       allowlist,
       op: "createTask",
@@ -219,6 +223,18 @@ export function NewTaskView() {
                 <Button variant="primary" busy={op.busy} onClick={() => void confirm()} disabled={vault.data === null || locked || !rate || !onChain} data-testid="confirm-task" className="min-h-11">
                   Review and sign
                 </Button>
+                {payees.isPending ? (
+                  <p className="text-sm text-ink-2" data-testid="allowlist-checking">
+                    Checking your vault&apos;s allowlist…
+                  </p>
+                ) : payees.isError ? (
+                  <p className="text-sm text-fail" data-testid="allowlist-error">
+                    Could not read your vault&apos;s allowlist.{" "}
+                    <button type="button" className="font-semibold underline underline-offset-4" onClick={() => void payees.refetch()}>
+                      Retry
+                    </button>
+                  </p>
+                ) : null}
                 <p className="text-sm text-ink-2">
                   {budgetDual ? (
                     <>

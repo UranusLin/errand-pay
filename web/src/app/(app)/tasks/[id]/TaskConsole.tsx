@@ -1,14 +1,15 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useQueryClient } from "@tanstack/react-query";
-import { ListError, PrimaryLink, TaskStatusPill } from "@/components/agent/bits";
+import { ListError, PrimaryLink, TaskStatusPill, formatWhen } from "@/components/agent/bits";
 import { StepTimeline } from "@/components/agent/StepTimeline";
 import { TaskMeter } from "@/components/agent/TaskMeter";
 import { OpStatus } from "@/components/OpStatus";
-import { Button, Card, CopyButton, ErrorPanel, ExternalLink, Skeleton, cx } from "@/components/ui";
-import { consoleMode, constraintsLine, countdown, demoRateOf, effectiveStatus, failureRefs, isTaskUuid, isTerminal, type AgentTask } from "@/lib/agent";
+import { Button, Card, CopyButton, ErrorPanel, ExternalLink, Skeleton, Tick, cx } from "@/components/ui";
+import { confirmAndPrepare, consoleMode, signedStateOf, constraintsLine, countdown, demoRateOf, effectiveStatus, failureRefs, isTaskUuid, isTerminal, type AgentTask } from "@/lib/agent";
 import {
   AGENT_TASKS_KEY,
   agentTaskKey,
@@ -26,7 +27,7 @@ import type { SummaryLine } from "@/lib/describeOp";
 import { useKnownMerchants } from "@/lib/queries";
 import type { Approval } from "@/lib/approvals";
 import { buildTimeline, finalPaymentRef, pendingApprovals } from "@/lib/timeline";
-import { STARTING_WINDOW_MS, signedTasks } from "@/lib/signedTasks";
+import { signedTasks } from "@/lib/signedTasks";
 import { useOwnerOp } from "@/lib/useOwnerOp";
 
 /** The stream client reports "retrying" only after 3 failed attempts and ≥ 10 s without data. */
@@ -124,6 +125,81 @@ function FailureCard({ t, status, paymentOrderKey }: { t: AgentTask; status: str
   );
 }
 
+/**
+ * This tab KNOWS the createTask did not go out (declined, refused, failed or dropped): the only
+ * place that says "Nothing is on chain". Sign again re-runs confirm → sign with the same values
+ * when this tab still has them; Discard (cancel: deletes the session key) needs a confirm step.
+ */
+function DeclinedBox({ id }: { id: string }) {
+  const qc = useQueryClient();
+  const again = signedTasks.input(id);
+  const op = useOwnerOp(useMemo(() => [agentTaskKey(id), AGENT_TASKS_KEY] as const, [id]));
+  const [confirming, setConfirming] = useState(false);
+  const [discard, setDiscard] = useState<"idle" | "busy" | "error">("idle");
+  useEffect(() => {
+    const known = signedStateOf(op.state);
+    if (known) signedTasks.mark(id, known, "txId" in op.state ? (op.state.txId ?? null) : null);
+    if (op.state.state === "indexed" || op.state.state === "mined-not-indexed") void qc.invalidateQueries({ queryKey: agentTaskKey(id) });
+  }, [op.state, id, qc]);
+  const signAgain = () =>
+    again &&
+    op.run({
+      op: "createTask",
+      prepare: confirmAndPrepare(id, again.input, again.rate),
+      confirm: { path: "/api/v1/tasks", predicate: () => false },
+      display: { usdBudget: again.input.budgetUsd, usdMaxPerPurchase: again.input.maxPerPurchaseUsd, rate: again.rate },
+      names: again.names,
+      allowlist: again.allowlist,
+    });
+  return (
+    <div className="mb-8 rounded-md border border-dashed border-rule-strong bg-sheet p-5" data-testid="task-declined">
+      <p className="font-medium text-ink">Not signed.</p>
+      <p className="mt-1 text-sm text-ink-2">Nothing is on chain and no budget is reserved.</p>
+      <div className="mt-4 flex flex-wrap items-center gap-3">
+        {again ? (
+          <Button variant="primary" busy={op.busy} onClick={() => void signAgain()}>
+            Sign again
+          </Button>
+        ) : (
+          <PrimaryLink href="/tasks/new">New task</PrimaryLink>
+        )}
+        {confirming ? (
+          <span className="inline-flex flex-wrap items-center gap-2 text-sm">
+            Discard this task? Its session key is deleted.
+            <Button
+              variant="danger"
+              busy={discard === "busy"}
+              onClick={async () => {
+                setDiscard("busy");
+                try {
+                  await apiFetch(`/api/v1/agent/tasks/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+                  await qc.invalidateQueries({ queryKey: agentTaskKey(id) });
+                  await qc.invalidateQueries({ queryKey: AGENT_TASKS_KEY });
+                  setDiscard("idle");
+                  setConfirming(false);
+                } catch {
+                  setDiscard("error");
+                }
+              }}
+            >
+              Discard
+            </Button>
+            <Button variant="quiet" onClick={() => setConfirming(false)}>
+              Keep it
+            </Button>
+          </span>
+        ) : (
+          <Button variant="secondary" disabled={op.busy} onClick={() => setConfirming(true)}>
+            Discard task
+          </Button>
+        )}
+      </div>
+      {discard === "error" ? <p className="mt-2 text-sm text-fail">Could not discard it. Try again.</p> : null}
+      <OpStatus state={op.state} success="Signed and on chain. Starting…" onRetry={() => void signAgain()} focusSummary />
+    </div>
+  );
+}
+
 function CancelRun({ id, label = "Cancel run" }: { id: string; label?: string }) {
   const qc = useQueryClient();
   const [state, setState] = useState<"idle" | "busy" | "error">("idle");
@@ -196,11 +272,21 @@ function Console({ id }: { id: string }) {
   const status = t ? effectiveStatus(t, now) : null;
   const maybeLive = !!t && !isTerminal(t.displayStatus) && t.status !== "draft";
   const chain = useChainTask(t?.taskId ?? null, maybeLive);
-  const signed = signedTasks.peek(id);
-  const mode = t
-    ? consoleMode(t, now, { signedHere: !!signed && now - signed.at <= STARTING_WINDOW_MS, chainTaskIndexed: !!chain.data })
-    : null;
-  // Stream only for a run that exists (or is starting); never for a draft or an unsigned task.
+  const record = useSyncExternalStore(signedTasks.subscribe, () => signedTasks.get(id), () => null);
+  const mode = t ? consoleMode(t, now, { record: record?.state ?? null, chainTaskIndexed: !!chain.data }) : null;
+  // While starting from this tab's own op, follow the op: failed / dropped → declined.
+  const createTx = useQuery({
+    queryKey: ["create-tx", record?.txId ?? ""],
+    enabled: mode === "starting" && !chain.data && !!record?.txId,
+    queryFn: ({ signal }) => apiFetch<{ status?: string }>(`/api/v1/txs/${encodeURIComponent(record!.txId!)}`, { signal }),
+    refetchInterval: 3000,
+    retry: false,
+  });
+  const txStatus = createTx.data?.status;
+  useEffect(() => {
+    if (record?.txId && (txStatus === "failed" || txStatus === "dropped")) signedTasks.mark(id, "failed", record.txId);
+  }, [txStatus, record?.txId, id]);
+  // Stream only for a run that exists (or is starting); never for a draft or an unconfirmed task.
   const live = mode === "live" || mode === "starting";
   const steps = useTaskSteps(id, live, mode === "live" || mode === "starting" || mode === "terminal");
   const merchants = useKnownMerchants();
@@ -255,7 +341,7 @@ function Console({ id }: { id: string }) {
             {t.budgetUsd ? ` · budget ${formatUsd(t.budgetUsd)}` : ""}
           </p>
         </div>
-        <div className="flex flex-wrap gap-3 lg:justify-end">{!terminal && mode !== "draft" ? <CancelRun id={id} label={mode === "unsigned" ? "Discard task" : "Cancel run"} /> : null}</div>
+        <div className="flex flex-wrap gap-3 lg:justify-end">{mode === "live" ? <CancelRun id={id} /> : null}</div>
       </header>
 
       {waitingNow.length && !terminal ? (
@@ -270,15 +356,33 @@ function Console({ id }: { id: string }) {
         </div>
       ) : null}
 
-      {mode === "unsigned" ? (
-        <div className="mb-8 rounded-md border border-dashed border-rule-strong bg-sheet p-5" data-testid="task-unsigned">
-          <p className="font-medium text-ink">This task was prepared but never signed.</p>
-          <p className="mt-1 text-sm text-ink-2">Nothing is on chain and no budget is reserved. Start a new task.</p>
-          <div className="mt-4">
-            <PrimaryLink href="/tasks/new">New task</PrimaryLink>
-          </div>
+      {mode === "starting" && !c ? (
+        <div className="mb-8 rounded-md border border-rule bg-sheet p-5" data-testid="task-starting-box" aria-live="polite">
+          <p className="flex items-center gap-2 font-medium text-ink">
+            <Tick /> Starting… your signature was sent; waiting for the chain.
+          </p>
+          <p className="mt-1 text-sm text-ink-2">The console fills in as soon as the vault task is indexed.</p>
         </div>
       ) : null}
+
+      {mode === "unknown" ? (
+        <div className="mb-8 rounded-md border border-dashed border-rule-strong bg-sheet p-5" data-testid="task-unknown" aria-live="polite">
+          <p className="font-medium text-ink">No signature seen from this browser.</p>
+          <p className="mt-1 text-sm text-ink-2">
+            If you just signed, this page updates when the transaction is indexed. Otherwise this task expires on its own
+            {t.expiresAt ? (
+              <>
+                {" "}
+                at <span className="num text-ink">{formatWhen(t.expiresAt)}</span>
+                {left && left !== "Expired" ? ` (${left})` : ""}
+              </>
+            ) : null}
+            .
+          </p>
+        </div>
+      ) : null}
+
+      {mode === "declined" ? <DeclinedBox id={id} /> : null}
 
       {status === "draft" ? (
         <div className="mb-8 rounded-md border border-dashed border-rule-strong bg-sheet p-5">
@@ -303,7 +407,7 @@ function Console({ id }: { id: string }) {
               <FailureCard t={t} status={status} paymentOrderKey={ref?.orderKey ?? null} />
             </div>
           ) : null}
-          {mode === "unsigned" ? null : (
+          {mode === "unknown" || mode === "declined" ? null : (
             <>
           <h2 className="label mb-4">What the agent did</h2>
           {steps.status === "error" ? (
@@ -331,7 +435,7 @@ function Console({ id }: { id: string }) {
         </div>
 
         <aside className="order-1 space-y-6 lg:sticky lg:top-6 lg:order-2">
-          {mode === "unsigned" ? null : (
+          {mode === "unknown" || mode === "declined" ? null : (
           <Card label="Task budget">
             {!t.taskId ? (
               <p className="text-sm text-ink-2">Not on chain yet: sign the draft to create it.</p>
@@ -341,7 +445,7 @@ function Console({ id }: { id: string }) {
               <ErrorPanel error={chain.error} onRetry={() => chain.refetch()} />
             ) : !c ? (
               <p className="text-sm text-ink-2" data-testid="task-starting">
-                Starting… the vault task is on chain; waiting for the indexer.
+                Not indexed yet: the budget appears once the vault task is on chain and indexed.
               </p>
             ) : (
               <TaskMeter budget={BigInt(c.budget)} committed={BigInt(c.spent)} rate={rate} closed={!chainOpen || status === "expired"} />
