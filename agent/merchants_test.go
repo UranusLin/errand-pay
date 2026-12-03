@@ -80,7 +80,7 @@ func TestHTTPDirectory_keepsConfigOrderAndSkipsRedirects(t *testing.T) {
 // waited out and retried once; a longer Retry-After or a second 429 skips.
 func TestHTTPDirectory_honoursOneRetryAfter(t *testing.T) {
 	var hits, longHits, twiceHits int
-	once := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	once := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits++
 		if hits == 1 {
 			w.Header().Set("Retry-After", "2")
@@ -90,13 +90,13 @@ func TestHTTPDirectory_honoursOneRetryAfter(t *testing.T) {
 		_, _ = w.Write([]byte(info("Sky Air", merchA.Hex(), "0.01")))
 	}))
 	t.Cleanup(once.Close)
-	long := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	long := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		longHits++
 		w.Header().Set("Retry-After", "60")
 		w.WriteHeader(http.StatusTooManyRequests)
 	}))
 	t.Cleanup(long.Close)
-	twice := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	twice := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		twiceHits++
 		w.Header().Set("Retry-After", "1")
 		w.WriteHeader(http.StatusTooManyRequests)

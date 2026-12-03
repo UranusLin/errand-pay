@@ -16,7 +16,7 @@ type countingChain struct {
 	heads *atomic.Int64
 }
 
-func (c countingChain) Head(ctx context.Context) (uint64, error) {
+func (c countingChain) Head(context.Context) (uint64, error) {
 	c.heads.Add(1)
 	return 1000 + uint64(c.heads.Load()), nil
 }

@@ -20,7 +20,7 @@ func TestStopInOrder_backgroundLast(t *testing.T) {
 	}
 	start := time.Now()
 	stopInOrder(time.Second,
-		func(ctx context.Context) { time.Sleep(30 * time.Millisecond); note("http") },
+		func(context.Context) { time.Sleep(30 * time.Millisecond); note("http") },
 		func(ctx context.Context) {
 			if _, ok := ctx.Deadline(); !ok {
 				t.Error("agent shutdown without the grace deadline")
