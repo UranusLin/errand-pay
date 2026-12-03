@@ -95,10 +95,20 @@ func serve(stderr io.Writer) int {
 	ix := indexer.New(c, st, indexer.Options{
 		Confirmations: cfg.Confirmations, PollInterval: cfg.PollInterval, BatchSize: cfg.IndexerBatch, Logger: log,
 	})
-	handler, err := api.New(api.Deps{
+	deps := api.Deps{
 		Config: cfg, RelayerAddress: rl.Address(), Vaults: vaultops.New(c, rl), Store: st,
 		Chain: api.ChainReader{C: c}, Events: ix, Logger: log,
-	})
+	}
+	var ag *agentRuntime
+	if on, missing := agentGate(cfg, log); on {
+		if ag, err = buildAgent(cfg, log, c, st, rl, ix); err != nil {
+			return fail(err)
+		}
+		deps.Agent = ag.api // only ever a non-nil value: a nil *T inside the interface would not read as disabled
+	} else {
+		deps.AgentMissing = missing
+	}
+	handler, err := api.New(deps)
 	if err != nil {
 		return fail(err)
 	}
@@ -113,6 +123,20 @@ func serve(stderr io.Writer) int {
 	srv := api.NewServer(gctx, cfg.HTTPAddr, handler)
 	g.Go(func() error { return rl.Run(gctx) })
 	g.Go(func() error { return ix.Run(gctx) })
+	if ag != nil {
+		// Pick up runs left over from the previous process; Watch's own resync
+		// retries if this fails. A Watch failure other than the shutdown context
+		// stops the process like the other components.
+		if err := ag.svc.Resume(gctx); err != nil {
+			log.Error("agent resume failed; Watch will retry", "err", err)
+		}
+		g.Go(func() error {
+			if err := ag.svc.Watch(gctx); err != nil && !errors.Is(err, context.Canceled) {
+				return fmt.Errorf("agent watch: %w", err)
+			}
+			return nil
+		})
+	}
 	g.Go(func() error {
 		log.Info("http listening", "addr", cfg.HTTPAddr, "relayer", rl.Address().Hex())
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -126,6 +150,9 @@ func serve(stderr io.Writer) int {
 		defer cancel()
 		if err := srv.Shutdown(ctx); err != nil {
 			_ = srv.Close()
+		}
+		if ag != nil {
+			_ = ag.svc.Shutdown(ctx)
 		}
 		return nil
 	})

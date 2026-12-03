@@ -195,3 +195,104 @@ event: CartPaid
 data: {"id":"12:1","block":12,"logIndex":1,"txHash":"0x..","blockTime":"...","address":"0x..","vault":"0x..","name":"CartPaid","payload":{...}}
 ```
 The resume point is the `Last-Event-ID` header or, for a browser `EventSource` (which cannot set it on its first connect), the query `?after=<block>:<logIndex>`; the header wins when both are present. Log indexes above 2^31-1 are rejected with 400 (also on `/v1/events?after=`). With a resume point the server replays stored events after it, then continues live without gaps or duplicates. With neither, the stream starts live: the server reads the index cursor, subscribes, and replays anything committed after the cursor, so history is not replayed. To bridge a snapshot gaplessly, fetch `/v1/events` and open the stream with `?after=<next>` (or with `Last-Event-ID`). If the indexer drops a slow stream it resyncs from the database transparently. A `: keepalive` comment is sent every 15 s. The stream ends when the session cookie expires; reconnect after signing in again.
+
+## Agent
+
+The agent turns a sentence into a task draft, the owner confirms and signs it, and an AI run then books a flight by paying through the owner's vault (the vault enforces the owner's limits on chain). Everything below needs the owner session cookie. POSTs also pass the origin check, the per-IP limit and a per-owner limit (20 requests/min); `owner` and `vault` in any body are rejected (400), the owner is always the session's. Unknown or foreign task ids are the same 404.
+
+When the agent is disabled (`ERRAND_AGENT_ENABLED=false`) or lacks configuration, every `/v1/agent/*` route answers `503 urn:errand:problem:agent-unavailable` whose `detail` names the missing variables (names only, e.g. `ANTHROPIC_API_KEY, ERRAND_AGENT_KEY_SECRET`); the rest of the API is unaffected.
+
+**Status vocabulary** (`status`): `draft`, `awaiting_signature`, `running`, `waiting_approval`, `succeeded`, `failed`, `cancelled`, `expired`. `succeeded`, `failed`, `cancelled` and `expired` are terminal. `displayStatus` equals `status`, except it is `expired` when the task is not terminal and its `expiresAt` has passed (the stored status is unchanged until the runner records it).
+
+`constraints` is the model's unreviewed proposal while `status` is `draft`, and the owner-confirmed value (the one whose keccak256 is the intent's `constraintsHash`) from `awaiting_signature` on.
+
+### POST /v1/agent/tasks
+Draft a task. Checks the run caps first (a rejected request costs no model call), then asks the model to parse the prompt (1-500 characters). Merchant base URLs are never returned.
+```
+POST {"prompt":"Fly TPE to NRT on 12/20, budget 300"}
+200 {"id":"5b0c...","draft":{"constraints":{"kind":"flight","origin":"TPE","destination":"NRT","date":"2026-12-20","cabin":"economy","adults":1,"maxStops":1,"note":""},
+     "budgetUsd":"300.00","merchants":[{"name":"Aevum Air","merchant":"0x..","rate":"0.01","allowlisted":true,"rateMismatch":false}],
+     "questions":[],"warnings":["Assumed: economy, 1 adult, up to 1 stop - change if needed"]}}
+400 validation-failed {"fields":[{"field":"prompt","message":"empty"}]}
+429 agent-runs-hourly | agent-runs-daily  (Retry-After)
+```
+
+### POST /v1/agent/tasks/{id}/confirm
+Body is the owner-reviewed form. Returns the intent and the owner operation to sign; sign `prepared.typedData` and post `prepared.data`, `nonce`, `deadline` and the signature to `POST /v1/vault/ops` (same shape as `POST /v1/vault/ops/prepare`). `merchants` is the canonical (sorted) list actually in the intent; `budget` and `maxPerPurchase` are base-unit decimal strings, `expiry` is unix seconds. Confirming again with identical input reuses the same task id and session key (fresh nonce/deadline); different input starts a new intent with a rotated session key.
+```
+POST {"constraints":{...},"budgetUsd":"300.00","maxPerPurchaseUsd":"200.00","merchants":["0x.."],"expiryMinutes":30,"allowBlockedDemo":false}
+200 {"taskId":"0x..","sessionKey":"0x..","intentHash":"0x..","budget":"3000000","maxPerPurchase":"2000000","expiry":1796000000,
+     "merchants":["0x.."],"rate":"0.01","prepared":{"typedData":{...},"nonce":"4","deadline":"1796000000","data":"0x.."}}
+```
+Errors: 400 `validation-failed` (with `fields`, also for a merchant the directory does not offer); 400 `agent-merchant-not-allowed` (detail lists the addresses; skip with `allowBlockedDemo`); 404 unknown/foreign task; 409 `vault-not-deployed`; 409 `agent-task-status` (only `draft`/`awaiting_signature` can be confirmed); 409 `agent-intent-expired` (an identical re-confirm after the prepared intent expired); 409 `agent-conflict` (concurrent confirm; retry).
+
+### GET /v1/agent/tasks?limit=20, GET /v1/agent/tasks/{id}
+`limit` 1-100. Newest first.
+```
+200 {"id":"5b0c...","taskId":"0x..","status":"running","displayStatus":"running","prompt":"Fly TPE to NRT...",
+     "constraints":{...},"budgetUsd":"300.00","sessionAddress":"0x..","expiresAt":"2026-12-02T13:00:00Z","createdAt":"2026-12-02T12:00:00Z",
+     "result":{"bookingReference":"ABC123","merchant":"Aevum Air","flight":"AA 123","priceUsd":"105.00","amount":"1050000","orderKey":"0x..","txHash":"0x..","summary":"..."},
+     "failure":"..."}
+200 {"items":[ ...task views... ]}   (the list)
+```
+`taskId` and `sessionAddress` are `null` for a draft; `result` only on success, `failure` only on failure/cancel/expiry. The session key itself is never exposed.
+
+### GET /v1/agent/tasks/{id}/steps?after=<seq>&limit=100
+Stored steps after `after` (a non-negative integer below 2^31; default 0), `limit` 1-200. `next` is the last returned `seq` (or `after` when none): pass it as the next `after`.
+```
+200 {"items":[{"seq":1,"kind":"status","payload":{...},"createdAt":"2026-12-02T12:00:01Z"}],"next":1}
+```
+
+### GET /v1/agent/tasks/{id}/stream (Server-Sent Events)
+Steps as they are stored. Each event:
+```
+id: 3
+event: tool_call
+data: {"seq":3,"kind":"tool_call","payload":{...},"createdAt":"2026-12-02T12:00:03Z"}
+```
+Resume from the `Last-Event-ID` header or `?after=<seq>` (the header wins): everything newer is sent in order, without gaps or duplicates. The server polls the store once a second, sends a `: keepalive` comment every 15 s and, when the task reaches a terminal status, flushes the remaining steps and sends `event: end` with `data: {"status":"succeeded"}`, then closes. The stream also ends when the session cookie expires. At most 4 open streams per owner (429 `agent-too-many-streams`).
+
+### POST /v1/agent/tasks/{id}/cancel
+Stops the run and wipes the session key; it does not touch the chain (close or revoke the on-chain task from the dashboard). Idempotent: an already finished task returns its status.
+```
+200 {"status":"cancelled"}
+```
+
+### GET /v1/agent/merchants
+The merchants the agent can use, with the caller's allowlist state (60 requests/min per owner). Base URLs are not returned.
+```
+200 {"items":[{"name":"Aevum Air","merchant":"0x..","rate":"0.01","allowlisted":true,"rateMismatch":false}]}
+```
+
+### GET /v1/agent/orders/{orderKey}
+Status of an order of the caller's vault, proxied from its merchant (60 requests/min per owner). The merchant is the one in the indexed order and its URL comes from the server's directory, never from the request. An unknown, malformed or foreign `orderKey` is a 404; a merchant that is unreachable, slow (5 s) or returns something unusable is a `502 merchant-unavailable` without the upstream text; a merchant that does not know the order yet gives a 404. `failure` is one of the merchant's stable codes or `other`.
+```
+200 {"status":"booking","failure":"rebooking","bookingReference":"ABC123","quotedOfferId":"off_..","duffelOfferId":"off_..","rebooked":true}
+```
+Merchant `status` values: `quoted`, `expired`, `funded`, `booking`, `fulfilled`, `disputed`, `released`, `cancelling`, `cancelled`, `refunded`, `stuck`.
+
+### Steps
+`kind` is one of the following; payloads are capped at 32 KiB and never contain the session key.
+
+| kind | example payload |
+|---|---|
+| `status` | `{"event":"run_started","merchants":[{"name":"Aevum Air","address":"0x..","allowlisted":true}]}`; other events: `resumed`, `no_finish`, `waiting_approval` (`approvalId`, `message`), `approval_resolved` (`approvalId`, `approved`), `cap` (`message`), and the endings `succeeded`, `failed`, `expired`, `cancelled` (`message`) |
+| `thought` | `{"turn":3,"text":"Calling pay.","thinkingBlocks":1,"inputTokens":1000,"outputTokens":100,"activeMs":4200,"stopReason":"tool_use"}` |
+| `tool_call` | `{"turn":3,"id":"toolu_..","name":"pay","args":{"quoteId":"q_off_a1"}}` (`"invalid":true` when the arguments failed validation) |
+| `tool_result` | `{"id":"toolu_..","name":"get_quote","ok":true,"summary":"quote q_off_a1: $105.00 -> 1.05 tUSD8 (demo rate 1:100)","data":{...},"activeMs":4300}`; on error `{"ok":false,"code":"unknown_quote","summary":"..."}` |
+| `payment` | `{"quoteId":"q_off_x1","merchant":"Shady Air","display":"$99.00 -> 0.99 tUSD8 (demo rate 1:100)","attempt":1,"relayTxId":"..","status":"rejected","blocked":true,"errorName":"NotAllowedPayee","reason":".."}`; `status` is `submitted`, `paid` (`orderKey`, `txHash`), `needs_approval` (`approvalId`, `approvalCreatedAt`), `declined`, `rejected` or `not_submitted` |
+| `error` | `{"code":"model_unavailable","message":"the model could not be reached"}` |
+
+### Agent problem types
+| type (`urn:errand:problem:`) | status | meaning |
+|---|---|---|
+| `agent-unavailable` | 503 | agent disabled or not configured; `detail` names the missing variables |
+| `agent-runs-hourly` | 429 | the owner started the maximum number of runs in the last hour (`Retry-After`) |
+| `agent-runs-daily` | 429 | the service-wide daily run limit was reached (`Retry-After`) |
+| `agent-too-many-streams` | 429 | more than 4 open streams for this owner |
+| `validation-failed` | 400 | invalid input; `fields` lists `{field, message}` |
+| `agent-merchant-not-allowed` | 400 | a chosen merchant is not on the vault's payee allowlist |
+| `agent-task-status` | 409 | the task's status does not allow this |
+| `agent-intent-expired` | 409 | the prepared intent has expired |
+| `agent-conflict` | 409 | the task was changed concurrently |
+| `merchant-unavailable` | 502 | the merchant could not be reached or returned an unusable reply |
