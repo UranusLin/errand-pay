@@ -8,11 +8,7 @@ import type { OwnerOpState } from "@/lib/ownerOp";
 import { revertCopy } from "@/lib/revertCopy";
 import { CopyButton, ExternalLink, StatusPill, Tick, cx, type Tone } from "./ui";
 
-/**
- * What the user is about to sign, built only from the verified calldata: one sentence, then
- * every authorised value in full (addresses complete and checksummed). Untrusted labels are
- * secondary notes after the value. Screen readers get the same content as one plain sentence.
- */
+/** The label → value list of a summary (values in full; untrusted labels as notes after them). */
 function SummaryLines({ lines }: { lines: OpSummary["lines"] }) {
   return (
     <dl className="mt-2 grid gap-x-4 gap-y-1.5 text-sm sm:grid-cols-[max-content_minmax(0,1fr)]">
@@ -33,11 +29,12 @@ function SummaryLines({ lines }: { lines: OpSummary["lines"] }) {
  * What the user is about to sign, built only from the verified calldata: one sentence, then
  * every authorised value in full (addresses complete and checksummed). Technical lines sit under
  * a collapsed "Details" (still in the DOM and in the plain-text version). Untrusted labels are
- * secondary notes after the value. Screen readers get the same content as one plain sentence.
- * `focus` scrolls the summary into view and moves focus to its heading when it appears.
+ * secondary notes after the value. This visible summary is the only copy: screen readers read
+ * it as rendered (no separate sr-only text). `focus` scrolls it into view and moves focus to its
+ * heading, a real heading element, when it appears.
  */
-export function SigningSummary({ summary, focus = false }: { summary: OpSummary; focus?: boolean }) {
-  const headingRef = useRef<HTMLParagraphElement>(null);
+function SigningSummary({ summary, focus = false }: { summary: OpSummary; focus?: boolean }) {
+  const headingRef = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     if (!focus) return;
     const el = headingRef.current;
@@ -50,17 +47,14 @@ export function SigningSummary({ summary, focus = false }: { summary: OpSummary;
   const details = summary.lines.filter((l) => l.detail);
   return (
     <div data-testid="op-summary" className="basis-full rounded-sm border border-control bg-sunk p-3">
-      <p className="sr-only" data-testid="op-summary-text">
-        {summary.text}
-      </p>
-      <div aria-hidden>
-        <p ref={headingRef} tabIndex={-1} className="font-medium text-ink" data-testid="op-summary-heading">
+      <div>
+        <h3 ref={headingRef} tabIndex={-1} className="font-medium text-ink" data-testid="op-summary-heading">
           {summary.headline}
-        </p>
+        </h3>
         {main.length ? <SummaryLines lines={main} /> : null}
         {details.length ? (
           <details className="mt-2" data-testid="op-summary-details">
-            <summary className="cursor-pointer text-xs font-semibold text-ink-2 hover:text-ink">Details: session key, hot allowance, IDs</summary>
+            <summary className="cursor-pointer text-xs font-semibold text-ink-2 hover:text-ink">Details: session key, hot allowance, IDs, UTC expiry</summary>
             <SummaryLines lines={details} />
           </details>
         ) : null}
@@ -149,13 +143,6 @@ export function OpStatus({ state, success, className, onRetry, focusSummary = fa
       tone = "fail";
       pill = state.problem?.status === 429 ? "Rate limited" : "Error";
       text = state.problem ? problemMessage(state.problem) : state.message;
-      if (state.detail) {
-        text = (
-          <>
-            {text} <span className="text-xs text-ink-2">({state.detail})</span>
-          </>
-        );
-      }
       break;
   }
   const hash = "txHash" in state ? state.txHash : null;
@@ -174,6 +161,13 @@ export function OpStatus({ state, success, className, onRetry, focusSummary = fa
       </StatusPill>
       <span className={cx(tone === "fail" ? "text-fail" : "text-ink-2")}>{text}</span>
       {state.state === "signing" ? <SigningSummary summary={state.summary} focus={focusSummary} /> : null}
+      {state.state === "error" && state.detail ? (
+        // What the verification found, for the curious: never in the main error line.
+        <details className="basis-full text-xs text-ink-2" data-testid="op-technical-details">
+          <summary className="cursor-pointer font-semibold hover:text-ink">Technical details</summary>
+          <p className="mt-1 break-words">{state.detail}</p>
+        </details>
+      ) : null}
       {hash ? (
         <ExternalLink href={explorerTx(hash)} className="num text-xs text-ink-2" title={hash}>
           {`${hash.slice(0, 10)}…`}
