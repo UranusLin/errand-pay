@@ -911,6 +911,9 @@ func (rn *run) resolveSubmission(ctx context.Context, quoteID string) (out toolO
 		// The submit failed inside the relayer: ask again once the recheck
 		// time has passed since that failure.
 		wait := time.Duration(ps.UncertainAt)*time.Millisecond + rn.s.r.tm.SubmitRecheck - time.Duration(rn.s.d.Now().UnixMilli())*time.Millisecond
+		// Never longer than the recheck itself (a clock stepping back must not
+		// stretch it), never negative.
+		wait = min(max(wait, 0), rn.s.r.tm.SubmitRecheck)
 		if wait > 0 {
 			if err := rn.s.r.d.Sleep(ctx, wait); err != nil {
 				return toolOutcome{end: ctx.Err()}, false

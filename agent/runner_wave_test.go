@@ -157,16 +157,20 @@ func TestStore_appendStepIfLiveSkipsFinishedTasks(t *testing.T) {
 // being committed when the submit call returned an error).
 type lateLookup struct {
 	*fakeRelay
-	mu   sync.Mutex
-	hide int
-	seen int
+	mu       sync.Mutex
+	hide     int
+	seen     int
+	onLookup func(n int) // optional, called with the lookup number (1-based)
 }
 
 func (l *lateLookup) Lookup(ctx context.Context, key string) (relayer.Result, error) {
 	l.mu.Lock()
 	l.seen++
-	hidden := l.seen <= l.hide
+	n, hidden := l.seen, l.seen <= l.hide
 	l.mu.Unlock()
+	if l.onLookup != nil {
+		l.onLookup(n)
+	}
 	if hidden {
 		return relayer.Result{}, fmt.Errorf("lookup: %w", relayer.ErrNotFound)
 	}
@@ -337,5 +341,30 @@ func TestTools_quoteCapIsNotBusy(t *testing.T) {
 	if !res.IsError || !strings.Contains(res.Text, `"merchant_error"`) || !strings.Contains(res.Text, "use an existing quote or wait") ||
 		strings.Contains(res.Text, "merchant_busy") || strings.Contains(res.Text, "IGNORE") {
 		t.Fatalf("quote cap result = %+v", res)
+	}
+}
+
+// Fix round 1: a clock that steps back after the inside-relayer error does
+// not stretch the recheck wait beyond SubmitRecheck.
+func TestPay_recheckWaitClampedWhenClockStepsBack(t *testing.T) {
+	h := newRunHarness(t, []step{search("Aevum Air"), quote("Aevum Air", "off_a1"), pay("q_off_a1"), finish("gave_up")})
+	var waits []time.Duration
+	h.deps.Runner.Timing.SubmitRecheck = 5 * time.Second
+	h.deps.Runner.Sleep = sleepRecorder(h, &waits)
+	h.relay.outcome = func(int, vaultops.SessionOpRequest) string { return "infra" }
+	// Lookup 2 is the first one after the error: the clock jumps back an hour.
+	h.deps.Runner.Relayer = &lateLookup{fakeRelay: h.relay, onLookup: func(n int) {
+		if n == 2 {
+			h.advance(-time.Hour)
+		}
+	}}
+	h.svc = h.newService()
+	h.start()
+	h.wait()
+	if got := paymentStatuses(h); got != "submitting,unknown,not_submitted" {
+		t.Fatalf("payment statuses = %s", got)
+	}
+	if len(waits) != 1 || waits[0] != 5*time.Second {
+		t.Fatalf("recheck waits = %v, want exactly 5s", waits)
 	}
 }
