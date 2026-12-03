@@ -83,7 +83,10 @@ func TestRun_happyPathBooksAndFinishes(t *testing.T) {
 		sr.Offers[0].Amount != "1.05" || sr.Offers[0].Display != "$105.00 → 1.05 tUSD8 (demo rate 1:100)" {
 		t.Fatalf("search result = %+v (%v)", sr, err)
 	}
-	if !strings.Contains(reqs[0].System, `"Shady Air": not on the vault's payee allowlist`) || !strings.Contains(reqs[0].System, `"Aevum Air": on the vault's payee allowlist`) {
+	// The harness task was confirmed with allowBlockedDemo: merchants are
+	// listed without their allowlist status (TestDemo_* covers both modes).
+	if !strings.Contains(reqs[0].System, "- \"Shady Air\"\n") || !strings.Contains(reqs[0].System, "- \"Aevum Air\"\n") ||
+		strings.Contains(reqs[0].System, "on the vault's payee allowlist") {
 		t.Fatalf("system prompt merchants:\n%s", reqs[0].System)
 	}
 }

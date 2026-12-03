@@ -910,7 +910,8 @@ func (rn *run) systemPrompt() (string, error) {
 	in := promptInput{
 		Constraints: rn.cons, BudgetUSD: rn.rec.Input.BudgetUSD, BudgetBase: formatTUSD8(budget),
 		MaxPerUSD: rn.rec.Input.MaxPerPurchaseUSD, MaxPerBase: formatTUSD8(maxPer), Rate: rn.rate,
-		ExpiresAt: time.Unix(int64(rn.rec.Intent.Expiry), 0),
+		ExpiresAt:   time.Unix(int64(rn.rec.Intent.Expiry), 0),
+		BlockedDemo: rn.rec.Input.AllowBlockedDemo,
 	}
 	for _, m := range rn.merchants {
 		in.Merchants = append(in.Merchants, promptMerchant{Name: m.Name, Allowlisted: m.Allowlisted})

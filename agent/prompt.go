@@ -72,7 +72,14 @@ type promptInput struct {
 	Rate        string
 	ExpiresAt   time.Time
 	Merchants   []promptMerchant
+	// BlockedDemo is the owner's allowBlockedDemo choice at confirm: merchants
+	// are listed without their allowlist status, so the vault does the blocking.
+	BlockedDemo bool
 }
+
+// blockedDemoNote is the honest description of the allowlist in the
+// blocked-purchase demo (the model is not told which merchants are on it).
+const blockedDemoNote = "The owner's vault enforces a payee allowlist on chain and refuses any purchase from a merchant the owner has not approved. You cannot see that list. Compare prices across all listed merchants and try the cheapest suitable offer first; if the vault blocks a payment, do not retry that merchant and continue with the next cheapest.\n"
 
 // systemPrompt renders the runner's system prompt. It is static for a
 // conversation (live numbers come from check_budget), so earlier thinking
@@ -85,11 +92,17 @@ func systemPrompt(in promptInput) (string, error) {
 	var ms strings.Builder
 	for _, m := range in.Merchants {
 		name, _ := json.Marshal(m.Name)
-		if m.Allowlisted {
+		switch {
+		case in.BlockedDemo:
+			fmt.Fprintf(&ms, "- %s\n", name)
+		case m.Allowlisted:
 			fmt.Fprintf(&ms, "- %s: on the vault's payee allowlist\n", name)
-		} else {
+		default:
 			fmt.Fprintf(&ms, "- %s: not on the vault's payee allowlist\n", name)
 		}
+	}
+	if in.BlockedDemo {
+		ms.WriteString("\n" + blockedDemoNote)
 	}
 	return fmt.Sprintf(`You are Errand, an agent that books one flight for the owner of an on-chain vault. You act only through the tools you are given. You never hold money and never sign anything: payments go through the owner's vault, which enforces the owner's limits on chain.
 

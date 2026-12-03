@@ -158,6 +158,12 @@ func TestConfirm_rejectsNonAllowlistedUnlessDemoFlag(t *testing.T) {
 	if err != nil || len(pc.Intent.Merchants) != 2 {
 		t.Fatalf("demo flag: %v %+v", err, pc.Intent)
 	}
+	// The owner's choice is stored with the task: the runner's prompt reads it.
+	task, _ = h.store.TaskByID(context.Background(), h.owner, id)
+	rec, err := agent.ParseIntentRecord(task.Intent)
+	if err != nil || !rec.Input.AllowBlockedDemo {
+		t.Fatalf("allowBlockedDemo not persisted: %v %+v", err, rec.Input)
+	}
 }
 
 func TestConfirm_merchantNotInDirectoryRejected(t *testing.T) {
