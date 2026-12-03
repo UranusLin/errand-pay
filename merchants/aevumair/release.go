@@ -52,12 +52,10 @@ func (s *Service) releaseOne(ctx context.Context, r orderRow, head Head) error {
 	case EscrowReleased: // buyer confirmed (or an earlier release whose DB update was lost)
 		return s.released(ctx, r, nil)
 	case EscrowRefunded:
-		err := s.store.update(ctx, r.OrderKey, stFulfilled, `status = 'cancelled', escrow_refunded = true, failure = $4`,
-			fDisputeRefunded)
-		if err == nil {
-			s.log.Warn("dispute resolved for the buyer", "orderKey", r.OrderKey.Hex())
-		}
-		return err
+		// The arbiter refunded the buyer: nobody pays for the booking, so it
+		// is cancelled like any unpaid booking (sweep retries a failed cancel).
+		s.log.Warn("dispute resolved for the buyer; cancelling the booking", "orderKey", r.OrderKey.Hex())
+		return s.cancelUnpaid(ctx, r, stFulfilled, fDisputeRefunded, `escrow_refunded = true`, "the arbiter refunded the buyer after a dispute")
 	case EscrowFulfilled:
 	case EscrowDisputed: // the arbiter decides; look again in 10 minutes
 		return s.store.update(ctx, r.OrderKey, stFulfilled, `next_attempt_at = $4`, s.now().Add(10*time.Minute))

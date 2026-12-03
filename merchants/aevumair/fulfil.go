@@ -624,18 +624,30 @@ func (s *Service) deadlineMissed(ctx context.Context, r orderRow) error {
 // unpaidBooking: we hold a booking but the escrow can no longer pay us
 // (confirmed at two block heights).
 func (s *Service) unpaidBooking(ctx context.Context, r orderRow, detail string) error {
+	return s.cancelUnpaid(ctx, r, stBooked, fUnpaidCancelled, "", detail)
+}
+
+// cancelUnpaid cancels the Duffel booking of a row from state `from` that will
+// not be paid. Success: cancelled with failure code done. A failed cancel:
+// stuck unpaid_booking_cancel_pending, retried by the follow-up sweep (ERROR
+// and unpaid_booking_needs_manual_cancel when its window ends). extraSet is
+// added to both updates (no placeholders).
+func (s *Service) cancelUnpaid(ctx context.Context, r orderRow, from, done, extraSet, detail string) error {
 	pctx, cancel := persistCtx(ctx)
 	defer cancel()
+	if extraSet != "" {
+		extraSet = ", " + extraSet
+	}
 	if s.cancelDuffel(pctx, r) == "cancelled" {
-		if err := s.store.update(pctx, r.OrderKey, stBooked, `status = 'cancelled', failure = $4, duffel_cancel = 'cancelled'`, fUnpaidCancelled); err != nil {
+		if err := s.store.update(pctx, r.OrderKey, from, `status = 'cancelled', failure = $4, duffel_cancel = 'cancelled'`+extraSet, done); err != nil {
 			return err
 		}
 		s.log.Warn("unpaid booking cancelled", "orderKey", r.OrderKey.Hex(), "bookingReference", r.BookingRef, "detail", detail)
 		return nil
 	}
 	// The cancel failed: stuck, and the follow-up sweep retries it.
-	return s.toStuck(pctx, r, stBooked, fUnpaidCancelPending, detail+"; Duffel cancel failed, retrying",
-		`duffel_cancel = 'cancel_failed', followup_since = $5, followup_next_at = $5`, s.now())
+	return s.toStuck(pctx, r, from, fUnpaidCancelPending, detail+"; Duffel cancel failed, retrying",
+		`duffel_cancel = 'cancel_failed', followup_since = $5, followup_next_at = $5`+extraSet, s.now())
 }
 
 // ---- cancelling ----

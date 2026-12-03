@@ -783,3 +783,57 @@ func TestUnit_orderCreationAlreadyAttemptedIsAmbiguous(t *testing.T) {
 		t.Fatalf("orders=%d calls=%d", len(e.fd.Orders()), e.fd.CreateCalls())
 	}
 }
+
+// arbiterRefund is Escrow.resolve(orderKey, false) by the arbiter: Disputed -> Refunded.
+func (w *fakeWorld) arbiterRefund(key common.Hash) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	o := w.orders[key]
+	if o.Status != EscrowDisputed {
+		panic("cannot resolve")
+	}
+	o.Status = EscrowRefunded
+}
+
+// Final wave M6: a dispute the arbiter resolved with a refund leaves a booking
+// nobody pays for: the Duffel order is cancelled (unpaid-booking path).
+func TestUnit_disputeRefundedCancelsBooking(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.mustPass()
+	e.w.dispute(key)
+	e.w.arbiterRefund(key)
+	e.clk.Advance(48 * time.Hour)
+	if err := e.s.ReleaseOnce(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	ords := e.fd.Orders()
+	v := e.view(key)
+	if v.State != stCancelled || v.Failure != fDisputeRefunded || len(ords) != 1 || !e.fd.Cancelled(ords[0].ID) {
+		t.Fatalf("view %+v, orders %d", v, len(ords))
+	}
+}
+
+// M6: when that Duffel cancel fails, the row is stuck and the sweep retries.
+func TestUnit_disputeRefundedCancelRetriedBySweep(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.mustPass()
+	e.w.dispute(key)
+	e.w.arbiterRefund(key)
+	e.dc.set(func(c *countingDuffel) { c.cancelFails = 1 })
+	e.restart()
+	e.clk.Advance(48 * time.Hour)
+	_ = e.s.ReleaseOnce(e.ctx)
+	if v := e.view(key); v.State != stStuck || v.Failure != fUnpaidCancelPending {
+		t.Fatalf("view %+v", v)
+	}
+	e.clk.Advance(6 * time.Minute)
+	if err := e.s.SweepOnce(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	ord := e.fd.Orders()[0]
+	if v := e.view(key); v.State != stCancelled || !e.fd.Cancelled(ord.ID) {
+		t.Fatalf("after retry %+v", v)
+	}
+}
