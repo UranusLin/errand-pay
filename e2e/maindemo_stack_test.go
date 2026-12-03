@@ -21,6 +21,31 @@ package e2e_test
 //     keep time.Now, exactly as in serve. The escrow is deployed with a short
 //     dispute window so the total warp stays a few minutes and never breaks
 //     those wall-clock bounds.
+//
+// Where this graph differs from `errand serve` / `aevumair serve` (everything
+// else is the same code: the agent comes from agent/wire.Build, the function
+// serve calls, with only the Model overridden):
+//
+//	| knob                         | serve (default)          | here                    | why                                  |
+//	|------------------------------|--------------------------|-------------------------|--------------------------------------|
+//	| model                        | Anthropic                | routerModel (scripted)  | no real LLM                          |
+//	| Duffel                       | sandbox                  | AIR_FAKE_DUFFEL=1       | no real Duffel                       |
+//	| ERRAND_CONFIRMATIONS         | 2                        | 0                       | automine: no empty blocks            |
+//	| AIR_CONFIRMATIONS            | 2                        | 0                       | same                                 |
+//	| indexer / relayer poll       | 2 s / relayer default    | 100 ms                  | runtime                              |
+//	| AIR_POLL_INTERVAL            | 2 s                      | 200 ms                  | runtime                              |
+//	| AIR_TX_TIMEOUT, ReceiptPoll  | 90 s, 1 s                | 30 s, 100 ms            | runtime (ReceiptPoll not configurable)|
+//	| Timing.OrderPollEvery        | 3 s                      | 500 ms                  | runtime                              |
+//	| Timing.ParkPoll/ResyncEvery  | 15 s / 60 s              | 1 s / 3 s               | runtime                              |
+//	| Timing.ChainLag              | 500 ms                   | 200 ms                  | runtime                              |
+//	| Timing.WaitTimeout           | 120 s                    | 3 s in scenario h only  | reach the "pending" pay result       |
+//	| caps (runs/drafts)           | config                   | per step in scenario i  | tiny limits                          |
+//	| escrow dispute window        | 600 s (deployments)      | 30 s                    | keep the warp small (see clocks)     |
+//	| merchant Deps.Now            | time.Now                 | wall + warp             | see clocks                           |
+//	| instance lock (errand)       | held                     | not taken               | one process per schema anyway        |
+//	| HTTP server                  | api.NewServer timeouts   | httptest + handler swap | restart on one stable address        |
+//	| restart                      | whole process            | agent Service + API     | relayer/indexer keep running         |
+//	| logs                         | Info                     | Debug, captured         | leak scan                            |
 
 import (
 	"bytes"
@@ -48,6 +73,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/UranusLin/errand-pay/agent"
+	"github.com/UranusLin/errand-pay/agent/wire"
 	"github.com/UranusLin/errand-pay/api"
 	"github.com/UranusLin/errand-pay/core/chain"
 	"github.com/UranusLin/errand-pay/core/chain/bindings"
@@ -104,14 +130,38 @@ type merchantProc struct {
 	svc  *aevumair.Service
 	fake *duffel.Fake
 	url  string
+	// tooMany counts the merchant handler's 429 answers by path (observed
+	// around the real handler, which is unchanged).
+	tmMu    sync.Mutex
+	tooMany map[string]int
+}
+
+func (m *merchantProc) count429(path string) int {
+	m.tmMu.Lock()
+	defer m.tmMu.Unlock()
+	return m.tooMany[path]
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	code int
+}
+
+func (r *statusRecorder) WriteHeader(c int) { r.code = c; r.ResponseWriter.WriteHeader(c) }
+
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 // agentOpts are the knobs of the agent process that serve reads from config
 // (run/draft caps) or leaves at the package defaults (Timing).
 type agentOpts struct {
-	limits agent.Limits
-	timing agent.Timing
-	drafts agent.DraftLimits
+	limits  agent.Limits      // zero fields keep the configured values (wire.Build)
+	timing  agent.Timing      // zero fields keep the package defaults
+	drafts  agent.DraftLimits // zero fields keep the configured values
+	airURLs []string          // ERRAND_AIR_URLS; nil = the two demo merchants
 }
 
 // agentProc is the agent half of one `errand serve` process: the Service, its
@@ -151,7 +201,8 @@ type demoStack struct {
 	agentMu sync.Mutex
 	agent   *agentProc
 
-	logs map[string]*logBuf
+	logs    map[string]*logBuf
+	svcLogs map[string]*slog.Logger // the logger instances handed to each service (canary self-test)
 
 	fundSlot int // tUSD8 balanceOf mapping slot (-1: use impersonation)
 	date     string
@@ -172,24 +223,22 @@ func (s *demoStack) logger(name string) *slog.Logger {
 	return slog.New(slog.NewTextHandler(lb, &slog.HandlerOptions{Level: slog.LevelDebug}))
 }
 
-// defaultAgentOpts mirrors serve: RunsPerDay from config (default 200), draft
-// caps from config (defaults 30 / 500), Timing at the package defaults except
-// the waits shortened for the suite's runtime (listed as a divergence).
+// defaultAgentOpts is serve's configuration (caps from s.cfg) with the waits
+// shortened for the suite's runtime (see the divergence table above).
 func defaultAgentOpts() agentOpts {
 	return agentOpts{
-		limits: agent.Limits{RunsPerDay: 200},
-		drafts: agent.DraftLimits{PerOwnerDay: 30, GlobalDay: 500},
 		timing: agent.Timing{OrderPollEvery: 500 * time.Millisecond, ParkPoll: time.Second, ResyncEvery: 3 * time.Second, ChainLag: 200 * time.Millisecond},
 	}
 }
 
 func newDemoStack(t *testing.T) *demoStack {
-	head := probeRPC(t)
-	dsn := storetest.SchemaDSN(t) // skips when Postgres is unreachable
+	requireDeps(t)
+	head := forkBlock(t, probeRPC(t))
+	dsn := storetest.SchemaDSN(t) // skips when Postgres is unreachable (E2E_REQUIRE=1 fails first)
 	t0 := time.Now()
 	ctx, cancelAll := context.WithCancel(context.Background())
 	s := &demoStack{
-		t: t, ctx: ctx, dsn: dsn, logs: map[string]*logBuf{}, clock: &offsetClock{}, fundSlot: -2,
+		t: t, ctx: ctx, dsn: dsn, logs: map[string]*logBuf{}, svcLogs: map[string]*slog.Logger{}, clock: &offsetClock{}, fundSlot: -2,
 		secrets: map[uuid.UUID][]byte{},
 		date:    time.Now().UTC().AddDate(0, 0, 30).Format("2006-01-02"),
 	}
@@ -246,8 +295,10 @@ func newDemoStack(t *testing.T) *demoStack {
 	s.cfg = config.Config{
 		RPCURL: s.rpcURL, ChainID: chaintest.ChainID, DeploymentsPath: depPath, DatabaseURL: dsn,
 		SessionSecret: "e2e-main-demo-session-secret-0123456789abcdef", Confirmations: 0,
+		// The config.Load defaults for everything else serve reads.
+		MaxGas: 6_000_000, IndexerBatch: 1000, DemoRate: "0.01",
 		AgentEnabled: true, AgentKeySecret: demoKeySecret, AgentModel: "scripted", AgentMaxRunsPerDay: 200,
-		AgentDraftsPerOwnerDay: 30, AgentDraftsGlobalDay: 500,
+		AgentRunsPerHour: 5, AgentDraftsPerOwnerDay: 30, AgentDraftsGlobalDay: 500,
 	}
 	if s.c, err = chain.Dial(ctx, s.cfg); err != nil {
 		t.Fatalf("chain.Dial against real tUSD8: %v", err)
@@ -270,13 +321,14 @@ func newDemoStack(t *testing.T) *demoStack {
 	}
 
 	// Two merchants (same binary, same database as errand, as in the demo).
-	s.air = s.startMerchant(airName, "0", goRun)
-	s.shady = s.startMerchant(shadyName, "0.15", goRun)
+	s.air = s.startMerchant(ctx, t, airName, map[string]string{"AIR_PRICE_MARKDOWN": "0"}, goRun)
+	s.shady = s.startMerchant(ctx, t, shadyName, map[string]string{"AIR_PRICE_MARKDOWN": "0.15"}, goRun)
 
 	// errand serve: relayer + indexer (+ the agent and API, started below).
 	elog := s.logger("errand")
-	s.rl = relayer.New(s.c, s.st, deployer, relayer.Options{PollInterval: 100 * time.Millisecond, ReceiptTimeout: 30 * time.Second, Logger: elog})
-	s.ix = indexer.New(s.c, s.st, indexer.Options{Confirmations: 0, PollInterval: 100 * time.Millisecond, Logger: elog})
+	s.svcLogs["errand"] = elog
+	s.rl = relayer.New(s.c, s.st, deployer, relayer.Options{MaxGas: s.cfg.MaxGas, PollInterval: 100 * time.Millisecond, ReceiptTimeout: 30 * time.Second, Logger: elog})
+	s.ix = indexer.New(s.c, s.st, indexer.Options{Confirmations: 0, PollInterval: 100 * time.Millisecond, BatchSize: s.cfg.IndexerBatch, Logger: elog})
 	if err := s.rl.Bind(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -319,36 +371,40 @@ func newDemoStack(t *testing.T) *demoStack {
 }
 
 // startMerchant mirrors cmd/aevumair serve with AIR_* from a map instead of
-// the environment.
-func (s *demoStack) startMerchant(name, markdown string, goRun func(string, func(context.Context) error)) *merchantProc {
-	t := s.t
+// the environment; extra overrides the demo settings. Its workers stop with ctx.
+func (s *demoStack) startMerchant(ctx context.Context, t *testing.T, name string, extra map[string]string, goRun func(string, func(context.Context) error)) *merchantProc {
+	t.Helper()
 	key := newKey(t)
 	var ok any
 	s.raw.call(t, &ok, "anvil_setBalance", addrOf(key), "0x56bc75e2d63100000") // 100 native for merchant txs
 	env := map[string]string{
 		"AIR_NAME": name, "AIR_MERCHANT_PK": hex.EncodeToString(crypto.FromECDSA(key)), "AIR_DATABASE_URL": s.dsn,
 		"AIR_RPC_URL": s.rpcURL, "AIR_DEPLOYMENTS": s.cfg.DeploymentsPath, "ERRAND_CHAIN_ID": fmt.Sprint(chaintest.ChainID),
-		"AIR_FAKE_DUFFEL": "1", "AIR_PRICE_MARKDOWN": markdown, "DEMO_USD_RATE": "0.01",
+		"AIR_FAKE_DUFFEL": "1", "DEMO_USD_RATE": "0.01",
 		// Divergences from the live defaults (README): automine has no empty
 		// blocks, so 2 confirmations would never arrive; faster polling for runtime.
 		"AIR_CONFIRMATIONS": "0", "AIR_POLL_INTERVAL": "200ms", "AIR_TX_TIMEOUT": "30s",
+	}
+	for k, v := range extra {
+		env[k] = v
 	}
 	cfg, err := aevumair.LoadConfigFrom(func(k string) (string, bool) { v, ok := env[k]; return v, ok })
 	if err != nil {
 		t.Fatalf("%s config: %v", name, err)
 	}
 	log := cfg.RedactLogger(s.logger(name)).With("merchant", cfg.Name)
-	lock, err := store.AcquireInstanceLock(s.ctx, cfg.DatabaseURL, aevumair.InstanceLockKey(cfg.Merchant))
+	s.svcLogs[name] = log
+	lock, err := store.AcquireInstanceLock(ctx, cfg.DatabaseURL, aevumair.InstanceLockKey(cfg.Merchant))
 	if err != nil {
 		t.Fatalf("%s lock: %v", name, err)
 	}
 	t.Cleanup(lock.Release)
-	c, err := chain.Dial(s.ctx, config.Config{RPCURL: cfg.RPCURL, ChainID: cfg.ChainID, DeploymentsPath: cfg.DeploymentsPath})
+	c, err := chain.Dial(ctx, config.Config{RPCURL: cfg.RPCURL, ChainID: cfg.ChainID, DeploymentsPath: cfg.DeploymentsPath})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(c.Eth.Close)
-	if err := aevumair.Migrate(s.ctx, s.st.Pool()); err != nil {
+	if err := aevumair.Migrate(ctx, s.st.Pool()); err != nil {
 		t.Fatal(err)
 	}
 	fake := aevumair.NewFakeCatalogue(time.Now())
@@ -357,42 +413,28 @@ func (s *demoStack) startMerchant(name, markdown string, goRun func(string, func
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(svc.Handler())
+	mp := &merchantProc{name: name, key: key, addr: cfg.Merchant, svc: svc, fake: fake, tooMany: map[string]int{}}
+	h := svc.Handler()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
+		h.ServeHTTP(rec, r)
+		if rec.code == http.StatusTooManyRequests {
+			mp.tmMu.Lock()
+			mp.tooMany[r.URL.Path]++
+			mp.tmMu.Unlock()
+		}
+	}))
 	t.Cleanup(srv.Close)
+	mp.url = srv.URL
 	goRun(name+" fulfil", svc.RunFulfil)
 	goRun(name+" release", svc.RunRelease)
 	goRun(name+" sweep", svc.RunSweep)
-	return &merchantProc{name: name, key: key, addr: cfg.Merchant, svc: svc, fake: fake, url: srv.URL}
+	return mp
 }
 
-// demoAdapter is cmd/errand's agentAdapter (unexported in package main),
-// copied verbatim: it joins the Service, the Store and the directory into api.Agent.
-type demoAdapter struct {
-	*agent.Service
-	store *agent.Store
-	dir   agent.MerchantDirectory
-}
-
-func (a demoAdapter) TaskByID(ctx context.Context, owner common.Address, id uuid.UUID) (agent.Task, error) {
-	return a.store.TaskByID(ctx, owner, id)
-}
-
-func (a demoAdapter) TasksByOwner(ctx context.Context, owner common.Address, limit int) ([]agent.Task, error) {
-	return a.store.TasksByOwner(ctx, owner, limit)
-}
-
-func (a demoAdapter) ListSteps(ctx context.Context, id uuid.UUID, after, limit int) ([]agent.Step, error) {
-	return a.store.ListSteps(ctx, id, after, limit)
-}
-
-func (a demoAdapter) Merchants(ctx context.Context) ([]agent.MerchantInfo, []string) {
-	return a.dir.List(ctx)
-}
-
-func (a demoAdapter) DemoRate() string { return agent.DefaultRate }
-
-// startAgent builds the agent and the API the way cmd/errand buildAgent and
-// serve do, then runs Resume and Watch. The previous agent must be stopped.
+// startAgent builds the agent with agent/wire.Build (what serve calls; only
+// the Model is overridden) and the API as serve does, then runs Resume and
+// Watch. The previous agent must be stopped.
 func (s *demoStack) startAgent(t *testing.T, o agentOpts) {
 	t.Helper()
 	s.agentMu.Lock()
@@ -401,29 +443,23 @@ func (s *demoStack) startAgent(t *testing.T, o agentOpts) {
 		t.Fatal("startAgent: an agent is already running")
 	}
 	log := s.logger("errand")
-	kv, err := agent.NewKeyVault(s.cfg.AgentKeySecret)
-	if err != nil {
-		t.Fatal(err)
+	s.svcLogs["agent"] = log
+	cfg := s.cfg
+	if o.airURLs != nil {
+		cfg.AirURLs = o.airURLs
 	}
-	astore := agent.NewStore(s.st)
-	ops := vaultops.New(s.c, s.rl)
-	dir := agent.NewHTTPDirectory(s.cfg.AirURLs)
-	svc, err := agent.NewService(agent.Deps{
-		Tasks: astore, Keys: kv, Model: s.model, Merchants: dir, Ops: ops, Chain: s.c, Payees: s.st, Log: log,
-		Runner: &agent.RunnerDeps{
-			Store: astore, Keys: kv, Air: agent.NewHTTPAirClient(nil), Relay: ops, Relayer: s.rl,
-			Vault: agent.NewChainVaultState(s.c), Events: s.ix, ChainID: s.cfg.ChainID,
-			Limits: o.limits, Timing: o.timing,
-		},
+	rt, err := wire.Build(s.ctx, wire.Deps{
+		Config: cfg, Log: log, Chain: s.c, Store: s.st, Relayer: s.rl, Indexer: s.ix,
+		Model: s.model, Limits: o.limits, Timing: o.timing, DraftLimits: o.drafts,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc.SetDraftLimits(o.drafts)
+	svc := rt.Service
 	handler, err := api.New(api.Deps{
-		Config: s.cfg, RelayerAddress: s.rl.Address(), Vaults: vaultops.New(s.c, s.rl), Store: s.st,
-		Chain: api.ChainReader{C: s.c}, Events: s.ix, Logger: log,
-		Agent: demoAdapter{Service: svc, store: astore, dir: dir},
+		Config: cfg, RelayerAddress: s.rl.Address(), Vaults: vaultops.New(s.c, s.rl), Store: s.st,
+		Chain: api.ChainReader{C: s.c}, Events: s.ix, Logger: log, DisputeWindow: s.c.Dep.DisputeWindow,
+		Agent: rt.API,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -643,8 +679,51 @@ func (s *demoStack) remember(texts ...string) {
 	s.seen = append(s.seen, texts...)
 }
 
-// scanLeaks is check (f): terminal tasks hold no session key and no stored
-// text, API body, SSE frame or service log contains a captured session key.
+type corpusEntry struct{ where, text string }
+
+// corpus is every text the leak scan reads: stored steps, task fields,
+// quotes, relay rows, every service log buffer and every agent API body and
+// SSE line the test received.
+func (s *demoStack) corpus(t *testing.T) []corpusEntry {
+	t.Helper()
+	ctx := s.ctx
+	var out []corpusEntry
+	add := func(where, text string) { out = append(out, corpusEntry{where, text}) }
+	query := func(label, q string) {
+		rows, err := s.st.Pool().Query(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, text string
+			if err := rows.Scan(&id, &text); err != nil {
+				t.Fatal(err)
+			}
+			add(label+" "+id, text)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	query("agent_steps", `SELECT task::text || '/' || seq, payload::text FROM agent_steps`)
+	query("agent_tasks", `SELECT id::text, concat_ws(E'\n', failure, result::text, prompt, constraints::text, intent::text) FROM agent_tasks`)
+	query("agent_quotes", `SELECT task::text || '/' || quote_id, cart::text || E'\n' || item::text FROM agent_quotes`)
+	query("relay_txs", `SELECT id::text, concat_ws(E'\n', kind, encode(data, 'hex'), error_name, error_detail, encode(raw_tx, 'hex'), idempotency_key) FROM relay_txs`)
+	for name, lb := range s.logs {
+		add("log "+name, lb.String())
+	}
+	s.secMu.Lock()
+	for i, b := range s.seen {
+		add(fmt.Sprintf("api/sse body #%d", i), b)
+	}
+	s.secMu.Unlock()
+	return out
+}
+
+// scanLeaks is check (f): terminal tasks hold no session key, every task that
+// got a session key had it captured by the test (else the scan would be
+// vacuous for it), and no scanned text contains any captured key.
 func (s *demoStack) scanLeaks(t *testing.T) {
 	t.Helper()
 	ctx := s.ctx
@@ -656,60 +735,29 @@ func (s *demoStack) scanLeaks(t *testing.T) {
 	if bad != 0 {
 		t.Errorf("(f) %d terminal task(s) still hold session_key_enc", bad)
 	}
-	var corpus []struct{ where, text string }
-	add := func(where, text string) { corpus = append(corpus, struct{ where, text string }{where, text}) }
-	rows, err := s.st.Pool().Query(ctx, `SELECT task::text, seq, payload::text FROM agent_steps`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for rows.Next() {
-		var task, payload string
-		var seq int
-		if err := rows.Scan(&task, &seq, &payload); err != nil {
-			t.Fatal(err)
-		}
-		add(fmt.Sprintf("agent_steps %s/%d", task, seq), payload)
-	}
-	rows.Close()
-	rows, err = s.st.Pool().Query(ctx, `SELECT id::text, failure, coalesce(result::text,''), prompt, constraints::text, coalesce(intent::text,'') FROM agent_tasks`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for rows.Next() {
-		var id, failure, result, prompt, cons, intent string
-		if err := rows.Scan(&id, &failure, &result, &prompt, &cons, &intent); err != nil {
-			t.Fatal(err)
-		}
-		add("agent_tasks "+id, failure+"\n"+result+"\n"+prompt+"\n"+cons+"\n"+intent)
-	}
-	rows.Close()
-	rows, err = s.st.Pool().Query(ctx, `SELECT task::text, cart::text, item::text FROM agent_quotes`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for rows.Next() {
-		var task, cart, item string
-		if err := rows.Scan(&task, &cart, &item); err != nil {
-			t.Fatal(err)
-		}
-		add("agent_quotes "+task, cart+"\n"+item)
-	}
-	rows.Close()
-	for name, lb := range s.logs {
-		add("log "+name, lb.String())
-	}
 	s.secMu.Lock()
-	for i, b := range s.seen {
-		add(fmt.Sprintf("api/sse body #%d", i), b)
-	}
 	secrets := make(map[uuid.UUID][]byte, len(s.secrets))
 	for k, v := range s.secrets {
 		secrets[k] = v
 	}
 	s.secMu.Unlock()
-	if len(secrets) == 0 {
-		return
+	rows, err := s.st.Pool().Query(ctx, `SELECT id FROM agent_tasks WHERE session_address IS NOT NULL`)
+	if err != nil {
+		t.Fatal(err)
 	}
+	confirmed := 0
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		confirmed++
+		if secrets[id] == nil {
+			t.Errorf("(f) task %s was confirmed (has a session key) but the test never captured its key: the scan cannot check it", id)
+		}
+	}
+	rows.Close()
+	corpus := s.corpus(t)
 	for task, raw := range secrets {
 		for _, c := range corpus {
 			if form := leakIn(c.text, raw); form != "" {
@@ -717,7 +765,7 @@ func (s *demoStack) scanLeaks(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("(f) scanned %d texts for %d session keys: clean=%v", len(corpus), len(secrets), !t.Failed())
+	t.Logf("(f) scanned %d texts for %d session keys (%d confirmed tasks): clean=%v", len(corpus), len(secrets), confirmed, !t.Failed())
 }
 
 // ---------------------------------------------------------------- misc

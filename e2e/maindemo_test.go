@@ -17,12 +17,15 @@ import (
 	"bufio"
 	"context"
 	"crypto/ecdsa"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math/big"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,12 +64,17 @@ func TestMainDemo(t *testing.T) {
 		{"b_over_threshold_approval", scenarioApproval},
 		{"c_blocked_merchant", scenarioBlocked},
 		{"d_duffel_booking_failure", scenarioDuffelFailure},
-		{"e_budget_below_fare", scenarioBudget},
+		{"e1_agent_refuses_quote_over_budget", scenarioBudget},
+		{"e2_vault_daily_limit_blocks_pay", scenarioDailyLimit},
+		{"e3_vault_paused_blocks_pay", scenarioPaused},
 		{"g_restart_mid_payment", scenarioRestart},
 		{"h_second_pay_while_in_flight", scenarioInFlight},
 		{"i_draft_and_run_caps", scenarioCaps},
 		{"j_cross_owner_isolation", scenarioCrossOwner},
 		{"k_draft_budget_canonical", scenarioDraftBudget},
+		{"l_merchant_rate_limit", scenarioMerchantBusy},
+		{"m_chain_task_after_cancel", scenarioChainTaskOpen},
+		{"z_leak_scan_canary", scenarioLeakCanary},
 	} {
 		t.Run(sc.name, func(t *testing.T) {
 			st := time.Now()
@@ -211,6 +219,7 @@ type draftView struct {
 	Draft struct {
 		Constraints json.RawMessage `json:"constraints"`
 		BudgetUSD   string          `json:"budgetUsd"`
+		Rate        string          `json:"rate"`
 		Merchants   []struct {
 			Name         string `json:"name"`
 			Merchant     string `json:"merchant"`
@@ -241,6 +250,7 @@ type taskView struct {
 	SessionAddress *string         `json:"sessionAddress"`
 	Result         json.RawMessage `json:"result"`
 	Failure        string          `json:"failure"`
+	ChainTaskOpen  *bool           `json:"chainTaskOpen"`
 }
 
 type stepView struct {
@@ -250,15 +260,18 @@ type stepView struct {
 }
 
 type paymentStep struct {
-	QuoteID    string `json:"quoteId"`
-	Merchant   string `json:"merchant"`
-	Attempt    int    `json:"attempt"`
-	Status     string `json:"status"`
-	RelayTxID  string `json:"relayTxId"`
-	OrderKey   string `json:"orderKey"`
-	ApprovalID uint64 `json:"approvalId"`
-	Blocked    bool   `json:"blocked"`
-	ErrorName  string `json:"errorName"`
+	QuoteID  string `json:"quoteId"`
+	Merchant string `json:"merchant"`
+	Attempt  int    `json:"attempt"`
+	Status   string `json:"status"`
+	// Since the pre-live wave: the cart's merchant address and amount.
+	MerchantAddress string `json:"merchantAddress"`
+	AmountBaseUnits string `json:"amountBaseUnits"`
+	RelayTxID       string `json:"relayTxId"`
+	OrderKey        string `json:"orderKey"`
+	ApprovalID      uint64 `json:"approvalId"`
+	Blocked         bool   `json:"blocked"`
+	ErrorName       string `json:"errorName"`
 }
 
 type taskSpec struct {
@@ -296,7 +309,7 @@ func (s *demoStack) draftTask(t *testing.T, o *demoOwner, tag string) draftView 
 	if err := json.Unmarshal(d.Draft.Constraints, &cons); err != nil {
 		t.Fatal(err)
 	}
-	if cons.Origin != "TPE" || cons.Destination != "NRT" || cons.Date != s.date || cons.Cabin != "economy" || d.Draft.BudgetUSD != "300.00" {
+	if cons.Origin != "TPE" || cons.Destination != "NRT" || cons.Date != s.date || cons.Cabin != "economy" || d.Draft.BudgetUSD != "300.00" || d.Draft.Rate != "0.01" {
 		t.Fatalf("draft = %s", r.Body)
 	}
 	return d
@@ -529,6 +542,12 @@ func (s *demoStack) assertBooked(t *testing.T, o *demoOwner, st startedTask, mer
 				t.Fatalf("paid step order %s, result %s", p.OrderKey, key)
 			}
 		}
+		if p.MerchantAddress != merchant.addr.Hex() && p.Merchant == merchant.name {
+			t.Fatalf("payment step merchantAddress %q, want %s: %+v", p.MerchantAddress, merchant.addr.Hex(), p)
+		}
+		if p.Merchant == merchant.name && p.AmountBaseUnits != cheapestFare.String() {
+			t.Fatalf("payment step amountBaseUnits %q, want %s: %+v", p.AmountBaseUnits, cheapestFare, p)
+		}
 	}
 	if paid != 1 {
 		t.Fatalf("%d paid payment steps, want 1:\n%s", paid, s.dumpSteps(t, o, st.id))
@@ -590,12 +609,16 @@ func mustOrderID(t *testing.T, s *demoStack, key common.Hash) common.Hash {
 
 type indexedOrderView struct {
 	OrderKey, Merchant, Amount, Status string
+	FulfilledAt                        uint64 `json:"fulfilledAt"`
+	DisputeWindowEndsAt                uint64 `json:"disputeWindowEndsAt"`
 }
 
 func (s *demoStack) indexedOrder(t *testing.T, o *demoOwner, key common.Hash) (indexedOrderView, bool) {
 	t.Helper()
 	var l struct{ Items []indexedOrderView }
-	o.c.get("/v1/orders").decode(t, &l)
+	r := o.c.get("/v1/orders")
+	s.remember(string(r.Body))
+	r.decode(t, &l)
 	for _, it := range l.Items {
 		if strings.EqualFold(it.OrderKey, key.Hex()) {
 			return it, true
@@ -696,6 +719,15 @@ func scenarioHappy(t *testing.T, s *demoStack) {
 	merchantBefore := s.tokenBalance(t, s.air.addr)
 
 	d := s.draftTask(t, o, "a")
+	var ml struct {
+		Rate  string `json:"rate"`
+		Items []any  `json:"items"`
+	}
+	mr := o.c.get("/v1/agent/merchants")
+	s.remember(string(mr.Body))
+	if mr.decode(t, &ml); mr.Status != 200 || ml.Rate != "0.01" || len(ml.Items) != 2 {
+		t.Fatalf("GET /v1/agent/merchants: %s, want rate 0.01 and 2 merchants", mr)
+	}
 	if len(d.Draft.Merchants) != 2 {
 		t.Fatalf("draft merchants = %+v", d.Draft.Merchants)
 	}
@@ -716,6 +748,25 @@ func scenarioHappy(t *testing.T, s *demoStack) {
 	s.waitStatus(t, o, st.id, 90*time.Second, "succeeded")
 	t.Logf("(a) signed -> succeeded in %s", time.Since(tSign).Round(time.Millisecond))
 	key, amount := s.assertBooked(t, o, st, s.air)
+	// Default mode (no blocked-merchant demo): the prompt still labels the
+	// allowlisted merchant exactly as before the demo-mode change.
+	for i, req := range s.model.policy("a").runnerRequests() {
+		if !strings.Contains(req.System, "- \"Aevum Air\": on the vault's payee allowlist\n") || strings.Contains(req.System, "You cannot see that list") {
+			t.Fatalf("default-mode system prompt %d changed:\n%s", i, req.System)
+		}
+	}
+	// /v1/orders carries the fulfilment time (= the escrow's fulfilledAt) and the window end.
+	onchain, err := s.c.Escrow.GetOrder(&bind.CallOpts{Context: ctx}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 30*time.Second, "order fulfilledAt indexed", func() bool {
+		iv, ok := s.indexedOrder(t, o, key)
+		return ok && iv.FulfilledAt != 0
+	})
+	if iv, _ := s.indexedOrder(t, o, key); iv.FulfilledAt != onchain.FulfilledAt || iv.DisputeWindowEndsAt != onchain.FulfilledAt+demoDisputeWindow {
+		t.Fatalf("order times %+v, escrow fulfilledAt %d window %d", iv, onchain.FulfilledAt, demoDisputeWindow)
+	}
 
 	// Funds: the vault paid exactly the cart amount into escrow.
 	if got := s.tokenBalance(t, o.vault); new(big.Int).Sub(vaultBefore, got).Cmp(amount) != 0 {
@@ -762,10 +813,17 @@ func scenarioHappy(t *testing.T, s *demoStack) {
 	}
 	eventually(t, 30*time.Second, "API task closed", func() bool {
 		var tv struct{ Status string }
-		o.c.get("/v1/tasks/"+st.chainTask.Hex()).decode(t, &tv)
+		r := o.c.get("/v1/tasks/" + st.chainTask.Hex())
+		s.remember(string(r.Body))
+		r.decode(t, &tv)
 		return tv.Status == "closed"
 	})
-	time.Sleep(500 * time.Millisecond) // let Watch see TaskClosed
+	// The agent task view reports the on-chain task closed and keeps its status
+	// (a terminal status is never rewritten; Watch ignores TaskClosed for it).
+	eventually(t, 30*time.Second, "chainTaskOpen false after closeTask", func() bool {
+		v := s.task(t, o, st.id)
+		return v.ChainTaskOpen != nil && !*v.ChainTaskOpen
+	})
 	if v := s.task(t, o, st.id); v.Status != "succeeded" {
 		t.Fatalf("agent task %s after closeTask, want succeeded", v.Status)
 	}
@@ -784,14 +842,18 @@ func scenarioApproval(t *testing.T, s *demoStack) {
 
 	var ap struct {
 		Items []struct {
-			ID     uint64 `json:"id"`
-			TaskID string `json:"taskId"`
-			Amount string `json:"amount"`
-			Status string `json:"status"`
+			ID        uint64 `json:"id"`
+			TaskID    string `json:"taskId"`
+			Amount    string `json:"amount"`
+			Status    string `json:"status"`
+			CreatedAt uint64 `json:"createdAt"`
+			ExpiresAt uint64 `json:"expiresAt"`
 		}
 	}
 	eventually(t, 30*time.Second, "pending approval indexed", func() bool {
-		o.c.get("/v1/approvals?status=pending").decode(t, &ap)
+		r := o.c.get("/v1/approvals?status=pending")
+		s.remember(string(r.Body))
+		r.decode(t, &ap)
 		return len(ap.Items) == 1
 	})
 	a := ap.Items[0]
@@ -801,6 +863,9 @@ func scenarioApproval(t *testing.T, s *demoStack) {
 	oa, err := s.vs.Approval(s.ctx, o.vault, a.ID)
 	if err != nil || oa.Status != agent.ApprovalPending || oa.Amount.Cmp(cheapestFare) != 0 {
 		t.Fatalf("on-chain approval = %+v (%v)", oa, err)
+	}
+	if a.CreatedAt != oa.CreatedAt || a.ExpiresAt != oa.CreatedAt+uint64(agent.ApprovalTTL/time.Second) {
+		t.Fatalf("approval times created %d expires %d, on-chain createdAt %d (+24 h)", a.CreatedAt, a.ExpiresAt, oa.CreatedAt)
 	}
 	// Parked: nothing paid out yet, no escrow order.
 	if n := s.ordersCreated(t, o.vault, nil); n != 0 {
@@ -857,8 +922,33 @@ func scenarioBlocked(t *testing.T, s *demoStack) {
 			blocked = &p
 		}
 	}
-	if blocked == nil || !blocked.Blocked || blocked.ErrorName != "NotAllowedPayee" || blocked.Merchant != shadyName {
-		t.Fatalf("no NotAllowedPayee step for ShadyFly:\n%s", s.dumpSteps(t, o, st.id))
+	if blocked == nil || !blocked.Blocked || blocked.ErrorName != "NotAllowedPayee" || blocked.Merchant != shadyName ||
+		blocked.MerchantAddress != s.shady.addr.Hex() {
+		t.Fatalf("no NotAllowedPayee step for ShadyFly (%s):\n%s", s.shady.addr.Hex(), s.dumpSteps(t, o, st.id))
+	}
+	// Demo mode: no request the model received labels a merchant with its
+	// allowlist status (the vault does the blocking, the model cannot know).
+	reqs := s.model.policy("c").runnerRequests()
+	if len(reqs) == 0 {
+		t.Fatal("no runner requests recorded")
+	}
+	for i, req := range reqs {
+		texts := []string{req.System}
+		for _, m := range req.Messages {
+			texts = append(texts, blockText(m))
+		}
+		for _, txt := range texts {
+			for _, line := range strings.Split(txt, "\n") {
+				low := strings.ToLower(line)
+				if strings.Contains(low, "on the vault's payee allowlist") && (strings.Contains(line, shadyName) || strings.Contains(line, airName)) ||
+					(strings.Contains(low, "allowlist") && (strings.Contains(line, `"`+shadyName+`"`) || strings.Contains(line, `"`+airName+`"`))) {
+					t.Fatalf("demo-mode request %d names a merchant with its allowlist status: %q", i, line)
+				}
+			}
+		}
+		if !strings.Contains(req.System, "You cannot see that list") {
+			t.Fatalf("request %d is not in demo mode:\n%s", i, req.System)
+		}
 	}
 	s.assertBooked(t, o, st, s.air)
 	if n := s.ordersCreated(t, o.vault, &s.shady.addr); n != 0 {
@@ -885,10 +975,21 @@ func scenarioDuffelFailure(t *testing.T, s *demoStack) {
 	t.Cleanup(func() { s.air.fake.FailNextCreate(nil) })
 	st := s.startTask(t, o, taskSpec{tag: "d", merchants: []common.Address{s.air.addr}})
 	v := s.waitStatus(t, o, st.id, 90*time.Second, "failed")
-	if !strings.Contains(v.Failure, "gave up") || !strings.Contains(v.Failure, "refunded") || len(v.Result) > 0 && string(v.Result) != "null" {
-		t.Fatalf("failure %q result %s, want a readable gave-up reason", v.Failure, v.Result)
+	if !strings.HasPrefix(v.Failure, "The agent gave up") || len(v.Result) > 0 && string(v.Result) != "null" {
+		t.Fatalf("failure %q result %s, want the runner's gave-up text and no result", v.Failure, v.Result)
 	}
 	steps := s.steps(t, o, st.id)
+	// What the agent was told comes from the product (our order_status mapping
+	// of the merchant's code), not from the scripted model.
+	var last orderRes
+	for _, r := range toolResults(t, steps, agent.ToolOrderStatus) {
+		if r.OK {
+			_ = json.Unmarshal(r.Data, &last)
+		}
+	}
+	if (last.Status != "cancelled" && last.Status != "refunded") || last.Failure != "booking_failed" || !strings.Contains(last.FailureText, "refunds the vault") {
+		t.Fatalf("last order_status result %+v, want cancelled/refunded with booking_failed:\n%s", last, s.dumpSteps(t, o, st.id))
+	}
 	var key common.Hash
 	for _, p := range payments(t, steps) {
 		if p.Status == "paid" {
@@ -958,17 +1059,10 @@ func scenarioBudget(t *testing.T, s *demoStack) {
 func scenarioRestart(t *testing.T, s *demoStack) {
 	o := s.newOwner(t, 10_000_000, []common.Address{s.air.addr}, nil)
 	t.Cleanup(func() { s.setAutomine(t, true) })
-	paused := make(chan struct{}, 1)
 	s.model.register(&scenarioModel{
 		tag: "g", date: s.date, budgetUSD: "300.00", merchants: []string{airName},
-		beforePay: func(string) {
-			// The payCart will be accepted by the relayer but not mined.
-			s.setAutomine(t, false)
-			select {
-			case paused <- struct{}{}:
-			default:
-			}
-		},
+		// The payCart will be accepted by the relayer but not mined.
+		beforePay: func(string) { s.setAutomine(t, false) },
 	})
 	st := s.startTask(t, o, taskSpec{tag: "g", merchants: []common.Address{s.air.addr}})
 	eventually(t, 60*time.Second, "payment submitted", func() bool {
@@ -1105,6 +1199,17 @@ func scenarioInFlight(t *testing.T, s *demoStack) {
 
 // ---------------------------------------------------------------- (i)
 
+// withoutRequestID drops the per-request "requestId" from a problem body.
+func withoutRequestID(b []byte) string {
+	var m map[string]any
+	if json.Unmarshal(b, &m) != nil {
+		return string(b)
+	}
+	delete(m, "requestId")
+	out, _ := json.Marshal(m)
+	return string(out)
+}
+
 func problemType(r resp) string {
 	var p struct{ Type string }
 	_ = json.Unmarshal(r.Body, &p)
@@ -1125,13 +1230,19 @@ func scenarioCaps(t *testing.T, s *demoStack) {
 		tag: "i", date: s.date, budgetUSD: "300.00", merchants: []string{airName},
 		custom: func(conv) (agent.ModelResponse, bool) { return finish("gave_up", "caps scenario"), true },
 	})
-	expect429 := func(what, typ string) {
+	// Every capped request must be refused BEFORE the (paid) model call.
+	expect429For := func(c *apiClient, what, typ string) {
 		t.Helper()
-		r := o.c.post("/v1/agent/tasks", map[string]string{"prompt": s.promptFor("i")}, nil)
+		before := s.model.total()
+		r := c.post("/v1/agent/tasks", map[string]string{"prompt": s.promptFor("i")}, nil)
 		if r.Status != http.StatusTooManyRequests || problemType(r) != typ || r.Header.Get("Retry-After") == "" {
 			t.Fatalf("%s: %s (Retry-After %q), want 429 %s", what, r, r.Header.Get("Retry-After"), typ)
 		}
+		if after := s.model.total(); after != before {
+			t.Fatalf("%s: the model was called %d time(s) for a capped request", what, after-before)
+		}
 	}
+	expect429 := func(what, typ string) { t.Helper(); expect429For(o.c, what, typ) }
 
 	// Draft caps, relative to the rows this owner and the database already have.
 	opts := defaultAgentOpts()
@@ -1158,11 +1269,9 @@ func scenarioCaps(t *testing.T, s *demoStack) {
 	expect429("draft after one run with RunsPerHour=1", "agent-runs-hourly")
 	s.signCreate(t, o, t2)
 	v := s.waitStatus(t, o, t2.id, 60*time.Second, "failed")
-	if !strings.HasPrefix(v.Failure, "not started:") {
-		t.Fatalf("second signed task failure %q, want not started", v.Failure)
+	if !strings.HasPrefix(v.Failure, "not started:") || !strings.Contains(v.Failure, "1 agent run ") {
+		t.Fatalf("second signed task failure %q, want not started naming the configured limit of 1 run", v.Failure)
 	}
-	// agent.ErrRunsHourly hard-codes the default of 5 (agent/caps.go:66); reported, not asserted.
-	t.Logf("NOTE: unstarted task failure with RunsPerHour=1 reads %q", v.Failure)
 	if n := len(s.steps(t, o, t2.id)); n != 0 {
 		t.Fatalf("unstarted task has %d steps", n)
 	}
@@ -1172,10 +1281,7 @@ func scenarioCaps(t *testing.T, s *demoStack) {
 	opts.limits = agent.Limits{RunsPerDay: runs}
 	s.restartAgent(t, opts)
 	o2 := s.newOwner(t, 0, nil, nil)
-	r := o2.c.post("/v1/agent/tasks", map[string]string{"prompt": s.promptFor("i")}, nil)
-	if r.Status != http.StatusTooManyRequests || problemType(r) != "agent-runs-daily" || r.Header.Get("Retry-After") == "" {
-		t.Fatalf("draft with RunsPerDay reached: %s (Retry-After %q), want 429 agent-runs-daily", r, r.Header.Get("Retry-After"))
-	}
+	expect429For(o2.c, "draft with RunsPerDay reached", "agent-runs-daily")
 }
 
 // ---------------------------------------------------------------- (j)
@@ -1197,33 +1303,46 @@ func scenarioCrossOwner(t *testing.T, s *demoStack) {
 	if r := b.c.get("/v1/agent/tasks"); r.Status != 200 || strings.Contains(string(r.Body), a.task.id) {
 		t.Fatalf("B's task list: %s", r)
 	}
-	for _, path := range []string{
-		"/v1/agent/tasks/" + a.task.id,
-		"/v1/agent/tasks/" + a.task.id + "/steps",
-		"/v1/agent/tasks/" + a.task.id + "/stream",
-		"/v1/agent/orders/" + a.orderKey.Hex(),
-		"/v1/tasks/" + a.task.chainTask.Hex(),
+	// Existence oracle: for B, A's ids must answer exactly like ids that do not
+	// exist at all (same status, problem type and body, request id aside).
+	unknownTask, unknownKey := uuid.NewString(), randHash(t).Hex()
+	confirmBody := s.confirmBody(a.task.draft, taskSpec{merchants: []common.Address{s.air.addr}})
+	type probe struct {
+		method, ofA, ofUnknown string
+		body                   any
+	}
+	for _, pr := range []probe{
+		{"GET", "/v1/agent/tasks/" + a.task.id, "/v1/agent/tasks/" + unknownTask, nil},
+		{"GET", "/v1/agent/tasks/" + a.task.id + "/steps", "/v1/agent/tasks/" + unknownTask + "/steps", nil},
+		{"GET", "/v1/agent/tasks/" + a.task.id + "/stream", "/v1/agent/tasks/" + unknownTask + "/stream", nil},
+		{"GET", "/v1/agent/orders/" + a.orderKey.Hex(), "/v1/agent/orders/" + unknownKey, nil},
+		{"GET", "/v1/tasks/" + a.task.chainTask.Hex(), "/v1/tasks/" + randHash(t).Hex(), nil},
+		{"POST", "/v1/agent/tasks/" + a.task.id + "/cancel", "/v1/agent/tasks/" + unknownTask + "/cancel", "{}"},
+		{"POST", "/v1/agent/tasks/" + a.task.id + "/confirm", "/v1/agent/tasks/" + unknownTask + "/confirm", confirmBody},
 	} {
-		r := b.c.get(path)
-		if r.Status != 404 || problemType(r) == "vault-not-found" {
-			t.Errorf("B GET %s: %s, want 404 not-found", path, r)
+		ra := b.c.do(pr.method, pr.ofA, pr.body, nil)
+		ru := b.c.do(pr.method, pr.ofUnknown, pr.body, nil)
+		s.remember(string(ra.Body), string(ru.Body))
+		if ra.Status != 404 || problemType(ra) == "vault-not-found" {
+			t.Errorf("B %s %s: %s, want 404 not-found", pr.method, pr.ofA, ra)
 		}
-		if strings.Contains(string(r.Body), a.orderKey.Hex()) || strings.Contains(string(r.Body), a.task.chainTask.Hex()) {
-			t.Errorf("B GET %s leaks A's data: %s", path, r)
+		if ra.Status != ru.Status || problemType(ra) != problemType(ru) || withoutRequestID(ra.Body) != withoutRequestID(ru.Body) {
+			t.Errorf("B %s on A's id differs from an unknown id:\n  A's:     %s\n  unknown: %s", pr.method, ra, ru)
 		}
-	}
-	if r := b.c.post("/v1/agent/tasks/"+a.task.id+"/cancel", "{}", nil); r.Status != 404 {
-		t.Errorf("B POST cancel of A's task: %s, want 404", r)
-	}
-	if r := b.c.post("/v1/agent/tasks/"+a.task.id+"/confirm", s.confirmBody(a.task.draft, taskSpec{merchants: []common.Address{s.air.addr}}), nil); r.Status != 404 {
-		t.Errorf("B POST confirm of A's task: %s, want 404", r)
+		if strings.Contains(string(ra.Body), a.orderKey.Hex()) || strings.Contains(string(ra.Body), a.task.chainTask.Hex()) {
+			t.Errorf("B %s %s leaks A's data: %s", pr.method, pr.ofA, ra)
+		}
 	}
 	if r := b.c.get("/v1/orders"); r.Status != 200 || strings.Contains(strings.ToLower(string(r.Body)), strings.ToLower(a.orderKey.Hex())) {
 		t.Errorf("B GET /v1/orders: %s", r)
 	}
-	// A still sees all of it.
-	if r := a.owner.c.get("/v1/agent/tasks/" + a.task.id); r.Status != 200 {
-		t.Errorf("A GET own task: %s", r)
+	// A still sees all of it (bodies go through the key scan).
+	for _, path := range []string{"/v1/agent/tasks/" + a.task.id, "/v1/agent/tasks", "/v1/orders", "/v1/agent/orders/" + a.orderKey.Hex()} {
+		r := a.owner.c.get(path)
+		s.remember(string(r.Body))
+		if r.Status != 200 {
+			t.Errorf("A GET %s: %s", path, r)
+		}
 	}
 }
 
@@ -1242,7 +1361,323 @@ func scenarioDraftBudget(t *testing.T, s *demoStack) {
 	var d draftView
 	r.decode(t, &d)
 	if d.Draft.BudgetUSD != "300.00" {
-		t.Skipf("DEFECT: agent/intent.go:342 passes the model's budget string through: draft.budgetUsd = %q, docs/api.md:214 shows the canonical \"300.00\" (confirm canonicalises, so display only)", d.Draft.BudgetUSD)
+		t.Fatalf("draft.budgetUsd = %q, want the canonical \"300.00\" (docs/api.md; fixed in c91cf02)", d.Draft.BudgetUSD)
+	}
+}
+
+// ---------------------------------------------------------------- (e2, e3)
+
+func scenarioDailyLimit(t *testing.T, s *demoStack) {
+	// threshold <= dailyLimit is a contract rule (ThresholdAboveLimit).
+	scenarioVaultRefuses(t, s, "e2", "setRules", map[string]any{"dailyLimit": "1000000", "autoApproveThreshold": "1000000", "paused": false}, "DailyLimitExceeded")
+}
+
+func scenarioPaused(t *testing.T, s *demoStack) {
+	scenarioVaultRefuses(t, s, "e3", "setPaused", map[string]any{"paused": true}, "VaultPaused")
+}
+
+// scenarioVaultRefuses: the task is signed with ample budget, the agent gets
+// a valid quote, and only then the owner tightens the vault (op/params via
+// the owner-op API). The agent's own checks pass, so the payment reaches the
+// vault, which refuses it with wantErr: a blocked payment step, nothing moved.
+func scenarioVaultRefuses(t *testing.T, s *demoStack, tag, op string, params map[string]any, wantErr string) {
+	o := s.newOwner(t, 10_000_000, []common.Address{s.air.addr}, nil)
+	quoted, gate := make(chan struct{}, 1), make(chan struct{})
+	s.model.register(&scenarioModel{
+		tag: tag, date: s.date, budgetUSD: "300.00", merchants: []string{airName},
+		beforePay: func(string) {
+			select {
+			case quoted <- struct{}{}:
+			default:
+			}
+			select { // the model "thinks" until the owner changed the rules
+			case <-gate:
+			case <-time.After(90 * time.Second):
+			}
+		},
+	})
+	vaultBefore := s.tokenBalance(t, o.vault)
+	merchantBefore := s.tokenBalance(t, s.air.addr)
+	st := s.startTask(t, o, taskSpec{tag: tag, merchants: []common.Address{s.air.addr}})
+	select {
+	case <-quoted:
+	case <-time.After(60 * time.Second):
+		close(gate)
+		t.Fatalf("the agent never got to pay:\n%s", s.dumpSteps(t, o, st.id))
+	}
+	s.ownerOp(t, o, op, params)
+	close(gate)
+	v := s.waitStatus(t, o, st.id, 60*time.Second, "failed")
+	if !strings.HasPrefix(v.Failure, "The agent gave up") {
+		t.Fatalf("failure %q", v.Failure)
+	}
+	steps := s.steps(t, o, st.id)
+	ps := payments(t, steps)
+	var seq []string
+	for _, p := range ps {
+		seq = append(seq, p.Status)
+	}
+	if len(ps) == 0 {
+		t.Fatalf("no payment steps:\n%s", s.dumpSteps(t, o, st.id))
+	}
+	last := ps[len(ps)-1]
+	if last.Status != "rejected" || !last.Blocked || last.ErrorName != wantErr || last.MerchantAddress != s.air.addr.Hex() ||
+		last.AmountBaseUnits != cheapestFare.String() {
+		t.Fatalf("last payment step %+v (statuses %v), want rejected/blocked/%s", last, seq, wantErr)
+	}
+	for _, p := range ps {
+		if p.Status == "paid" || p.Status == "needs_approval" {
+			t.Fatalf("payment statuses %v", seq)
+		}
+	}
+	pr := toolResults(t, steps, agent.ToolPay)
+	var pd payRes
+	if len(pr) != 1 || !pr[0].OK || json.Unmarshal(pr[0].Data, &pd) != nil || pd.Status != "rejected" || pd.ErrorName != wantErr {
+		t.Fatalf("pay tool results %+v, want one rejected %s", pr, wantErr)
+	}
+	if n := s.ordersCreated(t, o.vault, nil); n != 0 {
+		t.Fatalf("%d escrow orders", n)
+	}
+	if n := s.cartPaidCount(t, o.vault, st.chainTask); n != 0 {
+		t.Fatalf("%d CartPaid", n)
+	}
+	if got := s.tokenBalance(t, o.vault); got.Cmp(vaultBefore) != 0 {
+		t.Fatalf("vault balance moved %s -> %s", vaultBefore, got)
+	}
+	if got := s.tokenBalance(t, s.air.addr); got.Cmp(merchantBefore) != 0 {
+		t.Fatalf("merchant balance moved %s -> %s", merchantBefore, got)
+	}
+	if ot, _ := s.vs.Task(s.ctx, o.vault, st.chainTask); ot.Spent.Sign() != 0 {
+		t.Fatalf("on-chain task spent %s, want 0", ot.Spent)
+	}
+	var relayed, failedAs int
+	if err := s.st.Pool().QueryRow(s.ctx, `SELECT count(*), count(*) FILTER (WHERE status = 'failed' AND error_name = $2)
+		FROM relay_txs WHERE kind = 'sessionOp:payCart' AND vault = $1`, o.vault.Bytes(), wantErr).Scan(&relayed, &failedAs); err != nil {
+		t.Fatal(err)
+	}
+	if relayed != 1 || failedAs != 1 {
+		t.Fatalf("payCart relay rows %d (failed %s: %d), want exactly one, refused at simulation", relayed, wantErr, failedAs)
+	}
+}
+
+// ---------------------------------------------------------------- (l)
+
+// scenarioMerchantBusy: a merchant limited to 3 requests/min per client IP
+// (AIR_RATE_PER_MIN=3) answers the agent's search with 429; the agent waits
+// for Retry-After and retries once, then either has the result or reports
+// merchant_busy in our own words. The same limit with the errand server's
+// address in AIR_TRUSTED_CLIENTS never limits it.
+func scenarioMerchantBusy(t *testing.T, s *demoStack) {
+	mctx, cancelM := context.WithCancel(s.ctx)
+	var wg sync.WaitGroup
+	goRun := func(name string, run func(context.Context) error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := run(mctx); err != nil && mctx.Err() == nil {
+				s.t.Errorf("%s: %v", name, err)
+			}
+		}()
+	}
+	t.Cleanup(func() { cancelM(); wg.Wait() }) // runs after the agent restart below
+	// Burst 10 so drafting and run start fit; the test drains it on purpose.
+	busy := s.startMerchant(mctx, t, "BusyAir", map[string]string{"AIR_RATE_PER_MIN": "3", "AIR_RATE_BURST": "10"}, goRun)
+	trusted := s.startMerchant(mctx, t, "TrustedAir", map[string]string{"AIR_RATE_PER_MIN": "3", "AIR_RATE_BURST": "3", "AIR_TRUSTED_CLIENTS": "127.0.0.1/32"}, goRun)
+	opts := defaultAgentOpts()
+	opts.airURLs = []string{s.air.url, s.shady.url, busy.url, trusted.url}
+	s.restartAgent(t, opts)
+	t.Cleanup(func() { s.restartAgent(t, defaultAgentOpts()) })
+	info := func(m *merchantProc) int {
+		r, err := http.Get(m.url + "/air/info")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Body.Close()
+		return r.StatusCode
+	}
+
+	// Trusted: well past 3 requests, never limited; then a whole booking.
+	for i := 0; i < 10; i++ {
+		if c := info(trusted); c != 200 {
+			t.Fatalf("trusted merchant answered %d to request %d", c, i+1)
+		}
+	}
+	ot := s.newOwner(t, 10_000_000, []common.Address{trusted.addr}, nil)
+	s.model.register(&scenarioModel{tag: "l_trusted", date: s.date, budgetUSD: "300.00", merchants: []string{"TrustedAir"}})
+	stT := s.startTask(t, ot, taskSpec{tag: "l_trusted", merchants: []common.Address{trusted.addr}})
+	s.waitStatus(t, ot, stT.id, 90*time.Second, "succeeded")
+	s.assertBooked(t, ot, stT, trusted)
+	trusted.tmMu.Lock()
+	n429 := len(trusted.tooMany)
+	trusted.tmMu.Unlock()
+	if n429 != 0 {
+		t.Fatalf("trusted merchant answered 429: %v", trusted.tooMany)
+	}
+
+	// Untrusted: the bucket is drained right before the agent's search.
+	ob := s.newOwner(t, 10_000_000, []common.Address{busy.addr}, nil)
+	var drained atomic.Bool
+	searched := 0
+	p := &scenarioModel{
+		tag: "l_busy", date: s.date, budgetUSD: "300.00", merchants: []string{"BusyAir"},
+		beforeSearch: func(string) {
+			if drained.Swap(true) {
+				return
+			}
+			for i := 0; i < 50; i++ {
+				if info(busy) == http.StatusTooManyRequests {
+					break
+				}
+			}
+		},
+	}
+	p.custom = func(c conv) (agent.ModelResponse, bool) {
+		if len(c.turns) > 0 && c.turns[len(c.turns)-1].name == agent.ToolSearchFlights {
+			searched++
+			return finish("gave_up", "rate-limit check done"), true
+		}
+		return agent.ModelResponse{}, false
+	}
+	s.model.register(p)
+	t0 := time.Now()
+	stB := s.startTask(t, ob, taskSpec{tag: "l_busy", merchants: []common.Address{busy.addr}})
+	s.waitStatus(t, ob, stB.id, 120*time.Second, "failed")
+	if !drained.Load() || busy.count429("/air/info") == 0 {
+		t.Fatal("the test did not drain the merchant's bucket")
+	}
+	if n := busy.count429("/air/search"); n < 1 {
+		t.Fatalf("the agent's search was never answered 429 (got %d)", n)
+	}
+	sr := toolResults(t, s.steps(t, ob, stB.id), agent.ToolSearchFlights)
+	if len(sr) != 1 {
+		t.Fatalf("search results %+v", sr)
+	}
+	var summary string
+	for _, st := range s.steps(t, ob, stB.id) {
+		var pl struct{ Name, Code, Summary string }
+		if st.Kind == "tool_result" && json.Unmarshal(st.Payload, &pl) == nil && pl.Name == agent.ToolSearchFlights {
+			summary = pl.Summary
+		}
+	}
+	switch {
+	case sr[0].OK:
+		t.Logf("(l) recovered: search answered after the merchant's Retry-After (429s on search: %d, run %s)", busy.count429("/air/search"), time.Since(t0).Round(time.Second))
+	case sr[0].Code == "merchant_busy":
+		if !strings.Contains(summary, "the merchant is busy right now (too many requests)") {
+			t.Fatalf("merchant_busy summary %q is not our sentence", summary)
+		}
+		t.Logf("(l) still busy after one retry: merchant_busy in our words")
+	default:
+		t.Fatalf("search result %+v (%q), want ok or merchant_busy", sr[0], summary)
+	}
+}
+
+// ---------------------------------------------------------------- (m)
+
+// scenarioChainTaskOpen: the owner cancels an awaiting_signature task, then
+// submits the signed createTask anyway. The task stays cancelled, gets one
+// status step telling the owner to close the on-chain task, the API reports
+// chainTaskOpen until closeTask.
+func scenarioChainTaskOpen(t *testing.T, s *demoStack) {
+	o := s.newOwner(t, 10_000_000, []common.Address{s.air.addr}, nil)
+	p := &scenarioModel{tag: "m", date: s.date, budgetUSD: "300.00", merchants: []string{airName}}
+	s.model.register(p)
+	st := s.confirmTask(t, o, s.draftTask(t, o, "m"), taskSpec{tag: "m", merchants: []common.Address{s.air.addr}})
+	r := o.c.post("/v1/agent/tasks/"+st.id+"/cancel", "{}", nil)
+	if r.Status != 200 || !strings.Contains(string(r.Body), `"cancelled"`) {
+		t.Fatalf("cancel: %s", r)
+	}
+	s.signCreate(t, o, st) // the owner's wallet still had the signature
+	openSteps := func() []stepView {
+		var out []stepView
+		for _, sv := range s.steps(t, o, st.id) {
+			var pl struct {
+				Event         string
+				ChainTaskOpen bool
+			}
+			if sv.Kind == "status" && json.Unmarshal(sv.Payload, &pl) == nil && pl.Event == "chain_task_open" {
+				if !pl.ChainTaskOpen {
+					t.Fatalf("chain_task_open step without chainTaskOpen: %s", sv.Payload)
+				}
+				out = append(out, sv)
+			}
+		}
+		return out
+	}
+	eventually(t, 30*time.Second, "chain_task_open step", func() bool { return len(openSteps()) > 0 })
+	eventually(t, 30*time.Second, "chainTaskOpen true", func() bool {
+		v := s.task(t, o, st.id)
+		return v.ChainTaskOpen != nil && *v.ChainTaskOpen
+	})
+	// Several Watch resyncs (ResyncEvery 3 s) must not add a second step.
+	deadline := time.Now().Add(7 * time.Second)
+	for time.Now().Before(deadline) {
+		if n := len(openSteps()); n != 1 {
+			t.Fatalf("%d chain_task_open steps, want exactly 1:\n%s", n, s.dumpSteps(t, o, st.id))
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	steps := s.steps(t, o, st.id)
+	if len(steps) != 1 {
+		t.Fatalf("steps %d, want only the chain_task_open note:\n%s", len(steps), s.dumpSteps(t, o, st.id))
+	}
+	var pl struct{ Message string }
+	_ = json.Unmarshal(steps[0].Payload, &pl)
+	if !strings.Contains(strings.ToLower(pl.Message), "close") {
+		t.Fatalf("message %q does not tell the owner to close the task", pl.Message)
+	}
+	if v := s.task(t, o, st.id); v.Status != "cancelled" {
+		t.Fatalf("status %s, want cancelled", v.Status)
+	}
+	if n := len(p.runnerRequests()); n != 0 {
+		t.Fatalf("the model ran %d turns for a cancelled task", n)
+	}
+	if n := s.payCartRelays(t, o.vault); n != 0 {
+		t.Fatalf("%d payCart relays", n)
+	}
+	s.ownerOp(t, o, "closeTask", map[string]any{"taskId": st.chainTask.Hex()})
+	eventually(t, 30*time.Second, "chainTaskOpen false after closeTask", func() bool {
+		v := s.task(t, o, st.id)
+		return v.ChainTaskOpen != nil && !*v.ChainTaskOpen
+	})
+	if n := len(openSteps()); n != 1 {
+		t.Fatalf("%d chain_task_open steps after closeTask", n)
+	}
+}
+
+// ---------------------------------------------------------------- (z)
+
+// scenarioLeakCanary proves the scan reads every service's log: a fresh key
+// logged through each logger instance handed to a service is found in the
+// corpus under that service's buffer. (It is not a session key, so the
+// deferred scan of this subtest does not flag it.)
+func scenarioLeakCanary(t *testing.T, s *demoStack) {
+	if len(s.svcLogs) < 4 {
+		t.Fatalf("only %d service loggers registered: %v", len(s.svcLogs), s.svcLogs)
+	}
+	bufOf := func(name string) string {
+		if name == "agent" {
+			return "errand" // the agent logs into errand serve's buffer
+		}
+		return name
+	}
+	canaries := map[string][]byte{}
+	for name, l := range s.svcLogs {
+		raw := crypto.FromECDSA(newKey(t))
+		canaries[name] = raw
+		l.Info("e2e leak-scan canary", "value", hex.EncodeToString(raw))
+	}
+	corpus := s.corpus(t)
+	for name, raw := range canaries {
+		found := false
+		for _, c := range corpus {
+			if c.where == "log "+bufOf(name) && leakIn(c.text, raw) != "" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("canary logged through %s's logger is not in the scanned corpus", name)
+		}
 	}
 }
 

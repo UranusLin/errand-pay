@@ -32,6 +32,14 @@ var (
 type routerModel struct {
 	mu       sync.Mutex
 	policies map[string]*scenarioModel
+	calls    int // every Complete, routed or not
+}
+
+// total is the number of model calls so far (all scenarios).
+func (m *routerModel) total() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.calls
 }
 
 func newRouterModel() *routerModel { return &routerModel{policies: map[string]*scenarioModel{}} }
@@ -42,8 +50,17 @@ func (m *routerModel) register(p *scenarioModel) {
 	m.policies[p.tag] = p
 }
 
+func (m *routerModel) policy(tag string) *scenarioModel {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.policies[tag]
+}
+
 // Complete implements agent.Model.
 func (m *routerModel) Complete(_ context.Context, req agent.ModelRequest) (agent.ModelResponse, error) {
+	m.mu.Lock()
+	m.calls++
+	m.mu.Unlock()
 	drafting := req.ForceTool == agent.ToolProposeFlight
 	hay := req.System
 	if drafting && len(req.Messages) > 0 {
@@ -61,6 +78,9 @@ func (m *routerModel) Complete(_ context.Context, req agent.ModelRequest) (agent
 	}
 	p.mu.Lock()
 	p.calls++
+	if !drafting {
+		p.reqs = append(p.reqs, req)
+	}
 	p.mu.Unlock()
 	if drafting {
 		return p.draft(), nil
@@ -138,8 +158,26 @@ type scenarioModel struct {
 	// custom, when it returns ok, replaces the default decision.
 	custom func(c conv) (agent.ModelResponse, bool)
 
+	// beforeSearch runs just before the model asks for search_flights.
+	beforeSearch func(merchant string)
+
 	mu    sync.Mutex
 	calls int
+	reqs  []agent.ModelRequest // runner requests received
+}
+
+// runnerRequests returns the runner requests this policy answered.
+func (p *scenarioModel) runnerRequests() []agent.ModelRequest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]agent.ModelRequest(nil), p.reqs...)
+}
+
+func (p *scenarioModel) search(merchant string) agent.ModelResponse {
+	if p.beforeSearch != nil {
+		p.beforeSearch(merchant)
+	}
+	return call(agent.ToolSearchFlights, map[string]any{"merchant": merchant})
 }
 
 func (p *scenarioModel) draft() agent.ModelResponse {
@@ -243,7 +281,7 @@ func (p *scenarioModel) next(c conv) agent.ModelResponse {
 				return call(agent.ToolPay, map[string]string{"quoteId": m[1]})
 			}
 		}
-		return call(agent.ToolSearchFlights, map[string]any{"merchant": p.merchants[0]})
+		return p.search(p.merchants[0])
 	}
 	last := c.turns[len(c.turns)-1]
 	switch last.name {
@@ -252,7 +290,7 @@ func (p *scenarioModel) next(c conv) agent.ModelResponse {
 		if !last.data(&r) || len(r.Offers) == 0 {
 			cur, _ := last.input["merchant"].(string)
 			if m, ok := p.nextMerchant(cur); ok {
-				return call(agent.ToolSearchFlights, map[string]any{"merchant": m})
+				return p.search(m)
 			}
 			return finish("gave_up", "No merchant had a matching flight.")
 		}
@@ -285,7 +323,7 @@ func (p *scenarioModel) next(c conv) agent.ModelResponse {
 				}
 			}
 			if m, ok := p.nextMerchant(lastMerchant); ok {
-				return call(agent.ToolSearchFlights, map[string]any{"merchant": m})
+				return p.search(m)
 			}
 			return finish("gave_up", "The vault blocked the payment ("+r.ErrorName+").")
 		default:

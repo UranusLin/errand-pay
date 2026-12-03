@@ -108,10 +108,13 @@ API: `GET /air/info`, `POST /air/search`, `POST /air/quote`, `GET /air/orders/{o
 ```sh
 task db:up
 task go:e2e                 # go test -tags e2e -count=1 -timeout 10m ./e2e/...
-E2E_FORK_BLOCK=<n> task go:e2e   # optional: fork at a fixed block
+E2E_FORK_BLOCK=<n> task go:e2e   # optional: fork at a fixed block (TestE2E and TestMainDemo)
+task go:e2e:require              # E2E_REQUIRE=1: an unreachable RPC, missing anvil or Postgres FAILS instead of skipping
 ```
 
-`TestMainDemo` (`e2e/maindemo_*_test.go`, part of `task go:e2e`) runs the whole main demo on the same kind of fork: the real `errand serve` graph (relayer, indexer, API, agent service with Resume/Watch) and two real merchant services (Aevum Air and ShadyFly, `AIR_FAKE_DUFFEL=1`), with a scripted model instead of the Anthropic API. Each scenario drives the public API like the dashboard does (SIWE, draft, confirm, sign the createTask typed data, relay) and checks the chain and the API against each other. The scenarios are happy path and release, approval, blocked merchant, Duffel failure and refund, budget below fare, restart mid-payment, second pay while in flight, draft and run caps, and cross-owner isolation. After every scenario it scans for leaked session keys. One scenario: `go test -tags e2e -count=1 -run 'TestMainDemo/^g_' -v ./e2e/`. The live checklist is `docs/demo-runbook.md`.
+Without `E2E_REQUIRE=1` a missing prerequisite skips the tests and `go test` still prints `ok`, so use `task go:e2e:require` (or check for `--- PASS` with `-v`) whenever a green run must mean the suite actually ran.
+
+`TestMainDemo` (`e2e/maindemo_*_test.go`, part of `task go:e2e`) runs the whole main demo on the same kind of fork: the real `errand serve` graph (relayer, indexer, API, agent service with Resume/Watch) and two real merchant services (Aevum Air and ShadyFly, `AIR_FAKE_DUFFEL=1`), with a scripted model instead of the Anthropic API. Each scenario drives the public API like the dashboard does (SIWE, draft, confirm, sign the createTask typed data, relay) and checks the chain and the API against each other. The scenarios are happy path and release, approval, blocked merchant (demo-mode prompt), Duffel failure and refund, the agent refusing an over-budget quote, the vault refusing a payment (daily limit, paused), restart mid-payment, second pay while in flight, draft and run caps, cross-owner isolation (an existence oracle), canonical draft budget, merchant rate limit and trusted clients, and an on-chain task created after cancel. The agent is built with `agent/wire.Build`, the same function `serve` uses. After every scenario it scans for leaked session keys. One scenario: `go test -tags e2e -count=1 -run 'TestMainDemo/^g_' -v ./e2e/`. The live checklist is `docs/demo-runbook.md`.
 
 ## Web dashboard
 

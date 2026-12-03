@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/UranusLin/errand-pay/api"
 	"github.com/UranusLin/errand-pay/core/chain"
@@ -159,6 +161,53 @@ func (f *fixture) openSSE(t *testing.T, c *apiClient, lastEventID string) *sseRe
 }
 
 // probeRPC does an eth_chainId + eth_blockNumber with a 5s timeout.
+// skipOrFail skips the test when a prerequisite is missing, or fails it when
+// E2E_REQUIRE=1 (CI / pre-demo gate: a missing fork must never read as green).
+func skipOrFail(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("E2E_REQUIRE") == "1" {
+		t.Fatalf("E2E_REQUIRE=1: "+format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
+// requireDeps, under E2E_REQUIRE=1, fails at once when anvil or Postgres is
+// missing (the helpers that start them would otherwise skip).
+func requireDeps(t *testing.T) {
+	t.Helper()
+	if os.Getenv("E2E_REQUIRE") != "1" {
+		return
+	}
+	if _, err := exec.LookPath("anvil"); err != nil {
+		t.Fatalf("E2E_REQUIRE=1: anvil not on PATH: %v", err)
+	}
+	dsn := os.Getenv("ERRAND_TEST_DATABASE_URL")
+	if dsn == "" {
+		dsn = "postgres://errand:errand@localhost:55432/errand?sslmode=disable" // storetest's default
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("E2E_REQUIRE=1: Postgres unreachable (task db:up): %v", err)
+	}
+	_ = conn.Close(ctx)
+}
+
+// forkBlock applies E2E_FORK_BLOCK (fork at a fixed block) to the probed head.
+func forkBlock(t *testing.T, head uint64) uint64 {
+	t.Helper()
+	v := os.Getenv("E2E_FORK_BLOCK")
+	if v == "" {
+		return head
+	}
+	n, err := strconv.ParseUint(v, 10, 64)
+	if err != nil || n == 0 || n > head {
+		t.Fatalf("E2E_FORK_BLOCK=%q must be a block number between 1 and the current head %d", v, head)
+	}
+	return n
+}
+
 func probeRPC(t *testing.T) uint64 {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -169,28 +218,29 @@ func probeRPC(t *testing.T) uint64 {
 		req.Header.Set("Content-Type", "application/json")
 		res, err := http.DefaultClient.Do(req)
 		if err != nil {
-			t.Skipf("e2e needs network access to %s (%s probe failed: %v)", forkRPC, method, err)
+			skipOrFail(t, "e2e needs network access to %s (%s probe failed: %v)", forkRPC, method, err)
 		}
 		defer func() { _ = res.Body.Close() }()
 		var out struct {
 			Result string `json:"result"`
 		}
 		if err := json.NewDecoder(res.Body).Decode(&out); err != nil || out.Result == "" {
-			t.Skipf("e2e needs a working %s (%s returned HTTP %d, err=%v)", forkRPC, method, res.StatusCode, err)
+			skipOrFail(t, "e2e needs a working %s (%s returned HTTP %d, err=%v)", forkRPC, method, res.StatusCode, err)
 		}
 		return out.Result
 	}
 	if id := call("eth_chainId"); id != "0xabe5" { // 44005
-		t.Skipf("%s reports chain id %s, want 0xabe5 (44005)", forkRPC, id)
+		skipOrFail(t, "%s reports chain id %s, want 0xabe5 (44005)", forkRPC, id)
 	}
 	head, err := hexutil.DecodeUint64(call("eth_blockNumber"))
 	if err != nil {
-		t.Skipf("%s eth_blockNumber unparsable: %v", forkRPC, err)
+		skipOrFail(t, "%s eth_blockNumber unparsable: %v", forkRPC, err)
 	}
 	return head
 }
 
 func TestE2E(t *testing.T) {
+	requireDeps(t)
 	head := probeRPC(t)
 	st := storetest.New(t) // skips with a clear message when Postgres (task db:up) is unreachable
 
@@ -200,13 +250,7 @@ func TestE2E(t *testing.T) {
 		opSig: map[string][]byte{}, passed: map[string]bool{},
 	}
 	t0 := time.Now()
-	if v := os.Getenv("E2E_FORK_BLOCK"); v != "" {
-		n, err := strconv.ParseUint(v, 10, 64)
-		if err != nil || n == 0 || n > head {
-			t.Fatalf("E2E_FORK_BLOCK=%q must be a block number between 1 and the current head %d", v, head)
-		}
-		head = n
-	}
+	head = forkBlock(t, head)
 	t.Logf("forking at block %d", head)
 	f.rpcURL = chaintest.StartAnvilFork(t, forkRPC, head)
 	t.Logf("anvil fork of %s at block %d ready in %s", forkRPC, head, time.Since(t0).Round(time.Millisecond))
