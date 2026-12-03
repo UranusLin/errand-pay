@@ -192,6 +192,9 @@ type agentTaskView struct {
 	// ChainTaskOpen (detail only): the indexed on-chain task exists and is
 	// open (not closed or revoked).
 	ChainTaskOpen *bool `json:"chainTaskOpen,omitempty"`
+	// ChainTaskNote (detail only): the task has the chain_task_open status
+	// step, i.e. it was created on chain after it ended here.
+	ChainTaskNote *bool `json:"chainTaskNote,omitempty"`
 }
 
 func rfc3339(t time.Time) string { return t.UTC().Format(time.RFC3339) }
@@ -437,7 +440,44 @@ func (s *Server) handleAgentTask(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	v.ChainTaskOpen = &open
+	note, err := s.hasChainTaskNote(r.Context(), t)
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	v.ChainTaskNote = &note
 	writeJSON(w, http.StatusOK, v)
+}
+
+// hasChainTaskNote reports whether the task has the chain_task_open status
+// step. The watcher writes it only on a task that ended without running, so
+// other tasks are not scanned.
+func (s *Server) hasChainTaskNote(ctx context.Context, t agent.Task) (bool, error) {
+	if t.RunStartedAt != nil || !t.Status.Terminal() {
+		return false, nil
+	}
+	after := 0
+	for {
+		steps, err := s.agent.ListSteps(ctx, t.ID, after, maxStepsLimit)
+		if err != nil {
+			return false, err
+		}
+		for _, st := range steps {
+			after = st.Seq
+			if st.Kind != agent.StepStatus {
+				continue
+			}
+			var p struct {
+				Event string `json:"event"`
+			}
+			if json.Unmarshal(st.Payload, &p) == nil && p.Event == agent.EventChainTaskOpen {
+				return true, nil
+			}
+		}
+		if len(steps) < maxStepsLimit {
+			return false, nil
+		}
+	}
 }
 
 // intParam reads an optional integer query parameter in [lo, hi].

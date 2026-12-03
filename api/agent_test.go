@@ -449,6 +449,43 @@ func TestAgentAPI_chainTaskOpen(t *testing.T) {
 	if _, ok := list.Items[0]["chainTaskOpen"]; ok {
 		t.Fatal("list items must not carry chainTaskOpen")
 	}
+	if _, ok := list.Items[0]["chainTaskNote"]; ok {
+		t.Fatal("list items must not carry chainTaskNote")
+	}
+}
+
+// Final wave C2: chainTaskNote is true only when the task has the
+// chain_task_open status step (created on chain after it ended here); it is
+// an explicit false otherwise, also while the chain task is open.
+func TestAgentAPI_chainTaskNote(t *testing.T) {
+	fa := newFakeAgent()
+	e := agentEnv(t, fa)
+	c, owner := e.session(t)
+	get := func(id uuid.UUID) map[string]any {
+		var out map[string]any
+		decode(t, e.call("GET", "/v1/agent/tasks/"+id.String(), nil, withCookie(c)), &out)
+		return out
+	}
+	open := fa.addTask(owner, agent.StatusCancelled)
+	noted := fa.addTask(owner, agent.StatusCancelled)
+	fa.mu.Lock()
+	for _, id := range []uuid.UUID{open, noted} {
+		tk := fa.tasks[id]
+		tk.Vault = vaultFor(owner)
+		fa.tasks[id] = tk
+	}
+	fa.steps[open] = []agent.Step{{Seq: 1, Kind: agent.StepStatus, Payload: json.RawMessage(`{"event":"failed"}`)}}
+	fa.steps[noted] = []agent.Step{{Seq: 1, Kind: agent.StepStatus, Payload: json.RawMessage(`{"event":"chain_task_open","chainTaskOpen":true}`)}}
+	fa.mu.Unlock()
+	e.store.mu.Lock()
+	e.store.tasks = []store.Task{{Vault: vaultFor(owner), TaskID: common.HexToHash("0x77"), Budget: big.NewInt(1), Spent: big.NewInt(0), Status: "open"}}
+	e.store.mu.Unlock()
+	if v := get(open); v["chainTaskNote"] != false || v["chainTaskOpen"] != true {
+		t.Fatalf("open chain task without the note: %v", v)
+	}
+	if v := get(noted); v["chainTaskNote"] != true {
+		t.Fatalf("noted task: %v", v)
+	}
 }
 
 func TestAgentAPI_draftPromptValidation(t *testing.T) {
