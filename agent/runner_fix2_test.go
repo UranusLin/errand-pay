@@ -246,7 +246,7 @@ func TestFix2_resumeSummaryLatestPrice(t *testing.T) {
 	}
 	h.wait()
 	txt := h.model.Requests()[0].Messages[0].Content[0].Text
-	if !strings.Contains(txt, `Offer "off_a1" from "Aevum Air": ZZ ZZ101, $110.00`) || strings.Contains(txt, "$105.00") {
+	if !strings.Contains(txt, `Offer "off_a1" from "Aevum Air": ZZ101, $110.00`) || strings.Contains(txt, "$105.00") {
 		t.Fatalf("summary = %q", txt)
 	}
 }

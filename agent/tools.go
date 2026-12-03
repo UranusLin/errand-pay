@@ -152,6 +152,8 @@ func (rn *run) execTool(ctx context.Context, use Block) toolOutcome {
 	switch {
 	case out.err != nil:
 		res.Code, res.Summary = out.err.Code, clip(out.err.Message, maxSummaryRunes)
+	case out.end != nil && finishedOK(name, out.end):
+		res.OK, res.Summary = true, "booked"
 	case out.end != nil:
 		res.Code, res.Summary = "run_ended", clip(out.end.Error(), maxSummaryRunes)
 	default:
@@ -164,6 +166,13 @@ func (rn *run) execTool(ctx context.Context, use Block) toolOutcome {
 		return toolOutcome{end: err}
 	}
 	return out
+}
+
+// finishedOK reports a finish call that ended the run as succeeded: the tool
+// worked, so its result step reads ok (not "run_ended").
+func finishedOK(name string, end error) bool {
+	var re *runEnd
+	return name == ToolFinish && errors.As(end, &re) && re.status == StatusSucceeded
 }
 
 // Validated tool arguments (what tool_call steps record).
@@ -371,7 +380,7 @@ type offerSummary struct {
 
 // note is what the run remembers of an offer shown to the model.
 func (o offerSummary) note(merchant string) offerNote {
-	n := offerNote{Merchant: merchant, OfferID: o.OfferID, Flight: o.Carrier + " " + o.FlightNumber, PriceUSD: o.PriceUSD, Display: o.Display}
+	n := offerNote{Merchant: merchant, OfferID: o.OfferID, Flight: flightLabel(o.Carrier, o.FlightNumber), PriceUSD: o.PriceUSD, Display: o.Display}
 	if v, ok := new(big.Int).SetString(o.AmountBase, 10); ok {
 		n.Amount = v
 	}
@@ -472,6 +481,17 @@ func (rn *run) searchFlights(ctx context.Context, a searchArgs) toolOutcome {
 		rn.st.addOffer(m.Name, o.note(m.Name))
 	}
 	return toolOutcome{data: res, summary: fmt.Sprintf("%s: %d offers", m.Name, len(res.Offers))}
+}
+
+// flightLabel is the flight as shown to people: the merchant's flight number,
+// which already starts with the carrier code ("ZZ0166", validated by
+// commerce.FlightItem), so the carrier is not repeated; a number without its
+// carrier prefix gets it ("ZZ 0166").
+func flightLabel(carrier, number string) string {
+	if strings.HasPrefix(number, carrier) {
+		return number
+	}
+	return carrier + " " + number
 }
 
 // localTime renders an RFC 3339 time labelled Z (merchant convention: local
@@ -1375,7 +1395,7 @@ type TaskResult struct {
 	Merchant         string `json:"merchant"`
 	Flight           string `json:"flight"`
 	PriceUSD         string `json:"priceUsd"`
-	Amount           string `json:"amount"` // tUSD8 decimal
+	Amount           string `json:"amount"` // tUSD8 base units (6 decimals), decimal digits, e.g. "1045800"
 	OrderKey         string `json:"orderKey"`
 	TxHash           string `json:"txHash,omitempty"`
 	Summary          string `json:"summary"`
@@ -1400,9 +1420,9 @@ func (rn *run) finishTool(ctx context.Context, a finishArgs) toolOutcome {
 	q := rn.st.quotes[p.QuoteID]
 	res := TaskResult{BookingReference: o.Ref, Merchant: p.Merchant, OrderKey: p.OrderKey.Hex(), TxHash: hashOrEmpty(p.TxHash), Summary: a.Summary}
 	if vq, te, err := rn.loadQuoteForSettle(ctx, p.QuoteID); err == nil && te == nil {
-		res.Flight = fmt.Sprintf("%s %s %s→%s %s", vq.item.Carrier, vq.item.FlightNumber, vq.item.Origin, vq.item.Destination, localTime(vq.item.DepartAt))
+		res.Flight = fmt.Sprintf("%s %s→%s %s", flightLabel(vq.item.Carrier, vq.item.FlightNumber), vq.item.Origin, vq.item.Destination, localTime(vq.item.DepartAt))
 		res.PriceUSD = vq.item.PriceUSD
-		res.Amount = formatTUSD8(vq.cart.Amount)
+		res.Amount = vq.cart.Amount.String()
 	} else {
 		res.Flight = q.Display
 	}

@@ -51,9 +51,15 @@ func TestRun_happyPathBooksAndFinishes(t *testing.T) {
 	if err := json.Unmarshal(tk.Result, &res); err != nil {
 		t.Fatal(err)
 	}
-	if res.BookingReference != "ZZQ7XK" || res.Merchant != "Aevum Air" || res.PriceUSD != "105.00" || res.Amount != "1.05" ||
-		!strings.HasPrefix(res.Flight, "ZZ ZZ101 TPE→NRT") || res.OrderKey == "" || res.TxHash == "" {
+	// amount is base units (docs/api.md); the flight number already carries the carrier.
+	if res.BookingReference != "ZZQ7XK" || res.Merchant != "Aevum Air" || res.PriceUSD != "105.00" || res.Amount != "1050000" ||
+		res.Flight != "ZZ101 TPE→NRT 2026-12-20 08:30" || res.OrderKey == "" || res.TxHash == "" {
 		t.Fatalf("result = %+v", res)
+	}
+	// A successful finish is a successful tool result, not "run_ended".
+	results := h.payloads(agent.StepToolResult)
+	if fin := results[len(results)-1]; fin["name"] != agent.ToolFinish || fin["ok"] != true || fin["code"] != nil || fin["summary"] != "booked" {
+		t.Fatalf("finish tool_result = %v", fin)
 	}
 	// The search used the confirmed constraints.
 	s := h.air.searches[0]
