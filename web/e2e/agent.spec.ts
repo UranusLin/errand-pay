@@ -3,6 +3,7 @@ import path from "node:path";
 import { expect, test, type Locator, type Page, type Route } from "@playwright/test";
 import { encodeFunctionData, keccak256, type Hex } from "viem";
 import { generatePrivateKey } from "viem/accounts";
+import { constraintsHash, intentStructHash } from "../src/lib/agent";
 import { usdToBase } from "../src/lib/amount";
 import { VAULT_OWNER_ABI } from "../src/lib/vaultAbi";
 import { installTestWallet, type TestWallet } from "./wallet";
@@ -174,7 +175,13 @@ async function installFixtures(page: Page, fx: FixtureState) {
   });
   await page.route(`**/api/v1/agent/tasks/${id}`, (r) => json(r, taskView(fx)));
   await page.route(`**/api/v1/agent/tasks/${id}/confirm`, (r) => {
-    const body = r.request().postDataJSON() as { merchants: string[]; budgetUsd: string; maxPerPurchaseUsd: string; expiryMinutes: number };
+    const body = r.request().postDataJSON() as {
+      merchants: string[];
+      budgetUsd: string;
+      maxPerPurchaseUsd: string;
+      expiryMinutes: number;
+      constraints: Parameters<typeof constraintsHash>[0];
+    };
     const nowS = Math.floor(Date.now() / 1000);
     const expiry = nowS + body.expiryMinutes * 60;
     const intent = {
@@ -185,13 +192,20 @@ async function installFixtures(page: Page, fx: FixtureState) {
       expiry: BigInt(expiry),
       merchants: body.merchants,
       maxPerPurchase: usdToBase(body.maxPerPurchaseUsd, "0.01"),
-      constraintsHash: `0x${"c0".repeat(32)}`,
+      // What the Go side computes: keccak256 of the canonical constraints JSON.
+      constraintsHash: constraintsHash(body.constraints),
     };
     const data = encodeFunctionData({ abi: VAULT_OWNER_ABI, functionName: "createTask", args: [intent] } as Parameters<typeof encodeFunctionData>[0]);
     return json(r, {
       taskId: FX.chainTaskId,
       sessionKey: FX.task.sessionAddress,
-      intentHash: `0x${"ee".repeat(32)}`,
+      intentHash: intentStructHash({
+        ...intent,
+        budget: intent.budget.toString(),
+        hotAllowance: "0",
+        expiry: String(expiry),
+        maxPerPurchase: intent.maxPerPurchase.toString(),
+      }),
       budget: intent.budget.toString(),
       maxPerPurchase: intent.maxPerPurchase.toString(),
       expiry,

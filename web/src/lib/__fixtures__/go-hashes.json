@@ -1,0 +1,103 @@
+{
+ "source": "core/commerce Constraints.Hash and core/eip712 IntentStructHash (Go), printed by a throwaway program",
+ "constraints": [
+  {
+   "json": "{\"kind\":\"flight\",\"origin\":\"TPE\",\"destination\":\"NRT\",\"date\":\"2026-12-20\",\"cabin\":\"economy\",\"adults\":1,\"maxStops\":1,\"note\":\"\"}",
+   "constraints": {
+    "kind": "flight",
+    "origin": "TPE",
+    "destination": "NRT",
+    "date": "2026-12-20",
+    "cabin": "economy",
+    "adults": 1,
+    "maxStops": 1,
+    "note": ""
+   },
+   "hash": "0xcd35e319bafb02005f357c5ace02cdf8e3828aaf538ea1b0ce2ab3b51953d015"
+  },
+  {
+   "json": "{\"kind\":\"flight\",\"origin\":\"TPE\",\"destination\":\"NRT\",\"date\":\"2026-12-20\",\"cabin\":\"economy\",\"adults\":1,\"maxStops\":0,\"note\":\"window seat if possible\"}",
+   "constraints": {
+    "kind": "flight",
+    "origin": "TPE",
+    "destination": "NRT",
+    "date": "2026-12-20",
+    "cabin": "economy",
+    "adults": 1,
+    "maxStops": 0,
+    "note": "window seat if possible"
+   },
+   "hash": "0x7782a8e977dd1e1bba1a7b42c8c75c5a45796facc79b358d064670951987917e"
+  },
+  {
+   "json": "{\"kind\":\"flight\",\"origin\":\"SFO\",\"destination\":\"HND\",\"date\":\"2026-12-22\",\"cabin\":\"business\",\"adults\":2,\"maxStops\":2,\"note\":\"aisle \\\"please\\\" — 靠窗 ü <b>&</b>\"}",
+   "constraints": {
+    "kind": "flight",
+    "origin": "SFO",
+    "destination": "HND",
+    "date": "2026-12-22",
+    "cabin": "business",
+    "adults": 2,
+    "maxStops": 2,
+    "note": "aisle \"please\" — 靠窗 ü <b>&</b>"
+   },
+   "hash": "0xbaac4a99fe3554c1cd54ad2b8eaa4da6186a540587ee508103779e76f56df183"
+  },
+  {
+   "json": "{\"kind\":\"flight\",\"origin\":\"TPE\",\"destination\":\"KIX\",\"date\":\"2027-01-05\",\"cabin\":\"premium_economy\",\"adults\":4,\"maxStops\":0,\"note\":\"back\\\\slash 'single' 🛫\"}",
+   "constraints": {
+    "kind": "flight",
+    "origin": "TPE",
+    "destination": "KIX",
+    "date": "2027-01-05",
+    "cabin": "premium_economy",
+    "adults": 4,
+    "maxStops": 0,
+    "note": "back\\slash 'single' 🛫"
+   },
+   "hash": "0x81f35007638e8734a8fafc6579964bb4e405080cccd50e957ecb42a7edb06144"
+  },
+  {
+   "json": "{\"kind\":\"flight\",\"origin\":\"LHR\",\"destination\":\"JFK\",\"date\":\"2026-12-31\",\"cabin\":\"first\",\"adults\":3,\"maxStops\":1,\"note\":\"café\"}",
+   "constraints": {
+    "kind": "flight",
+    "origin": "LHR",
+    "destination": "JFK",
+    "date": "2026-12-31",
+    "cabin": "first",
+    "adults": 3,
+    "maxStops": 1,
+    "note": "café"
+   },
+   "hash": "0x333b6ab621924d7509e9a6e6d78234e06bcc00c4cc3e3dbf94afcb0661d2d6ba"
+  },
+  {
+   "json": "{\"kind\":\"flight\",\"origin\":\"NRT\",\"destination\":\"TPE\",\"date\":\"2026-12-24\",\"cabin\":\"economy\",\"adults\":2,\"maxStops\":0,\"note\":\"a/b </script> x<y\"}",
+   "constraints": {
+    "kind": "flight",
+    "origin": "NRT",
+    "destination": "TPE",
+    "date": "2026-12-24",
+    "cabin": "economy",
+    "adults": 2,
+    "maxStops": 0,
+    "note": "a/b </script> x<y"
+   },
+   "hash": "0x4cfe8a4c8f30fb5e3cd30fd0c17cfcfe9f7cad1f81800e8573959881aaa899cb"
+  }
+ ],
+ "intent": {
+  "taskId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "sessionKey": "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc",
+  "budget": "3000000",
+  "hotAllowance": "0",
+  "expiry": "1796001800",
+  "merchants": [
+   "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65",
+   "0x90F79bf6EB2c4f870365E785982E1f101E93b906"
+  ],
+  "maxPerPurchase": "2000000",
+  "constraintsHash": "0xcd35e319bafb02005f357c5ace02cdf8e3828aaf538ea1b0ce2ab3b51953d015",
+  "hash": "0xa446487cb78d07e9e5bfec43408a2783951579e05c9cde593c752b9decfe0a52"
+ }
+}

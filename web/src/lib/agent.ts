@@ -3,10 +3,10 @@
  * form (draft → reviewed values → confirm body) and the createTask signing request built from
  * what the OWNER confirmed. Pure; React lives in components.
  */
-import { decodeFunctionData, getAddress, isAddress, type Hex } from "viem";
+import { decodeFunctionData, getAddress, hashStruct, isAddress, keccak256, stringToBytes, type Hex } from "viem";
 import { apiFetch } from "./api";
 import { AmountError, canonicalUsd, parseUnits, usdToBase } from "./amount";
-import type { Confirm, OwnerOpDeps } from "./ownerOp";
+import { CLOCK_MESSAGE, type Confirm, type OwnerOpDeps } from "./ownerOp";
 import { cleanLabel } from "./text";
 import { lookupCopy } from "./copy";
 import type { PreparedOp } from "./verifyPrepared";
@@ -379,7 +379,9 @@ export function validateForm(v: IntentFormValues, merchants: DraftMerchant[], to
   // separator characters) is an error.
   const note = v.note.trim();
   if ([...note].length > 280) e.note = "At most 280 characters.";
-  else if (/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(note)) e.note = "Plain text on one line, please.";
+  else if (/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(note) || /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(note)) {
+    e.note = "Plain text on one line, please.";
+  }
 
   const be = usdError(v.budgetUsd, "a budget");
   if (be) e.budgetUsd = be;
@@ -452,6 +454,75 @@ export function fieldErrorsFromProblem(fields: { field: string; message: string 
 /** The confirm response disagrees with what the owner confirmed: refused before verification. */
 export class PreparedMismatch extends Error {
   override name = "PreparedMismatch";
+  /** The sentence for the owner; defaults to the generic mismatch message. */
+  constructor(
+    reason: string,
+    readonly userMessage?: string,
+  ) {
+    super(reason);
+  }
+}
+
+export const RULES_MISMATCH_MESSAGE = "The task's rules do not match what you confirmed.";
+export const RATE_MESSAGE = "Unexpected exchange rate. Nothing was signed.";
+
+/**
+ * core/commerce canonicalJSON of Constraints: Go's encoding/json with SetEscapeHTML(false), keys
+ * in struct order, no omitted fields. For the strings the form allows (no control or format
+ * characters) JSON.stringify produces the same bytes; U+2028/2029 are escaped like Go does.
+ */
+export function constraintsCanonicalJson(c: Constraints): string {
+  const q = (v: string) => JSON.stringify(v).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+  const n = (v: number) => {
+    if (!Number.isSafeInteger(v)) throw new PreparedMismatch("a constraint number is not an integer");
+    return String(v);
+  };
+  return `{"kind":${q(c.kind)},"origin":${q(c.origin)},"destination":${q(c.destination)},"date":${q(c.date)},"cabin":${q(c.cabin)},"adults":${n(c.adults)},"maxStops":${n(c.maxStops)},"note":${q(c.note)}}`;
+}
+
+/** keccak256 of the canonical JSON (core/commerce Constraints.Hash). */
+export function constraintsHash(c: Constraints): Hex {
+  return keccak256(stringToBytes(constraintsCanonicalJson(c)));
+}
+
+const INTENT_TYPES = {
+  Intent: [
+    { name: "taskId", type: "bytes32" },
+    { name: "sessionKey", type: "address" },
+    { name: "budget", type: "uint128" },
+    { name: "hotAllowance", type: "uint128" },
+    { name: "expiry", type: "uint64" },
+    { name: "merchants", type: "address[]" },
+    { name: "maxPerPurchase", type: "uint128" },
+    { name: "constraintsHash", type: "bytes32" },
+  ],
+} as const;
+
+/** core/eip712 IntentStructHash: the EIP-712 struct hash of the intent (not the full digest). */
+export function intentStructHash(p: {
+  taskId: string;
+  sessionKey: string;
+  budget: string;
+  hotAllowance: string;
+  expiry: string;
+  merchants: readonly string[];
+  maxPerPurchase: string;
+  constraintsHash: string;
+}): Hex {
+  return hashStruct({
+    types: INTENT_TYPES,
+    primaryType: "Intent",
+    data: {
+      taskId: p.taskId as Hex,
+      sessionKey: p.sessionKey as Hex,
+      budget: BigInt(p.budget),
+      hotAllowance: BigInt(p.hotAllowance),
+      expiry: BigInt(p.expiry),
+      merchants: p.merchants as Hex[],
+      maxPerPurchase: BigInt(p.maxPerPurchase),
+      constraintsHash: p.constraintsHash as Hex,
+    },
+  });
 }
 
 function parseConfirmResponse(v: unknown): ConfirmResponse {
@@ -480,7 +551,7 @@ function parseConfirmResponse(v: unknown): ConfirmResponse {
 }
 
 /** The constraints hash is opaque to the client (not in the confirm response): read from the calldata, shown, signed. */
-function constraintsHashOf(data: string): string {
+function calldataConstraintsHash(data: string): string {
   try {
     const d = decodeFunctionData({ abi: VAULT_OWNER_ABI, data: data as Hex });
     if (d.functionName !== "createTask") throw new Error();
@@ -503,8 +574,12 @@ export const EXPIRY_SLACK_S = 180;
  *   taskId, sessionKey, expiry from the response (shown in full in the summary), expiry within
  *   (now, now + minutes + slack]; constraintsHash from the calldata (opaque, shown).
  */
-export function createTaskParams(input: ConfirmInput, res: ConfirmResponse, shownRate: string | null, nowS: number): Record<string, unknown> {
-  if (shownRate !== null && res.rate !== shownRate) throw new PreparedMismatch(`the server's rate ${res.rate} differs from the rate you saw (${shownRate})`);
+export function createTaskParams(input: ConfirmInput, res: ConfirmResponse, shownRate: string, nowS: number): Record<string, unknown> {
+  if (res.rate !== shownRate) throw new PreparedMismatch(`the server's rate ${res.rate} differs from the rate you saw (${shownRate})`);
+  // Sanity: at most 1 tUSD8 per USD (the demo rate is 0.01): a USD figure never buys more tUSD8.
+  if (!isRate(res.rate) || parseUnits(res.rate, 6) > 1_000_000n || parseUnits(res.rate, 6) === 0n) {
+    throw new PreparedMismatch(`rate ${res.rate} is outside (0, 1]`, RATE_MESSAGE);
+  }
   const budget = usdToBase(input.budgetUsd, res.rate).toString();
   const maxPerPurchase = usdToBase(input.maxPerPurchaseUsd, res.rate).toString();
   if (res.budget !== budget) throw new PreparedMismatch("the budget differs from the one you confirmed");
@@ -515,9 +590,20 @@ export function createTaskParams(input: ConfirmInput, res: ConfirmResponse, show
     throw new PreparedMismatch("the merchants differ from the ones you ticked");
   }
   if (res.expiry <= nowS || res.expiry > nowS + input.expiryMinutes * 60 + EXPIRY_SLACK_S) {
+    // Consistent with the server's own deadline (≈ server now + 10 min) → our clock is off.
+    const deadline = /^\d{1,20}$/.test(String(res.prepared?.deadline)) ? Number(res.prepared.deadline) : NaN;
+    const serverNow = deadline - 600;
+    const consistent = Number.isFinite(serverNow) && Math.abs(res.expiry - (serverNow + input.expiryMinutes * 60)) <= EXPIRY_SLACK_S + input.expiryMinutes * 60;
+    if (consistent && Math.abs(serverNow - nowS) > EXPIRY_SLACK_S) {
+      throw new PreparedMismatch("the task expiry is off for this device's clock", CLOCK_MESSAGE);
+    }
     throw new PreparedMismatch("the task expiry is not within the time you chose");
   }
-  return {
+  // The constraints hash must be the one of what the owner confirmed (recomputed here).
+  const ours = constraintsHash(input.constraints);
+  const signed = calldataConstraintsHash(res.prepared.data);
+  if (signed.toLowerCase() !== ours.toLowerCase()) throw new PreparedMismatch("the constraints hash differs from the confirmed constraints", RULES_MISMATCH_MESSAGE);
+  const params = {
     taskId: res.taskId,
     sessionKey: res.sessionKey,
     budget,
@@ -525,8 +611,13 @@ export function createTaskParams(input: ConfirmInput, res: ConfirmResponse, show
     maxPerPurchase,
     expiry: String(res.expiry),
     merchants,
-    constraintsHash: constraintsHashOf(res.prepared.data),
+    constraintsHash: ours,
   };
+  // The intent hash the server reports must be the one of exactly these fields.
+  if (!isBytes32(res.intentHash) || intentStructHash(params).toLowerCase() !== res.intentHash.toLowerCase()) {
+    throw new PreparedMismatch("the intent hash differs from the intent built from what you confirmed");
+  }
+  return params;
 }
 
 /** The read that says the vault task exists (the indexer saw TaskCreated). */
@@ -541,7 +632,7 @@ export function taskCreatedConfirm(taskId: string): Confirm {
  * The injected prepare step for runOwnerOp: POST confirm (a fresh call on every attempt, so a
  * retry gets a new nonce), check it against the form, return what verifyPrepared compares.
  */
-export function confirmAndPrepare(id: string, input: ConfirmInput, shownRate: string | null) {
+export function confirmAndPrepare(id: string, input: ConfirmInput, shownRate: string) {
   return async (deps: Pick<OwnerOpDeps, "fetch" | "signal" | "now">) => {
     const raw = await apiFetch<unknown>(`/api/v1/agent/tasks/${encodeURIComponent(id)}/confirm`, {
       method: "POST",

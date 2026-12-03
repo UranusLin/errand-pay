@@ -1,7 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
+import goHashes from "./__fixtures__/go-hashes.json";
 import { FIXTURE_NOW_S, FIXTURE_VAULT, calldata, preparedFor } from "./__fixtures__/prepared";
 import {
   confirmAndPrepare,
+  constraintsCanonicalJson,
+  constraintsHash,
+  intentStructHash,
+  RATE_MESSAGE,
+  RULES_MISMATCH_MESSAGE,
   constraintsLine,
   countdown,
   createTaskParams,
@@ -18,13 +24,12 @@ import {
   type ConfirmResponse,
   type Draft,
 } from "./agent";
-import { MISMATCH_MESSAGE, runOwnerOp, type OwnerOpDeps, type OwnerOpState } from "./ownerOp";
+import { CLOCK_MESSAGE, MISMATCH_MESSAGE, runOwnerOp, type OwnerOpDeps, type OwnerOpState } from "./ownerOp";
 
 const AEVUM = "0x90F79bf6EB2c4f870365E785982E1f101E93b906";
 const SHADY = "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65";
 const SESSION = "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc";
 const TASK_ID = `0x${"11".repeat(32)}`;
-const CHASH = `0x${"22".repeat(32)}`;
 const UUID = "5b0c2a7e-1d2f-4c3b-9a8e-7f6d5c4b3a21";
 
 const draft: Draft = {
@@ -93,6 +98,17 @@ const input: ConfirmInput = {
   allowBlockedDemo: true,
 };
 const EXPIRY = FIXTURE_NOW_S + 30 * 60;
+const CHASH = constraintsHash(input.constraints);
+const GOOD_PARAMS = {
+  taskId: TASK_ID,
+  sessionKey: SESSION,
+  budget: "3000000",
+  hotAllowance: "0",
+  expiry: String(EXPIRY),
+  merchants: [SHADY, AEVUM],
+  maxPerPurchase: "2000000",
+  constraintsHash: CHASH,
+};
 
 function intentCalldata(over: Partial<Record<string, unknown>> = {}) {
   return calldata("createTask", [
@@ -114,7 +130,7 @@ function confirmBody(over: Partial<ConfirmResponse> = {}, data = intentCalldata(
   return {
     taskId: TASK_ID,
     sessionKey: SESSION,
-    intentHash: `0x${"33".repeat(32)}`,
+    intentHash: intentStructHash(GOOD_PARAMS),
     budget: "3000000",
     maxPerPurchase: "2000000",
     expiry: EXPIRY,
@@ -129,7 +145,7 @@ function json(status: number, body: unknown) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": status >= 400 ? "application/problem+json" : "application/json" } });
 }
 
-function run(body: unknown, opts: { shownRate?: string | null; inputOver?: Partial<ConfirmInput>; display?: Record<string, string> } = {}) {
+function run(body: unknown, opts: { shownRate?: string; inputOver?: Partial<ConfirmInput>; display?: Record<string, string> } = {}) {
   const calls: string[] = [];
   const fetch = vi.fn(async (u: RequestInfo | URL, init: RequestInit = {}) => {
     const key = `${init.method ?? "GET"} ${String(u)}`;
@@ -154,7 +170,7 @@ function run(body: unknown, opts: { shownRate?: string | null; inputOver?: Parti
   const out = runOwnerOp(
     {
       op: "createTask",
-      prepare: confirmAndPrepare(UUID, inp, opts.shownRate === undefined ? "0.01" : opts.shownRate),
+      prepare: confirmAndPrepare(UUID, inp, opts.shownRate ?? "0.01"),
       confirm: { path: "/unused", predicate: () => false },
       vault: FIXTURE_VAULT,
       display: opts.display ?? { usdBudget: inp.budgetUsd, usdMaxPerPurchase: inp.maxPerPurchaseUsd, rate: "0.01" },
@@ -267,6 +283,31 @@ describe("createTask with an injected prepared payload (confirm)", () => {
     void r;
   });
 
+  it("constraints hash recomputed from what the owner confirmed: a different hash in the calldata is refused", async () => {
+    const other = constraintsHash({ ...input.constraints, maxStops: 2 });
+    const r = run(confirmBody({}, intentCalldata({ constraintsHash: other })));
+    const s = await r.out;
+    expect(s).toMatchObject({ state: "error", message: RULES_MISMATCH_MESSAGE });
+    expect(r.signTypedData).not.toHaveBeenCalled();
+  });
+
+  it("a response intentHash that is not the hash of the verified fields is refused", async () => {
+    expect(await refusedDetail(run(confirmBody({ intentHash: `0x${"33".repeat(32)}` })))).toMatch(/intent hash/);
+  });
+
+  it("a rate above 1 tUSD8 per USD is refused as unexpected", async () => {
+    const r = run(confirmBody({ rate: "2", budget: "600000000", maxPerPurchase: "400000000" }), { shownRate: "2" });
+    expect(await r.out).toMatchObject({ state: "error", message: RATE_MESSAGE });
+  });
+
+  it("an expiry off only because the device clock is wrong gets the clock message", async () => {
+    // The server is consistent (expiry = its now + 30 min, deadline = its now + 10 min), our clock is 2 h behind.
+    const serverNow = FIXTURE_NOW_S + 7200;
+    const data = intentCalldata({ expiry: BigInt(serverNow + 1800) });
+    const body = confirmBody({ expiry: serverNow + 1800, prepared: preparedFor(data, { deadline: String(serverNow + 600) }) }, data);
+    expect(await run(body).out).toMatchObject({ state: "error", message: CLOCK_MESSAGE });
+  });
+
   it("createTaskParams builds the request from the form, never from the response's amounts", () => {
     const p = createTaskParams(input, confirmBody(), "0.01", FIXTURE_NOW_S);
     expect(p).toEqual({
@@ -283,6 +324,18 @@ describe("createTask with an injected prepared payload (confirm)", () => {
 });
 
 /* ------------------------------------------------------------------ views */
+
+describe("hashes match the Go implementation (vectors printed from core/commerce and core/eip712)", () => {
+  it.each(goHashes.constraints.map((v) => [v.hash, v]))("%s", (_h, v) => {
+    const c = v.constraints as Parameters<typeof constraintsHash>[0];
+    expect(constraintsCanonicalJson(c)).toBe(v.json);
+    expect(constraintsHash(c)).toBe(v.hash);
+  });
+  it("intent struct hash", () => {
+    const { hash, ...fields } = goHashes.intent;
+    expect(intentStructHash(fields)).toBe(hash);
+  });
+});
 
 describe("task views", () => {
   const view = {

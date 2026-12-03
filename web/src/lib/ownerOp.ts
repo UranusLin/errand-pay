@@ -303,7 +303,10 @@ export async function runOwnerOp(req: OwnerOpRequest, deps: OwnerOpDeps): Promis
       }
     } catch (e) {
       if (isAbort(e)) throw e;
-      if (e instanceof Error && e.name === "PreparedMismatch") return emit({ state: "error", message: MISMATCH_MESSAGE, detail: e.message });
+      if (e instanceof Error && e.name === "PreparedMismatch") {
+        const userMessage = (e as { userMessage?: unknown }).userMessage;
+        return emit({ state: "error", message: typeof userMessage === "string" ? userMessage : MISMATCH_MESSAGE, detail: e.message });
+      }
       return emit(errorState(e));
     }
     checkAbort(deps);
