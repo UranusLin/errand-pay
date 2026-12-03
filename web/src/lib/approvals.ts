@@ -10,7 +10,7 @@
  * read no longer lists it (never optimistically).
  */
 import { getAddress, isAddress } from "viem";
-import { formatToken } from "./amount";
+import { formatToken, parseUnits } from "./amount";
 import { isBaseUnits, isBytes32 } from "./agent";
 import { baseToUsd } from "./amount";
 import type { SummaryLine } from "./describeOp";
@@ -125,3 +125,29 @@ export function cardReducer(s: CardState, a: CardAction): CardState {
 }
 
 export const cardDisabled = (s: CardState) => s.phase === "running" || s.phase === "held" || s.phase === "gone";
+
+/** The tUSD8 amount inside our backend's dual display ("$268.00 → 2.68 tUSD8 (…)"), in base units. */
+export function amountFromDisplay(display: string): string | null {
+  const m = /(?:→|->)\s*(\d{1,30}(?:\.\d{1,6})?)\s*tUSD8/.exec(display);
+  if (!m) return null;
+  try {
+    return parseUnits(m[1]!).toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * An indexed approval may be decided from a payment row only when it is this task's: same
+ * on-chain task id, and (when the step tells) the same merchant address and the same amount.
+ */
+export function approvalMatchesPayment(
+  a: Pick<Approval, "taskId" | "merchant" | "amount">,
+  p: { chainTaskId: string | null; merchantAddress: string | null; display: string },
+): boolean {
+  if (!p.chainTaskId || a.taskId.toLowerCase() !== p.chainTaskId.toLowerCase()) return false;
+  if (p.merchantAddress && a.merchant.toLowerCase() !== p.merchantAddress.toLowerCase()) return false;
+  const amount = p.display ? amountFromDisplay(p.display) : null;
+  if (amount !== null && amount !== a.amount) return false;
+  return true;
+}

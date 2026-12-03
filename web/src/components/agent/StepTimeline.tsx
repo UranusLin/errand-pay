@@ -8,7 +8,7 @@ import { blockedCopy } from "@/lib/revertCopy";
 import { stepErrorCopy, toolErrorCopy, type PaymentItem, type StatusLine, type TimelineItem, type ToolItem } from "@/lib/timeline";
 import { merchantStatusLabel } from "@/lib/orders";
 import { lookupCopy } from "@/lib/copy";
-import type { Approval } from "@/lib/approvals";
+import { approvalMatchesPayment, type Approval } from "@/lib/approvals";
 import { ApprovalDecision } from "./ApprovalDecision";
 import { ExternalLink, StatusPill, Tick, cx } from "../ui";
 
@@ -221,7 +221,21 @@ function TxLink({ hash, label = "Transaction" }: { hash: string | null; label?: 
   );
 }
 
-function PaymentRow({ p, approval, stillPending, rate, prompt }: { p: PaymentItem; approval: Approval | undefined; stillPending: boolean | undefined; rate: string | null; prompt: string }) {
+function PaymentRow({
+  p,
+  approval,
+  stillPending,
+  rate,
+  prompt,
+  chainTaskId,
+}: {
+  p: PaymentItem;
+  approval: Approval | undefined;
+  stillPending: boolean | undefined;
+  rate: string | null;
+  prompt: string;
+  chainTaskId: string | null;
+}) {
   const base = "rounded-md border px-4 py-3";
   switch (p.look) {
     case "blocked":
@@ -254,11 +268,20 @@ function PaymentRow({ p, approval, stillPending, rate, prompt }: { p: PaymentIte
               <p className="text-lg font-semibold text-ink">Needs your approval</p>
               {p.approvalId ? <span className="num text-xs text-ink-2">request #{p.approvalId}</span> : null}
             </div>
-            <p className="mt-0.5 text-sm text-ink">The price is above your auto-approve limit. The amount is reserved; nothing reaches the merchant until you decide.</p>
+            <p className="mt-0.5 text-sm text-ink">
+              The price is above your auto-approve limit. Reserved until you decide (counted as committed); nothing reaches the merchant before you approve.
+            </p>
             <MerchantLine p={p} />
             {p.display ? <p className="num mt-1 text-base font-medium text-ink">{p.display}</p> : null}
             <div className="mt-3">
-              {approval ? (
+              {approval && !approvalMatchesPayment(approval, { chainTaskId, merchantAddress: p.merchantAddress, display: p.display }) ? (
+                <p className="text-sm text-ink" data-testid="approval-mismatch">
+                  This approval does not match this task.{" "}
+                  <Link href="/approvals" className="font-semibold underline underline-offset-4">
+                    Review it on the Approvals page.
+                  </Link>
+                </p>
+              ) : approval ? (
                 <ApprovalDecision approval={approval} stillPending={stillPending} merchantName={p.merchant} rate={rate} prompt={prompt} />
               ) : (
                 <p className="text-sm text-ink-2">Waiting for the indexer to list this request…</p>
@@ -356,6 +379,8 @@ export interface TimelineContext {
   approvals: Map<string, Approval> | undefined;
   /** Every approval record listed so far (kept after it leaves the pending list). */
   known?: Map<string, Approval>;
+  /** This task's on-chain id: an approval is decided here only if it belongs to it. */
+  chainTaskId: string | null;
 }
 
 function Item({ it, ctx }: { it: TimelineItem; ctx: TimelineContext }) {
@@ -369,7 +394,7 @@ function Item({ it, ctx }: { it: TimelineItem; ctx: TimelineContext }) {
     case "payment": {
       const approval = it.approvalId ? (ctx.approvals?.get(it.approvalId) ?? ctx.known?.get(it.approvalId)) : undefined;
       const stillPending = ctx.approvals === undefined || !it.approvalId ? undefined : ctx.approvals.has(it.approvalId);
-      return <PaymentRow p={it} approval={approval} stillPending={stillPending} rate={ctx.rate} prompt={ctx.prompt} />;
+      return <PaymentRow p={it} approval={approval} stillPending={stillPending} rate={ctx.rate} prompt={ctx.prompt} chainTaskId={ctx.chainTaskId} />;
     }
     case "error":
       return (

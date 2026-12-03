@@ -82,7 +82,7 @@ function PendingCard({
           Expired. Reject it to release the reserved budget.
         </p>
       ) : (
-        <p className="mt-4 text-sm text-ink-2">The amount is reserved from the task budget. Nothing reaches the merchant until you approve.</p>
+        <p className="mt-4 text-sm text-ink-2">Reserved until you decide (counted as committed). Nothing reaches the merchant until you approve.</p>
       )}
       <div className="mt-4">
         <ApprovalDecision

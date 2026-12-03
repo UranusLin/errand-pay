@@ -306,7 +306,7 @@ function Console({ id }: { id: string }) {
               live={live}
               waitingForOwner={waitingNow.length > 0}
               lastSeq={steps.state.lastSeq}
-              ctx={{ rate, prompt: t.prompt, approvals: approvalMap, known: seen.map }}
+              ctx={{ rate, prompt: t.prompt, approvals: approvalMap, known: seen.map, chainTaskId: t.taskId }}
             />
           )}
           <ReconnectNotice status={steps.status} />

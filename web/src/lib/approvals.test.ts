@@ -85,3 +85,24 @@ describe("approvals data", () => {
     ]);
   });
 });
+
+describe("approval ↔ payment matcher", () => {
+  const T2 = `0x${"22".repeat(32)}`;
+  const OTHER = "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65";
+  const a = { taskId: T, merchant: M, amount: "2680000" };
+  const pay = { chainTaskId: T, merchantAddress: M, display: "$268.00 → 2.68 tUSD8 (demo rate 1:100)" };
+  it("matches this task, merchant and amount", async () => {
+    const { approvalMatchesPayment, amountFromDisplay } = await import("./approvals");
+    expect(amountFromDisplay(pay.display)).toBe("2680000");
+    expect(amountFromDisplay("$1.00 -> 0.01 tUSD8")).toBe("10000");
+    expect(amountFromDisplay("garbage")).toBeNull();
+    expect(approvalMatchesPayment(a, pay)).toBe(true);
+    expect(approvalMatchesPayment({ ...a, taskId: T.toUpperCase().replace("0X", "0x") }, pay)).toBe(true);
+    expect(approvalMatchesPayment({ ...a, taskId: T2 }, pay)).toBe(false); // another task's approval #1
+    expect(approvalMatchesPayment(a, { ...pay, chainTaskId: null })).toBe(false);
+    expect(approvalMatchesPayment({ ...a, merchant: OTHER }, pay)).toBe(false);
+    expect(approvalMatchesPayment({ ...a, amount: "2690000" }, pay)).toBe(false);
+    // without a merchant address or an amount in the step, the task id decides
+    expect(approvalMatchesPayment({ ...a, merchant: OTHER, amount: "1" }, { chainTaskId: T, merchantAddress: null, display: "" })).toBe(true);
+  });
+});
