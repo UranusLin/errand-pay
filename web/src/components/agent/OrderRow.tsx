@@ -1,0 +1,158 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import { OpStatus } from "../OpStatus";
+import { Button, CopyButton, ExternalLink, Skeleton, StatusPill, cx } from "../ui";
+import { ORDERS_KEY, useMerchantOrder } from "@/lib/agentQueries";
+import { amountLine } from "@/lib/approvals";
+import { explorerAddress } from "@/lib/chain";
+import type { SummaryLine } from "@/lib/describeOp";
+import { canConfirmOrDispute, escrowLabel, type MerchantView, type Order } from "@/lib/orders";
+import { useOwnerOp } from "@/lib/useOwnerOp";
+
+const REFRESH = [ORDERS_KEY] as const;
+
+function useVisible<T extends Element>() {
+  const ref = useRef<T>(null);
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || visible) return;
+    if (typeof IntersectionObserver === "undefined") {
+      const t = setTimeout(() => setVisible(true), 0);
+      return () => clearTimeout(t);
+    }
+    const io = new IntersectionObserver((es) => {
+      if (es.some((e) => e.isIntersecting)) setVisible(true);
+    });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [visible]);
+  return { ref, visible };
+}
+
+function MerchantStatus({ v }: { v: MerchantView | undefined }) {
+  if (!v) return <Skeleton className="h-5 w-32" />;
+  switch (v.kind) {
+    case "pending":
+      return <span className="text-sm text-ink-2">Pending at the merchant</span>;
+    case "unreachable":
+      return <span className="text-sm text-ink-2">Merchant unreachable</span>;
+    case "error":
+      return <span className="text-sm text-ink-2">Merchant status unavailable</span>;
+    case "ok":
+      return (
+        <span className="block text-sm">
+          <span className="text-ink">{v.label}</span>
+          {v.rebooked ? <span className="block text-xs text-ink-2">Rebooked on the identical flight from a fresh offer.</span> : null}
+          {v.failure ? <span className="block text-xs text-ink-2">{v.failure}</span> : null}
+        </span>
+      );
+  }
+}
+
+function settledPredicate(orderKey: string) {
+  return (b: unknown) => {
+    const items = (b as { items?: { orderKey?: string; status?: string }[] } | null)?.items ?? [];
+    const row = items.find((o) => o.orderKey?.toLowerCase() === orderKey.toLowerCase());
+    return !!row && row.status !== "fulfilled";
+  };
+}
+
+export function OrderRow({ order, name, rate, highlighted }: { order: Order; name?: string; rate: string | null; highlighted?: boolean }) {
+  const { ref, visible } = useVisible<HTMLLIElement>();
+  const merchant = useMerchantOrder(order, visible);
+  const op = useOwnerOp(REFRESH);
+  const [disputing, setDisputing] = useState(false);
+  const [last, setLast] = useState<"confirmOrder" | "disputeOrder" | null>(null);
+  const escrow = escrowLabel(order.status);
+  const bookingRef = merchant.data?.kind === "ok" ? merchant.data.bookingReference : "";
+  const subject: SummaryLine[] = [
+    { label: "Merchant", value: order.merchant, kind: "address", ...(name ? { note: `labelled "${name}" by the directory` } : {}) },
+    { label: "Amount", value: amountLine(order.amount, rate), kind: "amount" },
+  ];
+  if (bookingRef) subject.push({ label: "Booking reference", value: bookingRef, kind: "text" });
+  const act = async (which: "confirmOrder" | "disputeOrder") => {
+    setDisputing(false);
+    setLast(which);
+    await op.run({
+      op: which,
+      params: { orderKey: order.orderKey },
+      confirm: { path: "/api/v1/orders", predicate: settledPredicate(order.orderKey) },
+      subject: { lines: subject },
+      names: name ? { [order.merchant.toLowerCase()]: name } : undefined,
+    });
+  };
+  const canAct = canConfirmOrDispute(order);
+  return (
+    <li
+      ref={ref}
+      id={`order-${order.orderKey}`}
+      data-testid="order-row"
+      className={cx("scroll-mt-24 px-4 py-4 sm:px-5", highlighted && "bg-leash-soft/40")}
+    >
+      <div className="grid gap-x-6 gap-y-3 md:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1fr)]">
+        <div className="min-w-0">
+          <p className="font-medium text-ink">{name ?? "Merchant"}</p>
+          <p className="mt-0.5 flex flex-wrap items-center gap-2">
+            <span className="num text-xs break-all text-ink-2">{order.merchant}</span>
+            {explorerAddress(order.merchant) ? (
+              <ExternalLink href={explorerAddress(order.merchant)} className="text-xs text-ink-2">
+                Explorer
+              </ExternalLink>
+            ) : null}
+          </p>
+          <p className="num mt-2 text-sm text-ink">{amountLine(order.amount, rate)}</p>
+        </div>
+        <div>
+          <p className="label">Escrow</p>
+          <p className="mt-1">
+            <StatusPill tone={escrow.tone}>{escrow.label}</StatusPill>
+          </p>
+        </div>
+        <div>
+          <p className="label">Merchant</p>
+          <div className="mt-1">
+            <MerchantStatus v={merchant.data} />
+          </div>
+          {bookingRef ? (
+            <p className="mt-2 flex items-center gap-2">
+              <span className="num text-lg font-medium tracking-[0.1em] text-ink" data-testid="order-booking-ref">
+                {bookingRef}
+              </span>
+              <CopyButton value={bookingRef} />
+            </p>
+          ) : null}
+        </div>
+      </div>
+      <p className="mt-3 text-xs text-ink-2">
+        Order key <span className="num break-all">{order.orderKey}</span>
+      </p>
+      {canAct ? (
+        <div className="mt-3">
+          <p className="text-sm text-ink-2">The merchant says it is delivered. Confirm to release the payment, or dispute it while the window is open.</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <Button variant="primary" busy={op.busy && last === "confirmOrder"} disabled={op.busy} onClick={() => void act("confirmOrder")}>
+              Confirm receipt
+            </Button>
+            {disputing ? (
+              <>
+                <Button variant="danger" disabled={op.busy} onClick={() => void act("disputeOrder")}>
+                  Yes, dispute
+                </Button>
+                <Button variant="quiet" onClick={() => setDisputing(false)}>
+                  Keep it
+                </Button>
+              </>
+            ) : (
+              <Button variant="secondary" busy={op.busy && last === "disputeOrder"} disabled={op.busy} onClick={() => setDisputing(true)}>
+                Dispute
+              </Button>
+            )}
+          </div>
+        </div>
+      ) : null}
+      <OpStatus state={op.state} success={last === "disputeOrder" ? "Disputed. The arbiter decides." : "Confirmed. The payment is released to the merchant."} />
+    </li>
+  );
+}
