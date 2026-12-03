@@ -150,6 +150,13 @@ func (d *db) cursor(ctx context.Context) (int64, error) {
 	return n, err
 }
 
+// hasQuotes reports whether this merchant ever quoted in this database.
+func (d *db) hasQuotes(ctx context.Context) (bool, error) {
+	var ok bool
+	err := d.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM air_quotes WHERE merchant = $1)`, d.merchant).Scan(&ok)
+	return ok, err
+}
+
 type querier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }

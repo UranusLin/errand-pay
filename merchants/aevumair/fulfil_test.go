@@ -837,3 +837,59 @@ func TestUnit_disputeRefundedCancelRetriedBySweep(t *testing.T) {
 		t.Fatalf("after retry %+v", v)
 	}
 }
+
+// Final wave M2: a fresh merchant database (no cursor, no quotes) starts its
+// log cursor at head - confirmations instead of the deployment block: no
+// order of its own can exist before its first quote.
+func TestUnit_freshDatabaseStartsCursorAtHead(t *testing.T) {
+	e := newUnit(t)
+	// An order from before this database existed (another deployment's
+	// database, say) sits below the head: it is not scanned.
+	old := e.w.createOrder(e.vault, e.cfg.Merchant, common.Hash{0x43}, big.NewInt(5), e.w.now()+3600)
+	e.w.mu.Lock()
+	e.w.head = 3000
+	e.w.mu.Unlock()
+	if err := e.s.PollOnce(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := e.s.store.cursor(e.ctx)
+	if err != nil || cur != 3000 {
+		t.Fatalf("cursor=%d err=%v, want 3000 (head - 0 confirmations)", cur, err)
+	}
+	if _, err := e.s.store.order(e.ctx, old); err == nil {
+		t.Fatal("an order below the starting head was ingested")
+	}
+	if !strings.Contains(e.logs.String(), "level=INFO") || !strings.Contains(e.logs.String(), "starting the order log cursor at the chain head") {
+		t.Fatalf("no INFO about the cursor start:\n%s", e.logs.String())
+	}
+	// Orders after that are seen as usual.
+	key := e.pay(e.quote("off_tpe_1"))
+	e.mustPass()
+	if e.state(key) != stFulfilled {
+		t.Fatalf("state %s", e.state(key))
+	}
+}
+
+// M2: an escrow order with no matching quote that is already Released or
+// Refunded on chain when it is ingested (an old order of an earlier database)
+// is recorded as ignored: no cancel, no ERROR, not stuck.
+func TestUnit_unquotedSettledOrderIsIgnored(t *testing.T) {
+	for _, st := range []EscrowStatus{EscrowRefunded, EscrowReleased} {
+		t.Run(st.String(), func(t *testing.T) {
+			e := newUnit(t)
+			q := e.quote("off_tpe_1") // a quote exists: the cursor starts at the deployment block
+			key := e.w.createOrder(e.vault, e.cfg.Merchant, common.Hash{0x42}, big.NewInt(5), q.Cart.FulfillBy)
+			e.w.mu.Lock()
+			e.w.orders[key].Status = st
+			e.w.mu.Unlock()
+			e.mustPass()
+			v := e.view(key)
+			if v.State != stCancelled || v.CancelTx != nil || e.w.sendCount("cancel") != 0 {
+				t.Fatalf("view %+v", v)
+			}
+			if strings.Contains(e.logs.String(), "level=ERROR") {
+				t.Fatalf("ERROR logged:\n%s", e.logs.String())
+			}
+		})
+	}
+}

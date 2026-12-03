@@ -29,6 +29,17 @@ func (s *Service) PollOnce(ctx context.Context) error {
 	last, err := s.store.cursor(ctx)
 	if errors.Is(err, errNotFound) {
 		last = int64(s.chain.StartBlock()) - 1
+		// A database that never quoted cannot have orders of its own: start
+		// at the head instead of scanning from the deployment block, and
+		// persist the cursor at once.
+		quoted, err := s.store.hasQuotes(ctx)
+		if err != nil {
+			return err
+		}
+		if !quoted && int64(to) > last {
+			s.log.Info("no cursor and no quotes in this database: starting the order log cursor at the chain head", "block", to)
+			return s.store.ingest(ctx, nil, to)
+		}
 	} else if err != nil {
 		return err
 	}
@@ -66,6 +77,14 @@ func (s *Service) classify(ctx context.Context, l OrderCreated) (newOrder, error
 	r := newOrder{Log: l, Status: stFunded}
 	q, err := s.store.quoteByOrderID(ctx, s.store.pool, l.OrderID)
 	if errors.Is(err, errNotFound) {
+		// Already settled on chain (an old order, e.g. from another
+		// database of this merchant key): nothing to refund; record it as
+		// ignored.
+		if o, err := s.chain.EscrowOrder(ctx, l.OrderKey, 0); err == nil && (o.Status == EscrowReleased || o.Status == EscrowRefunded) {
+			r.Status, r.Failure = stCancelled, fNoQuote
+			s.log.Info("escrow order without a quote is already settled on chain; ignored", "orderKey", l.OrderKey.Hex(), "escrowStatus", o.Status.String())
+			return r, nil
+		}
 		r.Status, r.Failure = stCancelling, fNoQuote
 		s.log.Warn("escrow order without a quote; refunding", "orderKey", l.OrderKey.Hex(), "orderId", l.OrderID.Hex())
 		return r, nil
