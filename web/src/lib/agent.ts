@@ -108,6 +108,11 @@ export interface AgentTask {
   failure?: string;
   /** Detail only: the indexed vault task exists and is open (e.g. created after a cancel). */
   chainTaskOpen?: boolean;
+  /**
+   * Detail only: the task has the `chain_task_open` status step (its vault task was created on
+   * chain after it ended here). Absent from older servers: then the step itself is the evidence.
+   */
+  chainTaskNote?: boolean;
 }
 
 export interface ConfirmInput {
@@ -166,6 +171,22 @@ function parseConstraints(v: unknown): Partial<Constraints> | null {
   return c;
 }
 
+const LEGACY_TOKEN_DECIMAL = /^\d{1,30}\.\d{1,6}$/;
+
+/**
+ * `result.amount` is tUSD8 base units (digits only). Rows written before the backend fix carry a
+ * tUSD8 decimal ("1.0458"): a string WITH a decimal point is converted; anything else is dropped.
+ */
+function resultAmount(v: unknown): string {
+  if (isBaseUnits(v)) return v;
+  if (typeof v !== "string" || !LEGACY_TOKEN_DECIMAL.test(v)) return "";
+  try {
+    return parseUnits(v).toString();
+  } catch {
+    return "";
+  }
+}
+
 function parseResult(v: unknown): TaskResult | undefined {
   const o = obj(v);
   if (!o) return undefined;
@@ -174,7 +195,7 @@ function parseResult(v: unknown): TaskResult | undefined {
     merchant: cleanLabel(str(o.merchant, 120) ?? ""),
     flight: cleanLabel(str(o.flight, 120) ?? ""),
     priceUsd: isUsd(o.priceUsd) ? o.priceUsd : "",
-    amount: isBaseUnits(o.amount) ? o.amount : "",
+    amount: resultAmount(o.amount),
     orderKey: isBytes32(o.orderKey) ? o.orderKey : "",
     summary: cleanLabel(str(o.summary, 1000) ?? "", 600),
   };
@@ -203,6 +224,7 @@ export function parseTask(v: unknown): AgentTask | null {
   const failure = str(o.failure, 1000);
   if (failure) t.failure = failure;
   if (typeof o.chainTaskOpen === "boolean") t.chainTaskOpen = o.chainTaskOpen;
+  if (typeof o.chainTaskNote === "boolean") t.chainTaskNote = o.chainTaskNote;
   return t;
 }
 

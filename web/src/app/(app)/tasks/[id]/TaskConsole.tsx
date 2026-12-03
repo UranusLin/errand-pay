@@ -9,7 +9,7 @@ import { StepTimeline } from "@/components/agent/StepTimeline";
 import { TaskMeter } from "@/components/agent/TaskMeter";
 import { OpStatus } from "@/components/OpStatus";
 import { Button, Card, CopyButton, ErrorPanel, ExternalLink, Skeleton, Tick, cx } from "@/components/ui";
-import { consoleMode, constraintsLine, countdown, effectiveStatus, failureRefs, isTaskUuid, isTerminal, type AgentTask } from "@/lib/agent";
+import { consoleMode, constraintsLine, countdown, effectiveStatus, isTaskUuid, isTerminal, type AgentTask } from "@/lib/agent";
 import {
   AGENT_TASKS_KEY,
   agentTaskKey,
@@ -21,12 +21,13 @@ import {
   useTaskSteps,
 } from "@/lib/agentQueries";
 import { apiFetch, errorMessage } from "@/lib/api";
-import { baseToUsd, formatDual, formatToken, formatUsd } from "@/lib/amount";
+import { baseToUsd, formatToken, formatUsd } from "@/lib/amount";
 import { explorerTx } from "@/lib/chain";
 import type { SummaryLine } from "@/lib/describeOp";
 import { useDemoRate } from "@/lib/queries";
 import type { Approval } from "@/lib/approvals";
-import { buildTimeline, finalPaymentRef, pendingApprovals } from "@/lib/timeline";
+import { buildTimeline, finalPaymentRef, pendingApprovals, type PaymentItem } from "@/lib/timeline";
+import { chainTaskCard, failurePayment, resultPrice, type ChainTaskCard, type FailurePayment } from "@/lib/taskCards";
 import { signedTasks } from "@/lib/signedTasks";
 import { useSessionOwner } from "@/lib/session";
 import { useOwnerOp } from "@/lib/useOwnerOp";
@@ -50,7 +51,7 @@ function ConsoleSkeleton() {
   );
 }
 
-function ResultCard({ t, rate }: { t: AgentTask; rate: string | null }) {
+function ResultCard({ t, rate, paidBase }: { t: AgentTask; rate: string | null; paidBase: string | null }) {
   const r = t.result;
   if (!r) {
     return (
@@ -59,7 +60,7 @@ function ResultCard({ t, rate }: { t: AgentTask; rate: string | null }) {
       </Card>
     );
   }
-  const price = r.priceUsd && r.amount ? (rate ? formatDual(r.priceUsd, r.amount, rate) : `$${r.priceUsd} → ${formatToken(r.amount)}`) : "";
+  const price = resultPrice(r, rate, paidBase);
   return (
     <section data-testid="task-result" aria-label="Booking" className="relative overflow-hidden rounded-md border border-leash/60 bg-sheet shadow-lift">
       <span aria-hidden className="absolute inset-y-0 left-0 w-1.5 bg-leash" />
@@ -77,7 +78,11 @@ function ResultCard({ t, rate }: { t: AgentTask; rate: string | null }) {
             {r.flight && r.merchant ? " with " : null}
             {r.merchant ? <span className="font-medium">{r.merchant}</span> : null}
           </p>
-          {price ? <p className="num mt-1 text-sm text-ink-2">{price}</p> : null}
+          {price ? (
+            <p className="num mt-1 text-sm text-ink-2" data-testid="result-price">
+              {price}
+            </p>
+          ) : null}
         </div>
         <div className="flex flex-col items-start gap-2 text-sm sm:items-end">
           {r.orderKey ? (
@@ -99,26 +104,24 @@ function ResultCard({ t, rate }: { t: AgentTask; rate: string | null }) {
   );
 }
 
-function FailureCard({ t, status, paymentOrderKey }: { t: AgentTask; status: string; paymentOrderKey: string | null }) {
-  const refs = failureRefs(t.failure);
-  const orderKey = paymentOrderKey ?? refs.orderKey ?? null;
+function FailureCard({ t, status, payment }: { t: AgentTask; status: string; payment: FailurePayment | null }) {
   const title = status === "failed" ? "The run failed" : status === "cancelled" ? "The run was cancelled" : "The task expired";
   return (
     <section data-testid="task-failure" className="rounded-md border border-rule bg-sheet p-5">
       <p className="font-medium text-ink">{title}</p>
       {t.failure ? <p className="mt-1 max-w-prose text-sm break-words text-ink-2">{t.failure}</p> : null}
-      {orderKey ? (
-        <p className="mt-2 text-sm">
+      {payment?.kind === "paid" ? (
+        <p className="mt-2 text-sm" data-testid="failure-payment">
           A payment was made.{" "}
-          <Link href={`/orders#order-${orderKey}`} className="font-semibold text-ink underline underline-offset-4">
+          <Link href={payment.orderKey ? `/orders#order-${payment.orderKey}` : "/orders"} className="font-semibold text-ink underline underline-offset-4">
             Check the order
           </Link>
         </p>
-      ) : refs.relayTxId || refs.approvalId || refs.relayPending ? (
-        <p className="mt-2 text-sm text-ink-2">
+      ) : payment?.kind === "pending" ? (
+        <p className="mt-2 text-sm text-ink-2" data-testid="failure-payment">
           A payment may still be pending.{" "}
-          <Link href={refs.approvalId ? "/approvals" : "/orders"} className="font-semibold text-ink underline underline-offset-4">
-            {refs.approvalId ? "Check approvals" : "Check orders"}
+          <Link href={payment.to === "approvals" ? "/approvals" : "/orders"} className="font-semibold text-ink underline underline-offset-4">
+            {payment.to === "approvals" ? "Check approvals" : "Check orders"}
           </Link>
         </p>
       ) : null}
@@ -167,31 +170,35 @@ function CancelRun({ id, label = "Cancel run" }: { id: string; label?: string })
   );
 }
 
-function CloseTask({ t, budgetBase, rate }: { t: AgentTask; budgetBase: string | null; rate: string | null }) {
-  const op = useOwnerOp(useMemo(() => [chainTaskKey(t.taskId!), AGENT_TASKS_KEY] as const, [t.taskId]));
-  const subject: SummaryLine[] = [{ label: "Task", value: t.prompt || "Untitled task", kind: "text" }];
-  if (budgetBase) {
-    const usd = rate ? baseToUsd(budgetBase, rate) : null;
-    subject.push({ label: "Budget", value: `${formatToken(budgetBase)}${usd ? ` ($${usd})` : ""}`, kind: "amount" });
-  }
-  const run = () =>
-    op.run({
-      op: "closeTask",
-      params: { taskId: t.taskId },
-      confirm: {
-        path: `/api/v1/tasks/${encodeURIComponent(t.taskId!)}`,
-        predicate: (b) => !!b && typeof b === "object" && (b as { status?: unknown }).status !== "open",
-      },
-      subject: { lines: subject },
-    });
+type CloseOp = ReturnType<typeof useOwnerOp>;
+
+/**
+ * Close the vault task. The op lives in the console (not here) so its outcome stays on screen
+ * after the chain read reports the task closed and the button itself is gone.
+ */
+function CloseTask({ op, run, kind }: { op: CloseOp; run: () => void; kind: ChainTaskCard }) {
+  const st = op.state.state;
+  // One click: disabled while signing/relaying, and once it is on chain (until the read catches up).
+  const done = st === "mined-not-indexed" || st === "indexed";
   return (
     <div data-testid="close-task">
-      <p className="text-sm text-ink">Reclaim the unspent budget</p>
-      <p className="mt-0.5 text-xs text-ink-2">Closing the task on chain ends its session key and frees what it did not commit.</p>
-      <Button variant="secondary" className="mt-3" busy={op.busy} onClick={() => void run()}>
-        Close task
-      </Button>
-      <OpStatus state={op.state} success="Task closed. Its unspent budget is free again." onRetry={() => void run()} />
+      {kind === "close-succeeded" ? (
+        <>
+          <p className="text-sm text-ink">Reclaim the unspent budget</p>
+          <p className="mt-0.5 text-xs text-ink-2">Closing the task on chain ends its session key and frees what it did not commit.</p>
+        </>
+      ) : kind === "close-ended" ? (
+        <>
+          <p className="text-sm text-ink">Its vault task is still open on chain. Close it to reclaim the unspent budget.</p>
+          <p className="mt-0.5 text-xs text-ink-2">Closing the task on chain ends its session key and frees what it did not commit.</p>
+        </>
+      ) : null}
+      {kind ? (
+        <Button variant="secondary" className="mt-3" busy={op.busy} disabled={done} onClick={run}>
+          Close task
+        </Button>
+      ) : null}
+      <OpStatus state={op.state} success="Task closed. Its unspent budget is free again." onRetry={run} />
     </div>
   );
 }
@@ -249,6 +256,14 @@ function Console({ id }: { id: string }) {
   const waitingNow = waiting.filter((p) => !(p.approvalId && seen.map.has(p.approvalId) && approvalMap && !approvalMap.has(p.approvalId)));
   const ref = finalPaymentRef(items);
 
+  // Close task: one op for the console, refreshing the chain task, the lists and this task.
+  const closeOp = useOwnerOp(useMemo(() => [chainTaskKey(t?.taskId ?? "none"), AGENT_TASKS_KEY, agentTaskKey(id)] as const, [t?.taskId, id]));
+  const card = t && status ? chainTaskCard(t, status, chain.data, items) : null;
+  // Keep the card (and its outcome strip) after the read reports the task closed.
+  const [lastCard, setLastCard] = useState<ChainTaskCard>(null);
+  if (card && card !== lastCard) setLastCard(card);
+  const shownCard = card ?? (closeOp.state.state !== "idle" ? lastCard : null);
+
   if (task.isPending) return <ConsoleSkeleton />;
   if (task.isError || !t || !status) return <ListError error={task.error} onRetry={() => task.refetch()} />;
 
@@ -256,8 +271,24 @@ function Console({ id }: { id: string }) {
   const c = chain.data;
   const left = countdown(t.expiresAt, now);
   const chainOpen = c?.status === "open";
-  // Cancelled / expired here, but the vault task was created on chain anyway (API flag).
-  const chainOrphan = (status === "cancelled" || status === "expired") && t.chainTaskOpen === true && !!t.taskId;
+  const budgetBase = c?.budget ?? null;
+  const runClose = () => {
+    const subject: SummaryLine[] = [{ label: "Task", value: t.prompt || "Untitled task", kind: "text" }];
+    if (budgetBase) {
+      const usd = rate ? baseToUsd(budgetBase, rate) : null;
+      subject.push({ label: "Budget", value: `${formatToken(budgetBase)}${usd ? ` ($${usd})` : ""}`, kind: "amount" });
+    }
+    void closeOp.run({
+      op: "closeTask",
+      params: { taskId: t.taskId },
+      confirm: {
+        path: `/api/v1/tasks/${encodeURIComponent(t.taskId!)}`,
+        predicate: (b) => !!b && typeof b === "object" && (b as { status?: unknown }).status !== "open",
+      },
+      subject: { lines: subject },
+    });
+  };
+  const paid = items.find((i): i is PaymentItem => i.type === "payment" && i.look === "paid");
 
   return (
     <div>
@@ -299,14 +330,14 @@ function Console({ id }: { id: string }) {
         </div>
       ) : null}
 
-      {chainOrphan ? (
+      {shownCard === "orphan" ? (
         <section className="mb-8 rounded-md border-2 border-pending bg-pending-soft p-5" data-testid="chain-task-open" aria-labelledby="chain-task-open-title">
           <p id="chain-task-open-title" className="text-lg font-semibold text-ink">
             This task exists on chain. Close it to reclaim its budget.
           </p>
           <p className="mt-1 text-sm text-ink-2">It was created on chain after it ended here, so no agent will run it and its budget stays reserved until you close it.</p>
           <div className="mt-4">
-            <CloseTask t={t} budgetBase={c?.budget ?? null} rate={rate} />
+            <CloseTask op={closeOp} run={runClose} kind={card} />
           </div>
         </section>
       ) : null}
@@ -383,11 +414,11 @@ function Console({ id }: { id: string }) {
         <div className="order-2 min-w-0 lg:order-1">
           {status === "succeeded" ? (
             <div className="mb-8">
-              <ResultCard t={t} rate={rate} />
+              <ResultCard t={t} rate={rate} paidBase={paid?.amountBaseUnits ?? null} />
             </div>
           ) : terminal ? (
             <div className="mb-8">
-              <FailureCard t={t} status={status} paymentOrderKey={ref?.orderKey ?? null} />
+              <FailureCard t={t} status={status} payment={failurePayment(ref, t.failure)} />
             </div>
           ) : null}
           {mode === "unknown" || mode === "not-started" || mode === "not-signed-here" ? null : (
@@ -435,9 +466,9 @@ function Console({ id }: { id: string }) {
             )}
           </Card>
           )}
-          {terminal && t.taskId && chainOpen && !chainOrphan ? (
+          {shownCard === "close-ended" || shownCard === "close-succeeded" ? (
             <Card>
-              <CloseTask t={t} budgetBase={c?.budget ?? null} rate={rate} />
+              <CloseTask op={closeOp} run={runClose} kind={card} />
             </Card>
           ) : null}
           {c && !chainOpen ? <p className="text-xs text-ink-2">The vault task is {c.status === "revoked" ? "revoked" : "closed"} on chain.</p> : null}
