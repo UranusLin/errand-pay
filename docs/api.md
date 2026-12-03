@@ -198,7 +198,7 @@ The resume point is the `Last-Event-ID` header or, for a browser `EventSource` (
 
 ## Agent
 
-The agent turns a sentence into a task draft, the owner confirms and signs it, and an AI run then books a flight by paying through the owner's vault (the vault enforces the owner's limits on chain). Everything below needs the owner session cookie. POSTs also pass the origin check, the per-IP limit and a per-owner limit (20 requests/min); `owner` and `vault` in any body are rejected (400), the owner is always the session's. Unknown or foreign task ids are the same 404.
+The agent turns a sentence into a task draft, the owner confirms and signs it, and an AI run then books a flight by paying through the owner's vault (the vault enforces the owner's limits on chain). Everything below needs the owner session cookie. POSTs also pass the origin check, the per-IP limit and a per-owner bucket: `POST /v1/agent/tasks` 6 requests/min (each is a paid model call), confirm and cancel 20/min; `owner` and `vault` in any body are rejected (400), the owner is always the session's. Unknown or foreign task ids are the same 404.
 
 When the agent is disabled (`ERRAND_AGENT_ENABLED=false`) or lacks configuration, every `/v1/agent/*` route answers `503 urn:errand:problem:agent-unavailable` whose `detail` names the missing variables (names only, e.g. `ANTHROPIC_API_KEY, ERRAND_AGENT_KEY_SECRET`); the rest of the API is unaffected.
 
@@ -207,14 +207,14 @@ When the agent is disabled (`ERRAND_AGENT_ENABLED=false`) or lacks configuration
 `constraints` is the model's unreviewed proposal while `status` is `draft`, and the owner-confirmed value (the one whose keccak256 is the intent's `constraintsHash`) from `awaiting_signature` on.
 
 ### POST /v1/agent/tasks
-Draft a task. Checks the run caps first (a rejected request costs no model call), then asks the model to parse the prompt (1-500 characters). Merchant base URLs are never returned.
+Draft a task. Checks, in order and before any model call: prompt validity, the run caps, then the draft caps. The draft caps count rows created in the last rolling 24 h (every draft is a row): at most `ERRAND_AGENT_DRAFTS_PER_OWNER_DAY` (default 30) per owner and `ERRAND_AGENT_DRAFTS_GLOBAL_DAY` (default 500) overall. The check is not atomic with the insert, so concurrent requests can overshoot by at most what the 6/min bucket lets through. Then asks the model to parse the prompt (1-500 characters). Merchant base URLs are never returned.
 ```
 POST {"prompt":"Fly TPE to NRT on 12/20, budget 300"}
 200 {"id":"5b0c...","draft":{"constraints":{"kind":"flight","origin":"TPE","destination":"NRT","date":"2026-12-20","cabin":"economy","adults":1,"maxStops":1,"note":""},
      "budgetUsd":"300.00","merchants":[{"name":"Aevum Air","merchant":"0x..","rate":"0.01","allowlisted":true,"rateMismatch":false}],
      "questions":[],"warnings":["Assumed: economy, 1 adult, up to 1 stop - change if needed"]}}
 400 validation-failed {"fields":[{"field":"prompt","message":"empty"}]}
-429 agent-runs-hourly | agent-runs-daily  (Retry-After)
+429 agent-runs-hourly | agent-runs-daily | agent-drafts-daily | agent-drafts-global  (Retry-After)
 ```
 
 ### POST /v1/agent/tasks/{id}/confirm
@@ -224,7 +224,7 @@ POST {"constraints":{...},"budgetUsd":"300.00","maxPerPurchaseUsd":"200.00","mer
 200 {"taskId":"0x..","sessionKey":"0x..","intentHash":"0x..","budget":"3000000","maxPerPurchase":"2000000","expiry":1796000000,
      "merchants":["0x.."],"rate":"0.01","prepared":{"typedData":{...},"nonce":"4","deadline":"1796000000","data":"0x.."}}
 ```
-Errors: 400 `validation-failed` (with `fields`, also for a merchant the directory does not offer); 400 `agent-merchant-not-allowed` (detail lists the addresses; skip with `allowBlockedDemo`); 404 unknown/foreign task; 409 `vault-not-deployed`; 409 `agent-task-status` (only `draft`/`awaiting_signature` can be confirmed); 409 `agent-intent-expired` (an identical re-confirm after the prepared intent expired); 409 `agent-conflict` (concurrent confirm; retry).
+Errors: 400 `validation-failed` (with `fields`); 400 `agent-merchant-not-allowed` (a merchant that is not on the vault allowlist, skippable with `allowBlockedDemo`, or that the directory does not offer; the detail names the addresses); 404 unknown/foreign task; 409 `vault-not-deployed`; 409 `agent-task-status` (only `draft`/`awaiting_signature` can be confirmed, or a concurrent cancel/expiry moved the task while it was confirmed); 409 `agent-intent-expired` (an identical re-confirm after the prepared intent expired); 409 `agent-conflict` (concurrent confirm; retry).
 
 ### GET /v1/agent/tasks?limit=20, GET /v1/agent/tasks/{id}
 `limit` 1-100. Newest first.
@@ -259,13 +259,13 @@ Stops the run and wipes the session key; it does not touch the chain (close or r
 ```
 
 ### GET /v1/agent/merchants
-The merchants the agent can use, with the caller's allowlist state (60 requests/min per owner). Base URLs are not returned.
+The merchants the agent can use, with the caller's allowlist state (60 requests/min per owner). Base URLs are not returned. The directory is read at most every 30 s per process; a merchant whose info call fails is left out of the list.
 ```
 200 {"items":[{"name":"Aevum Air","merchant":"0x..","rate":"0.01","allowlisted":true,"rateMismatch":false}]}
 ```
 
 ### GET /v1/agent/orders/{orderKey}
-Status of an order of the caller's vault, proxied from its merchant (60 requests/min per owner). The merchant is the one in the indexed order and its URL comes from the server's directory, never from the request. An unknown, malformed or foreign `orderKey` is a 404; a merchant that is unreachable, slow (5 s) or returns something unusable is a `502 merchant-unavailable` without the upstream text; a merchant that does not know the order yet gives a 404. `failure` is one of the merchant's stable codes or `other`.
+Status of an order of the caller's vault, proxied from its merchant (60 requests/min per owner). The merchant is the one in the indexed order and its URL comes from the server's directory (30 s cache; a merchant whose info call failed keeps its last known URL), never from the request. An unknown, malformed or foreign `orderKey` is a 404; a merchant that is unreachable, slow (5 s) or returns something unusable is a `502 merchant-unavailable` without the upstream text; a merchant that does not know the order yet gives a 404. `failure` is one of the merchant's stable codes or `other`.
 ```
 200 {"status":"booking","failure":"rebooking","bookingReference":"ABC123","quotedOfferId":"off_..","duffelOfferId":"off_..","rebooked":true}
 ```
@@ -289,10 +289,14 @@ Merchant `status` values: `quoted`, `expired`, `funded`, `booking`, `fulfilled`,
 | `agent-unavailable` | 503 | agent disabled or not configured; `detail` names the missing variables |
 | `agent-runs-hourly` | 429 | the owner started the maximum number of runs in the last hour (`Retry-After`) |
 | `agent-runs-daily` | 429 | the service-wide daily run limit was reached (`Retry-After`) |
+| `agent-drafts-daily` | 429 | the owner created the maximum number of drafts in the last 24 h (`Retry-After: 3600`) |
+| `agent-drafts-global` | 429 | the service-wide 24 h draft limit was reached (`Retry-After: 3600`) |
 | `agent-too-many-streams` | 429 | more than 4 open streams for this owner |
 | `validation-failed` | 400 | invalid input; `fields` lists `{field, message}` |
 | `agent-merchant-not-allowed` | 400 | a chosen merchant is not on the vault's payee allowlist |
-| `agent-task-status` | 409 | the task's status does not allow this |
+| `agent-task-status` | 409 | the task's status does not allow this (also: changed by a concurrent cancel/expiry during confirm) |
 | `agent-intent-expired` | 409 | the prepared intent has expired |
 | `agent-conflict` | 409 | the task was changed concurrently |
 | `merchant-unavailable` | 502 | the merchant could not be reached or returned an unusable reply |
+
+**Operator note.** A missing `ERRAND_AGENT_KEY_SECRET` or `ANTHROPIC_API_KEY` only disables the agent (one WARN naming the variables; routes answer 503). A secret that is set but malformed (`ERRAND_AGENT_KEY_SECRET` not base64 of 32 bytes) is an operator error and stops `errand serve` at start-up with a message naming the variable.

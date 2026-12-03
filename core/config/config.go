@@ -36,12 +36,15 @@ type Config struct {
 
 	// Agent settings. None of the secrets is required by Load: the API runs
 	// without the agent (see AgentReady).
-	AgentEnabled       bool     // ERRAND_AGENT_ENABLED (default true)
-	AgentKeySecret     string   // ERRAND_AGENT_KEY_SECRET (base64 of 32 bytes; encrypts session keys; never logged)
-	AgentModel         string   // ERRAND_AGENT_MODEL (default claude-sonnet-5-5)
-	AgentMaxRunsPerDay uint64   // ERRAND_AGENT_MAX_RUNS_PER_DAY (1..100000, default 200)
-	AnthropicAPIKey    string   // ANTHROPIC_API_KEY (never logged)
-	AirURLs            []string // ERRAND_AIR_URLS (comma-separated merchant base URLs, at most 8)
+	AgentEnabled       bool   // ERRAND_AGENT_ENABLED (default true)
+	AgentKeySecret     string // ERRAND_AGENT_KEY_SECRET (base64 of 32 bytes; encrypts session keys; never logged)
+	AgentModel         string // ERRAND_AGENT_MODEL (default claude-sonnet-5-5)
+	AgentMaxRunsPerDay uint64 // ERRAND_AGENT_MAX_RUNS_PER_DAY (1..100000, default 200)
+	AnthropicAPIKey    string // ANTHROPIC_API_KEY (never logged)
+	// Draft caps (rolling 24 h; every draft is a paid model call).
+	AgentDraftsPerOwnerDay uint64   // ERRAND_AGENT_DRAFTS_PER_OWNER_DAY (1..100000, default 30)
+	AgentDraftsGlobalDay   uint64   // ERRAND_AGENT_DRAFTS_GLOBAL_DAY (1..100000, default 500)
+	AirURLs                []string // ERRAND_AIR_URLS (comma-separated merchant base URLs, at most 8)
 }
 
 const (
@@ -121,6 +124,12 @@ func Load() (Config, error) {
 	c.AnthropicAPIKey = os.Getenv("ANTHROPIC_API_KEY")
 	if c.AgentMaxRunsPerDay, err = uintVar("ERRAND_AGENT_MAX_RUNS_PER_DAY", 200); err != nil || c.AgentMaxRunsPerDay == 0 || c.AgentMaxRunsPerDay > maxAgentRunsPerDay {
 		errs = append(errs, fmt.Errorf("ERRAND_AGENT_MAX_RUNS_PER_DAY must be an integer from 1 to %d", maxAgentRunsPerDay))
+	}
+	if c.AgentDraftsPerOwnerDay, err = uintVar("ERRAND_AGENT_DRAFTS_PER_OWNER_DAY", 30); err != nil || c.AgentDraftsPerOwnerDay == 0 || c.AgentDraftsPerOwnerDay > maxAgentRunsPerDay {
+		errs = append(errs, fmt.Errorf("ERRAND_AGENT_DRAFTS_PER_OWNER_DAY must be an integer from 1 to %d", maxAgentRunsPerDay))
+	}
+	if c.AgentDraftsGlobalDay, err = uintVar("ERRAND_AGENT_DRAFTS_GLOBAL_DAY", 500); err != nil || c.AgentDraftsGlobalDay == 0 || c.AgentDraftsGlobalDay > maxAgentRunsPerDay {
+		errs = append(errs, fmt.Errorf("ERRAND_AGENT_DRAFTS_GLOBAL_DAY must be an integer from 1 to %d", maxAgentRunsPerDay))
 	}
 	if c.AirURLs, err = urlList("ERRAND_AIR_URLS", "http://localhost:8090", maxAirURLs); err != nil {
 		errs = append(errs, err)

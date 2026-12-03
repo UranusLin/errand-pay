@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/UranusLin/errand-pay/agent"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -88,6 +90,8 @@ type Deps struct {
 	AgentMissing []string
 	// AgentPollInterval is how often an agent stream polls the store (default 1s).
 	AgentPollInterval time.Duration
+	// AgentDraftStreamMax ends an agent stream on a task that stays draft (default 10m).
+	AgentDraftStreamMax time.Duration
 	// HTTPClient is used to reach merchants for the order proxy (default: a
 	// plain client; redirects are never followed and calls time out in 5s).
 	HTTPClient *http.Client
@@ -115,14 +119,20 @@ type Server struct {
 	maxVaults   uint64
 	maxRelays   uint64
 
-	agent        Agent
-	agentMissing []string
-	agentPoll    time.Duration
-	orderClient  *http.Client
-	agentLim     *limiter // owner POSTs of the agent API
-	agentReadLim *limiter // merchants and orders
-	streamMu     sync.Mutex
-	streams      map[string]int // open agent streams per owner
+	agent          Agent
+	agentMissing   []string
+	agentPoll      time.Duration
+	orderClient    *http.Client
+	agentLim       *limiter // owner confirm/cancel
+	agentDraftLm   *limiter // owner POST /v1/agent/tasks (paid model call)
+	mcMu           sync.Mutex
+	mcAt           time.Time
+	mcFresh        []agent.MerchantInfo
+	mcByAddr       map[common.Address]agent.MerchantInfo
+	draftStreamMax time.Duration
+	agentReadLim   *limiter // merchants and orders
+	streamMu       sync.Mutex
+	streams        map[string]int // open agent streams per owner
 }
 
 // New validates d and builds the HTTP handler.
@@ -165,6 +175,11 @@ func New(d Deps) (http.Handler, error) {
 	s.prepLim = newLimiter(ownerPreparesPerMinute, s.now)
 	s.agentLim = newLimiter(agentRequestsPerMinute, s.now)
 	s.agentReadLim = newLimiter(agentReadsPerMinute, s.now)
+	s.agentDraftLm = newLimiter(agentDraftsPerMinute, s.now)
+	s.draftStreamMax = d.AgentDraftStreamMax
+	if s.draftStreamMax <= 0 {
+		s.draftStreamMax = defaultDraftStreamMax
+	}
 	s.maxVaults, s.maxRelays = d.Config.MaxVaultsPerDay, d.Config.MaxRelaysPerDay
 	if s.maxVaults == 0 {
 		s.maxVaults = defaultMaxVaultsPerDay
@@ -215,9 +230,9 @@ func (s *Server) routes() http.Handler {
 				r.Get("/tasks/{id}/stream", s.handleAgentStream)
 				r.With(s.ownerLimit(s.agentReadLim)).Get("/merchants", s.handleAgentMerchants)
 				r.With(s.ownerLimit(s.agentReadLim)).Get("/orders/{orderKey}", s.handleAgentOrder)
+				r.With(s.sameOrigin, s.ipLimit, s.ownerLimit(s.agentDraftLm)).Post("/tasks", s.handleAgentDraft)
 				r.Group(func(r chi.Router) {
 					r.Use(s.sameOrigin, s.ipLimit, s.ownerLimit(s.agentLim))
-					r.Post("/tasks", s.handleAgentDraft)
 					r.Post("/tasks/{id}/confirm", s.handleAgentConfirm)
 					r.Post("/tasks/{id}/cancel", s.handleAgentCancel)
 				})

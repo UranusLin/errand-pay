@@ -49,10 +49,12 @@ Configuration is read from `ERRAND_*` environment variables (`core/config`):
 | `ERRAND_MAX_RELAYS_PER_DAY` | `5000` | all sponsored relay transactions per 24 h |
 | `ERRAND_MAX_GAS` | `6000000` | gas ceiling per sponsored transaction (100000-30000000), applied to the gas limit actually sent (estimate x 1.2); a call above it fails with `GasLimitTooHigh` and uses no nonce |
 | `ERRAND_AGENT_ENABLED` | `true` | enable the agent feature |
-| `ERRAND_AGENT_KEY_SECRET` | optional (needed to run the agent) | base64 of 32 random bytes (`openssl rand -base64 32`); encrypts session keys at rest, never logged; losing it orphans stored keys of running tasks |
+| `ERRAND_AGENT_KEY_SECRET` | optional (needed to run the agent) | a set but malformed value stops `serve` at start-up (a missing one only disables the agent); base64 of 32 random bytes (`openssl rand -base64 32`); encrypts session keys at rest, never logged; losing it orphans stored keys of running tasks |
 | `ANTHROPIC_API_KEY` | optional (needed to run the agent) | Anthropic API key for the agent; never logged |
 | `ERRAND_AGENT_MODEL` | `claude-sonnet-5-5` | model the agent uses |
 | `ERRAND_AGENT_MAX_RUNS_PER_DAY` | `200` | agent runs per 24 h across all owners (1-100000) |
+| `ERRAND_AGENT_DRAFTS_PER_OWNER_DAY` | `30` | task drafts (one paid model call each) per owner per rolling 24 h (1-100000) |
+| `ERRAND_AGENT_DRAFTS_GLOBAL_DAY` | `500` | task drafts per rolling 24 h across all owners (1-100000) |
 | `ERRAND_AIR_URLS` | `http://localhost:8090` | comma-separated merchant (air) base URLs, http(s), at most 8 |
 
 Agent live check (opt-in): `task agent:live` runs `agent/live_test.go`, which sends a handful of real prompts through intent drafting to the Anthropic API. It costs a few cents, needs `ANTHROPIC_API_KEY` in the environment (and `task db:up`), and is skipped unless `ERRAND_LIVE_LLM=1`; the normal test run never calls the API.

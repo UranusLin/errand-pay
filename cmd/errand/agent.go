@@ -67,7 +67,9 @@ func (a agentAdapter) Merchants(ctx context.Context) ([]agent.MerchantInfo, []st
 
 func (a agentAdapter) DemoRate() string { return agent.DefaultRate }
 
-// buildAgent wires the agent. Only called after agentGate said yes.
+// buildAgent wires the agent. Only called after agentGate said yes. A set but
+// malformed ERRAND_AGENT_KEY_SECRET is an operator error and fails fast (config
+// loading already rejects it); only a missing secret degrades to "no agent".
 func buildAgent(cfg config.Config, log *slog.Logger, c *chain.Client, st *store.Store, rl *relayer.Relayer, ix *indexer.Indexer) (*agentRuntime, error) {
 	kv, err := agent.NewKeyVault(cfg.AgentKeySecret)
 	if err != nil {
@@ -88,5 +90,6 @@ func buildAgent(cfg config.Config, log *slog.Logger, c *chain.Client, st *store.
 	if err != nil {
 		return nil, fmt.Errorf("agent: %w", err)
 	}
+	svc.SetDraftLimits(agent.DraftLimits{PerOwnerDay: int(min(cfg.AgentDraftsPerOwnerDay, 100_000)), GlobalDay: int(min(cfg.AgentDraftsGlobalDay, 100_000))})
 	return &agentRuntime{svc: svc, api: agentAdapter{Service: svc, store: astore, dir: dir}}, nil
 }

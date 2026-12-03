@@ -27,6 +27,8 @@ import (
 // Deps.Agent means the agent is disabled or not configured.
 type Agent interface {
 	CheckRunCaps(ctx context.Context, owner common.Address) error
+	// CheckDraftCaps bounds the paid draft calls (ErrDraftsDaily / ErrDraftsGlobal).
+	CheckDraftCaps(ctx context.Context, owner common.Address) error
 	DraftIntent(ctx context.Context, owner common.Address, prompt string) (uuid.UUID, agent.Draft, error)
 	Confirm(ctx context.Context, owner common.Address, id uuid.UUID, in agent.ConfirmInput) (agent.PreparedCreate, error)
 	Cancel(ctx context.Context, owner common.Address, id uuid.UUID) error
@@ -43,7 +45,8 @@ type Agent interface {
 }
 
 const (
-	agentRequestsPerMinute = 20 // per owner: POSTs (they call the model or write)
+	agentRequestsPerMinute = 20 // per owner: confirm and cancel
+	agentDraftsPerMinute   = 6  // per owner: POST /v1/agent/tasks (a paid model call)
 	agentReadsPerMinute    = 60 // per owner: merchants and orders (they reach merchants)
 
 	maxStreamsPerOwner = 4
@@ -52,6 +55,9 @@ const (
 	maxStepsLimit      = 200
 	maxTasksLimit      = 100
 	agentDraftDeadline = 90 * time.Second
+
+	merchantCacheTTL      = 30 * time.Second
+	defaultDraftStreamMax = 10 * time.Minute
 
 	orderProxyTimeout = 5 * time.Second
 	orderProxyMaxBody = 64 << 10
@@ -62,6 +68,8 @@ const (
 	slugAgentUnavailable   = "agent-unavailable"
 	slugAgentRunsHourly    = "agent-runs-hourly"
 	slugAgentRunsDaily     = "agent-runs-daily"
+	slugAgentDraftsDaily   = "agent-drafts-daily"
+	slugAgentDraftsGlobal  = "agent-drafts-global"
 	slugAgentMerchantDeny  = "agent-merchant-not-allowed"
 	slugAgentIntentExpired = "agent-intent-expired"
 	slugAgentStatus        = "agent-task-status"
@@ -251,6 +259,10 @@ func (s *Server) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
 		s.agentCapError(w, r, err)
 		return
 	}
+	if err := s.agent.CheckDraftCaps(r.Context(), owner); err != nil {
+		s.agentCapError(w, r, err)
+		return
+	}
 	// The model call can outlast the server's plain-response write deadline.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(agentDraftDeadline + 10*time.Second))
 	ctx, cancel := context.WithTimeout(r.Context(), agentDraftDeadline)
@@ -269,6 +281,10 @@ func (s *Server) agentCapError(w http.ResponseWriter, r *http.Request, err error
 		tooManyRequests(w, r, slugAgentRunsHourly, 900, "this owner already started the maximum number of agent runs in the last hour; try again later")
 	case errors.Is(err, agent.ErrRunsDaily):
 		tooManyRequests(w, r, slugAgentRunsDaily, 3600, "the service reached its daily limit of agent runs; try again later")
+	case errors.Is(err, agent.ErrDraftsDaily):
+		tooManyRequests(w, r, slugAgentDraftsDaily, 3600, "this owner already created the maximum number of task drafts in the last 24 hours; try again later")
+	case errors.Is(err, agent.ErrDraftsGlobal):
+		tooManyRequests(w, r, slugAgentDraftsGlobal, 3600, "the service reached its daily limit of task drafts; try again later")
 	case errors.Is(err, agent.ErrRunnerDisabled):
 		problem(w, r, http.StatusServiceUnavailable, slugAgentUnavailable, "Service Unavailable", "the agent runner is not configured")
 	default:
@@ -295,6 +311,8 @@ func (s *Server) agentInputError(w http.ResponseWriter, r *http.Request, err err
 			Type: slugValidation, Title: "Bad Request", Status: http.StatusBadRequest,
 			Detail: "the request has invalid fields", Fields: []FieldProblem{{Field: "prompt", Message: pe.Reason}},
 		})
+	case errors.As(err, &ve) && isUnknownMerchant(ve):
+		problem(w, r, http.StatusBadRequest, slugAgentMerchantDeny, "Bad Request", "merchant not allowed: "+ve.Fields[0].Message)
 	case errors.As(err, &ve):
 		fields := make([]FieldProblem, 0, len(ve.Fields))
 		for _, f := range ve.Fields {
@@ -316,6 +334,9 @@ func (s *Server) agentInputError(w http.ResponseWriter, r *http.Request, err err
 	case errors.As(err, &se):
 		problem(w, r, http.StatusConflict, slugAgentStatus, "Conflict",
 			fmt.Sprintf("the task is %s; only draft or awaiting_signature tasks can be confirmed", se.Status))
+	case errors.Is(err, agent.ErrBadTransition):
+		// A concurrent cancel or expiry moved the task while it was confirmed.
+		problem(w, r, http.StatusConflict, slugAgentStatus, "Conflict", "the task changed status while it was being confirmed (cancelled or expired); fetch it and start over if needed")
 	case errors.Is(err, agent.ErrIntentExpired):
 		problem(w, r, http.StatusConflict, slugAgentIntentExpired, "Conflict", "the prepared intent has expired; change the expiry or submit different input to start over")
 	case errors.Is(err, agent.ErrConflict):
@@ -327,6 +348,14 @@ func (s *Server) agentInputError(w http.ResponseWriter, r *http.Request, err err
 	default:
 		s.serviceError(w, r, err)
 	}
+}
+
+// isUnknownMerchant detects the error Confirm returns for a merchant the
+// directory does not offer: the only error on the single field "merchants"
+// with that reason (the agent package has no distinct type for it).
+func isUnknownMerchant(ve *agent.ValidationError) bool {
+	return len(ve.Fields) == 1 && ve.Fields[0].Field == "merchants" &&
+		strings.HasPrefix(ve.Fields[0].Message, "not offered by any configured merchant")
 }
 
 // ---- POST /v1/agent/tasks/{id}/confirm ----
@@ -510,13 +539,54 @@ func (s *Server) callerMerchants(ctx context.Context, owner common.Address) ([]a
 			allowed[p.Payee] = true
 		}
 	}
-	list, _ := s.agent.Merchants(ctx)
+	list := s.directoryList(ctx)
 	rate := s.agent.DemoRate()
 	for i := range list {
 		list[i].Allowlisted = allowed[list[i].Address]
 		list[i].RateMismatch = !sameRate(list[i].Rate, rate)
 	}
 	return list, nil
+}
+
+// directoryList returns the merchants of the last successful directory
+// refresh (copies; callers may set fields). The live directory fans out to
+// every merchant's /air/info, so it is read at most once per merchantCacheTTL.
+func (s *Server) directoryList(ctx context.Context) []agent.MerchantInfo {
+	s.refreshDirectory(ctx)
+	s.mcMu.Lock()
+	defer s.mcMu.Unlock()
+	return append([]agent.MerchantInfo(nil), s.mcFresh...)
+}
+
+// merchantBaseURL resolves a merchant's URL by address. Entries survive a
+// refresh in which that merchant's info call failed (the URL is configuration,
+// not live state), so one merchant being down never breaks another's lookups
+// and its own order endpoint can still be reached.
+func (s *Server) merchantBaseURL(ctx context.Context, addr common.Address) string {
+	s.refreshDirectory(ctx)
+	s.mcMu.Lock()
+	defer s.mcMu.Unlock()
+	return s.mcByAddr[addr].BaseURL
+}
+
+func (s *Server) refreshDirectory(ctx context.Context) {
+	s.mcMu.Lock()
+	defer s.mcMu.Unlock()
+	if !s.mcAt.IsZero() && s.now().Sub(s.mcAt) < merchantCacheTTL {
+		return
+	}
+	list, _ := s.agent.Merchants(ctx)
+	if ctx.Err() != nil {
+		return // an interrupted refresh says nothing about the merchants
+	}
+	s.mcAt = s.now()
+	s.mcFresh = list
+	if s.mcByAddr == nil {
+		s.mcByAddr = map[common.Address]agent.MerchantInfo{}
+	}
+	for _, m := range list {
+		s.mcByAddr[m.Address] = m
+	}
 }
 
 func sameRate(a, b string) bool {
@@ -605,14 +675,7 @@ func (s *Server) handleAgentOrder(w http.ResponseWriter, r *http.Request) {
 	}
 	// The merchant address comes from the indexed order, its URL from the
 	// directory: nothing here is taken from the request.
-	list, _ := s.agent.Merchants(r.Context())
-	base := ""
-	for _, m := range list {
-		if m.Address == *merchant {
-			base = m.BaseURL
-			break
-		}
-	}
+	base := s.merchantBaseURL(r.Context(), *merchant)
 	if base == "" {
 		s.merchantDown(w, r, "no merchant URL is configured for this order's merchant")
 		return
@@ -748,40 +811,67 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 	defer poll.Stop()
 	beat := time.NewTicker(s.heartbeat)
 	defer beat.Stop()
+	started := time.Now()
+	end := func(status agent.Status) {
+		data, _ := json.Marshal(map[string]string{"status": string(status)})
+		_ = write("event: end\ndata: %s\n\n", data)
+	}
+	// wait blocks for one poll interval, sending heartbeats; false = stop.
+	wait := func() bool {
+		for {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-beat.C:
+				if write(": keepalive\n\n") != nil {
+					return false
+				}
+			case <-poll.C:
+				return true
+			}
+		}
+	}
+	failed := false // one store error is retried after a poll interval; two in a row end the stream
+	fail := func(err error) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		s.log.WarnContext(ctx, "agent stream store error", "request_id", requestID(ctx), "err", err, "retry", !failed)
+		if failed {
+			return false
+		}
+		failed = true
+		return wait()
+	}
 	for {
 		terminal := t.Status.Terminal()
 		var err error
 		if last, err = s.drainSteps(ctx, t.ID, last, write); err != nil {
-			if ctx.Err() == nil {
-				s.log.WarnContext(ctx, "agent stream ended", "request_id", requestID(ctx), "err", err)
+			if fail(err) {
+				continue
 			}
 			return
 		}
 		if terminal {
-			data, _ := json.Marshal(map[string]string{"status": string(t.Status)})
-			_ = write("event: end\ndata: %s\n\n", data)
+			end(t.Status)
 			return
 		}
-	wait:
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-beat.C:
-				if write(": keepalive\n\n") != nil {
-					return
-				}
-			case <-poll.C:
-				break wait
-			}
+		if t.Status == agent.StatusDraft && time.Since(started) >= s.draftStreamMax {
+			// A draft may sit for hours; the client reconnects when it moves on.
+			end(t.Status)
+			return
+		}
+		if !wait() {
+			return
 		}
 		cur, err := s.agent.TaskByID(ctx, owner, t.ID)
 		if err != nil {
-			if ctx.Err() == nil {
-				s.log.WarnContext(ctx, "agent stream ended", "request_id", requestID(ctx), "err", err)
+			if fail(err) {
+				continue
 			}
 			return
 		}
+		failed = false // a full poll cycle succeeded
 		t = cur
 	}
 }

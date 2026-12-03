@@ -50,10 +50,48 @@ type fakeAgent struct {
 	confirmIn   []agent.ConfirmInput
 	lastPrompt  string
 	draftOwners []common.Address
+
+	now           func() time.Time // fake clock for draft caps
+	draftTimes    []draftRec
+	perOwnerCap   int
+	globalCap     int
+	capDraftCalls int
+	merchantCalls int
+	listErrs      int // next ListSteps calls that fail
+	taskErrs      int // next TaskByID calls that fail
+}
+
+type draftRec struct {
+	owner common.Address
+	at    time.Time
 }
 
 func newFakeAgent() *fakeAgent {
-	return &fakeAgent{tasks: map[uuid.UUID]agent.Task{}, steps: map[uuid.UUID][]agent.Step{}}
+	return &fakeAgent{tasks: map[uuid.UUID]agent.Task{}, steps: map[uuid.UUID][]agent.Step{}, now: time.Now, perOwnerCap: 30, globalCap: 500}
+}
+
+func (f *fakeAgent) CheckDraftCaps(_ context.Context, owner common.Address) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.capDraftCalls++
+	since := f.now().Add(-24 * time.Hour)
+	mine, all := 0, 0
+	for _, d := range f.draftTimes {
+		if d.at.Before(since) {
+			continue
+		}
+		all++
+		if d.owner == owner {
+			mine++
+		}
+	}
+	if mine >= f.perOwnerCap {
+		return agent.ErrDraftsDaily
+	}
+	if all >= f.globalCap {
+		return agent.ErrDraftsGlobal
+	}
+	return nil
 }
 
 func (f *fakeAgent) CheckRunCaps(context.Context, common.Address) error {
@@ -69,6 +107,7 @@ func (f *fakeAgent) DraftIntent(_ context.Context, owner common.Address, prompt 
 	f.draftCalls++
 	f.lastPrompt = prompt
 	f.draftOwners = append(f.draftOwners, owner)
+	f.draftTimes = append(f.draftTimes, draftRec{owner, f.now()})
 	if f.draftErr != nil {
 		return uuid.Nil, agent.Draft{}, f.draftErr
 	}
@@ -131,6 +170,10 @@ func (f *fakeAgent) TaskByID(_ context.Context, owner common.Address, id uuid.UU
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.getIDs = append(f.getIDs, id)
+	if f.taskErrs > 0 {
+		f.taskErrs--
+		return agent.Task{}, errBoom
+	}
 	t, ok := f.tasks[id]
 	if !ok || t.Owner != owner {
 		return agent.Task{}, agent.ErrNotFound
@@ -157,6 +200,10 @@ func (f *fakeAgent) ListSteps(_ context.Context, id uuid.UUID, after, limit int)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.stepIDs = append(f.stepIDs, id)
+	if f.listErrs > 0 {
+		f.listErrs--
+		return nil, errBoom
+	}
 	var out []agent.Step
 	for _, s := range f.steps[id] {
 		if s.Seq > after && len(out) < limit {
@@ -169,6 +216,7 @@ func (f *fakeAgent) ListSteps(_ context.Context, id uuid.UUID, after, limit int)
 func (f *fakeAgent) Merchants(context.Context) ([]agent.MerchantInfo, []string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.merchantCalls++
 	return append([]agent.MerchantInfo(nil), f.merchants...), nil
 }
 
@@ -206,10 +254,12 @@ func (f *fakeAgent) setStatus(id uuid.UUID, st agent.Status) {
 
 func agentEnv(t *testing.T, fa *fakeAgent, mut ...func(*configT, *depsT)) *env {
 	t.Helper()
-	return newEnv(t, append([]func(*configT, *depsT){func(_ *configT, d *depsT) {
+	e := newEnv(t, append([]func(*configT, *depsT){func(_ *configT, d *depsT) {
 		d.Agent = fa
 		d.AgentPollInterval = 10 * time.Millisecond
 	}}, mut...)...)
+	fa.now = e.clock.Now
+	return e
 }
 
 func post(e *env, path string, body any, c *http.Cookie, mod ...func(*http.Request)) *httptest.ResponseRecorder {
@@ -420,6 +470,9 @@ func TestAgentAPI_confirmErrorMapping(t *testing.T) {
 		{"status", &agent.StatusError{Status: agent.StatusRunning}, 409, "agent-task-status", "running"},
 		{"expired", agent.ErrIntentExpired, 409, "agent-intent-expired", ""},
 		{"conflict", agent.ErrConflict, 409, "agent-conflict", ""},
+		{"bad transition", agent.ErrBadTransition, 409, "agent-task-status", "status"},
+		{"unknown merchant", &agent.ValidationError{Fields: []agent.FieldError{{Field: "merchants", Message: "not offered by any configured merchant: [0xabc]"}}}, 400, "agent-merchant-not-allowed", "0xabc"},
+		{"merchants invalid otherwise", &agent.ValidationError{Fields: []agent.FieldError{{Field: "merchants", Message: "must list 1 to 4 merchants"}}}, 400, "validation-failed", `"field":"merchants"`},
 		{"not found", agent.ErrNotFound, 404, "not-found", ""},
 		{"other", errBoom, 500, "internal", ""},
 	}
@@ -459,11 +512,12 @@ func TestAgentAPI_capsReturn429WithDistinctTypes(t *testing.T) {
 	wantProblem(t, post(e, "/v1/agent/tasks", map[string]any{"prompt": "TPE to NRT"}, c), 503)
 }
 
-func TestAgentAPI_ownerRateLimit(t *testing.T) {
+func TestAgentAPI_ownerRateLimits(t *testing.T) {
 	fa := newFakeAgent()
 	e := agentEnv(t, fa)
-	c, _ := e.session(t)
-	for i := range 20 {
+	c, owner := e.session(t)
+	// POST /v1/agent/tasks: 6/min per owner.
+	for i := range 6 {
 		if rec := post(e, "/v1/agent/tasks", map[string]any{"prompt": "TPE to NRT"}, c); rec.Code != 200 {
 			t.Fatalf("request %d: %d %s", i, rec.Code, rec.Body.String())
 		}
@@ -472,6 +526,76 @@ func TestAgentAPI_ownerRateLimit(t *testing.T) {
 	p := wantProblem(t, rec, 429)
 	if p.Type != "urn:errand:problem:rate-limited-owner" || rec.Header().Get("Retry-After") == "" {
 		t.Fatalf("%+v", p)
+	}
+	// Confirm and cancel keep their own 20/min bucket, untouched by the drafts.
+	id := fa.addTask(owner, agent.StatusDraft)
+	for i := range 20 {
+		if rec := post(e, "/v1/agent/tasks/"+id.String()+"/confirm", confirmBody(), c); rec.Code != 200 {
+			t.Fatalf("confirm %d: %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	wantProblem(t, post(e, "/v1/agent/tasks/"+id.String()+"/confirm", confirmBody(), c), 429)
+	// The bucket refills with the clock.
+	e.clock.Advance(time.Minute)
+	if rec := post(e, "/v1/agent/tasks", map[string]any{"prompt": "TPE to NRT"}, c); rec.Code != 200 {
+		t.Fatalf("after refill: %d", rec.Code)
+	}
+}
+
+func TestAgentAPI_draftCaps(t *testing.T) {
+	fa := newFakeAgent()
+	e := agentEnv(t, fa)
+	k1, k2 := newKey(t), newKey(t)
+	e.registerVault(k1)
+	e.registerVault(k2)
+	c, c2 := e.login(t, k1), e.login(t, k2)
+	draft := func(c *http.Cookie) *httptest.ResponseRecorder {
+		e.clock.Advance(11 * time.Second) // stay under the 6/min bucket
+		return post(e, "/v1/agent/tasks", map[string]any{"prompt": "TPE to NRT"}, c)
+	}
+	for i := range 30 {
+		if rec := draft(c); rec.Code != 200 {
+			t.Fatalf("draft %d: %d %s", i+1, rec.Code, rec.Body.String())
+		}
+	}
+	calls := fa.draftCalls
+	rec := draft(c)
+	p := wantProblem(t, rec, 429)
+	if p.Type != "urn:errand:problem:agent-drafts-daily" || rec.Header().Get("Retry-After") != "3600" {
+		t.Fatalf("31st draft: %+v retry-after %q", p, rec.Header().Get("Retry-After"))
+	}
+	if fa.draftCalls != calls {
+		t.Fatal("DraftIntent called past the per-owner cap")
+	}
+	// Another owner is unaffected.
+	if rec := draft(c2); rec.Code != 200 {
+		t.Fatalf("other owner: %d %s", rec.Code, rec.Body.String())
+	}
+	// Rows older than 24 h stop counting (fake clock).
+	e.clock.Advance(25 * time.Hour)
+	c, c2 = e.login(t, k1), e.login(t, k2) // the old cookies expired
+	if rec := draft(c); rec.Code != 200 {
+		t.Fatalf("after 25h: %d %s", rec.Code, rec.Body.String())
+	}
+	// Global cap.
+	fa.globalCap = 1
+	calls = fa.draftCalls
+	rec = draft(c2)
+	p = wantProblem(t, rec, 429)
+	if p.Type != "urn:errand:problem:agent-drafts-global" || rec.Header().Get("Retry-After") != "3600" || fa.draftCalls != calls {
+		t.Fatalf("global: %+v", p)
+	}
+	// Order: prompt validation first, then run caps, then draft caps.
+	fa.capErr = agent.ErrRunsHourly
+	capCalls := fa.capDraftCalls
+	if p := wantProblem(t, draft(c), 429); p.Type != "urn:errand:problem:agent-runs-hourly" || fa.capDraftCalls != capCalls {
+		t.Fatalf("run caps must come before draft caps: %+v", p)
+	}
+	fa.capErr = nil
+	before := fa.capDraftCalls
+	wantProblem(t, post(e, "/v1/agent/tasks", map[string]any{"prompt": ""}, c), 400)
+	if fa.capDraftCalls != before {
+		t.Fatal("an invalid prompt reached the draft cap check")
 	}
 }
 
@@ -500,7 +624,7 @@ func TestAgentAPI_otherOwners404(t *testing.T) {
 			if tc.suffix == "" && id == foreign {
 				want = body
 			}
-			if tc.suffix != "/confirm" && body != want {
+			if body != want {
 				t.Fatalf("%d %s: body %q differs from %q", i, tc.suffix, body, want)
 			}
 		}
@@ -809,6 +933,60 @@ func TestAgentAPI_streamEndsWithEndEventAfterFlushing(t *testing.T) {
 	}
 }
 
+func TestAgentAPI_streamRetriesOneStoreError(t *testing.T) {
+	fa := newFakeAgent()
+	e := agentEnv(t, fa)
+	c, owner := e.session(t)
+	id := fa.addTask(owner, agent.StatusRunning)
+	fa.addStep(id, 1, agent.StepStatus)
+	// One failing read (steps, then the task) is retried; the stream goes on.
+	fa.mu.Lock()
+	fa.listErrs = 1
+	fa.mu.Unlock()
+	s := openAgentStream(t, e, c, id, "", "")
+	if got := ids(s.frames(1)); got != "1" {
+		t.Fatalf("after one steps error: %s", got)
+	}
+	time.Sleep(100 * time.Millisecond) // several clean poll cycles
+	fa.mu.Lock()
+	fa.taskErrs = 1
+	fa.mu.Unlock()
+	fa.addStep(id, 2, agent.StepThought)
+	if got := ids(s.frames(1)); got != "2" {
+		t.Fatalf("after one task error: %s", got)
+	}
+	// Two in a row end it.
+	fa.mu.Lock()
+	fa.listErrs = 1000
+	fa.mu.Unlock()
+	if !s.closed(3 * time.Second) {
+		t.Fatal("stream should end after two consecutive store errors")
+	}
+}
+
+func TestAgentAPI_draftStreamEndsAfterMax(t *testing.T) {
+	fa := newFakeAgent()
+	e := agentEnv(t, fa, func(_ *configT, d *depsT) { d.AgentDraftStreamMax = 150 * time.Millisecond })
+	c, owner := e.session(t)
+	id := fa.addTask(owner, agent.StatusDraft)
+	s := openAgentStream(t, e, c, id, "", "")
+	fr := s.frames(1)
+	if fr[0][1] != "end" || fr[0][2] != `{"status":"draft"}` {
+		t.Fatalf("%v", fr)
+	}
+	if !s.closed(2 * time.Second) {
+		t.Fatal("not closed")
+	}
+	// A running task is not cut off.
+	run := fa.addTask(owner, agent.StatusRunning)
+	s2 := openAgentStream(t, e, c, run, "", "")
+	time.Sleep(400 * time.Millisecond)
+	fa.addStep(run, 1, agent.StepStatus)
+	if got := ids(s2.frames(1)); got != "1" {
+		t.Fatal(got)
+	}
+}
+
 func TestAgentAPI_streamCapPerOwner(t *testing.T) {
 	fa := newFakeAgent()
 	e := agentEnv(t, fa)
@@ -1077,17 +1255,71 @@ func TestAgentAPI_ordersProxyFailures(t *testing.T) {
 	setHandler(func(w http.ResponseWriter, _ *http.Request) { http.NotFound(w, nil) })
 	wantProblem(t, get(), 404)
 	// No directory entry for the indexed merchant.
-	fa.mu.Lock()
-	fa.merchants = nil
-	fa.mu.Unlock()
+	other := common.HexToHash("0xabc9")
+	e.addOrder(v, other, merchB)
+	key = other
 	check502("no directory entry")
+	key = common.HexToHash("0xabc1")
 	// Unreachable merchant.
 	srv.Close()
-	fa.mu.Lock()
-	fa.merchants = []agent.MerchantInfo{{Name: "Aevum Air", Address: common.HexToAddress(merchA), BaseURL: srv.URL}}
-	fa.mu.Unlock()
 	check502("down")
 	_ = errors.New
+}
+
+func TestAgentAPI_directoryCacheAndIsolation(t *testing.T) {
+	srvA := merchantServer(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"status":"booked"}`)) })
+	srvB := merchantServer(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"status":"funded"}`)) })
+	fa := newFakeAgent()
+	fa.merchants = []agent.MerchantInfo{
+		{Name: "A", Address: common.HexToAddress(merchA), BaseURL: srvA.URL, Rate: "0.01"},
+		{Name: "B", Address: common.HexToAddress(merchB), BaseURL: srvB.URL, Rate: "0.01"},
+	}
+	e := agentEnv(t, fa)
+	k := newKey(t)
+	v := e.registerVault(k)
+	c := e.login(t, k)
+	ka, kb := common.HexToHash("0xa1"), common.HexToHash("0xb1")
+	e.addOrder(v, ka, merchA)
+	e.addOrder(v, kb, merchB)
+	order := func(key common.Hash) (int, string) {
+		rec := e.call("GET", "/v1/agent/orders/"+key.Hex(), nil, withCookie(c))
+		var o struct{ Status string }
+		_ = json.Unmarshal(rec.Body.Bytes(), &o)
+		return rec.Code, o.Status
+	}
+	if code, st := order(ka); code != 200 || st != "booked" {
+		t.Fatalf("A: %d %s", code, st)
+	}
+	order(kb)
+	e.call("GET", "/v1/agent/merchants", nil, withCookie(c))
+	if fa.merchantCalls != 1 {
+		t.Fatalf("directory read %d times within the TTL, want 1", fa.merchantCalls)
+	}
+	e.clock.Advance(29 * time.Second)
+	order(ka)
+	if fa.merchantCalls != 1 {
+		t.Fatalf("29 s: %d reads", fa.merchantCalls)
+	}
+	// After the TTL the directory is read again; A's /air/info now fails, so A is
+	// missing from the fresh list. Its order endpoint is up: the cached entry
+	// still resolves it, B is unaffected, and the merchants list drops A.
+	e.clock.Advance(2 * time.Second)
+	fa.mu.Lock()
+	fa.merchants = fa.merchants[1:]
+	fa.mu.Unlock()
+	if code, st := order(ka); code != 200 || st != "booked" {
+		t.Fatalf("A with info down: %d %s", code, st)
+	}
+	if code, st := order(kb); code != 200 || st != "funded" {
+		t.Fatalf("B: %d %s", code, st)
+	}
+	if fa.merchantCalls != 2 {
+		t.Fatalf("reads = %d, want 2", fa.merchantCalls)
+	}
+	rec := e.call("GET", "/v1/agent/merchants", nil, withCookie(c))
+	if strings.Contains(rec.Body.String(), common.HexToAddress(merchA).Hex()) {
+		t.Fatalf("a merchant whose info failed must not be listed: %s", rec.Body.String())
+	}
 }
 
 func TestAgentAPI_ordersRateLimitAndNoVault(t *testing.T) {
