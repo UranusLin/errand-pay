@@ -127,7 +127,7 @@ function FailureCard({ t, status, paymentOrderKey }: { t: AgentTask; status: str
   );
 }
 
-function CancelRun({ id }: { id: string }) {
+function CancelRun({ id, label = "Cancel run" }: { id: string; label?: string }) {
   const qc = useQueryClient();
   const [state, setState] = useState<"idle" | "busy" | "error">("idle");
   const [msg, setMsg] = useState("");
@@ -149,7 +149,7 @@ function CancelRun({ id }: { id: string }) {
           }
         }}
       >
-        Cancel run
+        {label}
       </Button>
       {state === "error" ? <p className="mt-2 text-sm text-fail">{msg}</p> : null}
     </div>
@@ -258,7 +258,7 @@ function Console({ id }: { id: string }) {
             {t.budgetUsd ? ` · budget ${formatUsd(t.budgetUsd)}` : ""}
           </p>
         </div>
-        <div className="flex flex-wrap gap-3 lg:justify-end">{!terminal && mode !== "draft" ? <CancelRun id={id} /> : null}</div>
+        <div className="flex flex-wrap gap-3 lg:justify-end">{!terminal && mode !== "draft" ? <CancelRun id={id} label={mode === "unsigned" ? "Discard task" : "Cancel run"} /> : null}</div>
       </header>
 
       {waitingNow.length && !terminal ? (

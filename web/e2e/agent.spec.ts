@@ -299,7 +299,7 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await expect(page.locator('[data-status="awaiting_signature"]')).toContainText("Waiting for your signature");
   await expect(page.getByText("Working")).toHaveCount(0);
   await expect(page.getByTestId("task-meter")).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Cancel run" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Discard task" })).toBeVisible(); // cancel: drops the server-side draft and key
   expect(fx.unsignedStreamed ?? false).toBe(false);
   await page.goto("/tasks");
 
