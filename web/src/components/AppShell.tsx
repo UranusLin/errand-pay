@@ -8,6 +8,7 @@ import { errorMessage } from "@/lib/api";
 import { shortAddress } from "@/lib/chain";
 import { usePendingApprovals } from "@/lib/agentQueries";
 import { pendingTxs } from "@/lib/pendingTxs";
+import { signedTasks } from "@/lib/signedTasks";
 import { useVault } from "@/lib/queries";
 import { useSession, useSessionOwner, useSignOut } from "@/lib/session";
 import { signerMismatch } from "@/lib/signer";
@@ -111,6 +112,8 @@ function useActiveOwner(signedIn: boolean) {
   const active = signedIn ? owner : null;
   useEffect(() => {
     pendingTxs.setActiveOwner(active);
+    // Another owner signed in on this tab: drop every other owner's signing records.
+    signedTasks.retainOwner(active);
   }, [active]);
 }
 

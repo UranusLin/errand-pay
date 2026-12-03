@@ -323,10 +323,10 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
     await page.reload();
   };
   for (const [attempts, testId, text] of [
-    [{ a: { txId: null, stage: "stopped" } }, "task-not-signed-here", "You did not sign this task in this browser."],
-    [{ a: { txId: null, stage: "in-flight" } }, "task-starting-box", "Your signature may have been sent."],
-    [{ a: { txId: null, stage: "in-flight" }, b: { txId: null, stage: "stopped" } }, "task-starting-box", "Your signature may have been sent."],
-    [{ a: { txId: "fx-unsigned", stage: "failed" } }, "task-not-started", "The transaction did not go through. Nothing was created."],
+    [{ a1: { txId: null, stage: "stopped" } }, "task-not-signed-here", "You did not sign this task in this browser."],
+    [{ a1: { txId: null, stage: "in-flight" } }, "task-starting-box", "Your signature may have been sent."],
+    [{ a1: { txId: null, stage: "in-flight" }, a2: { txId: null, stage: "stopped" } }, "task-starting-box", "Your signature may have been sent."],
+    [{ a1: { txId: "fx-unsigned", stage: "failed" } }, "task-not-started", "If you did not sign elsewhere, nothing was created."],
   ] as const) {
     await seed(attempts);
     await expect(page.getByTestId(testId)).toContainText(text);

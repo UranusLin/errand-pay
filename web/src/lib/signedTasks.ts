@@ -29,6 +29,11 @@ const ID = /^[0-9a-f-]{36}$/i;
 const ADDR = /^0x[0-9a-fA-F]{40}$/;
 const KEY = "errand.signedTasks.v2";
 const MAX_AGE_MS = 6 * 3600_000;
+export const MAX_TASKS = 50;
+export const MAX_ATTEMPTS = 10;
+const MAX_RAW = 64 * 1024;
+const ENTRY_KEY = /^0x[0-9a-f]{40}\|[0-9a-f-]{36}$/;
+const ATTEMPT_ID = /^a[0-9a-z]{1,30}$/;
 const IN_FLIGHT = new Set(["relaying", "mined", "mined-not-indexed", "indexed"]);
 
 const tx = (v: unknown): string | null => (typeof v === "string" && TX.test(v) ? v : null);
@@ -81,33 +86,41 @@ export function createSignedTaskStore(storage: MiniStorage | null, now: () => nu
   const valid = (owner: string, taskId: string) => ADDR.test(owner) && ID.test(taskId);
   const cache = new Map<string, { entry: Entry | undefined; summary: TaskSigning }>();
 
+  const fresh = (e: Entry) => now() - e.at <= MAX_AGE_MS;
   const load = (): Record<string, Entry> => {
     if (memory) return memory;
-    memory = {};
+    // Null-prototype records: keys such as "__proto__" can never touch Object.prototype.
+    memory = Object.create(null) as Record<string, Entry>;
     try {
-      const v: unknown = JSON.parse(storage?.getItem(KEY) ?? "{}");
-      if (v && typeof v === "object") {
+      const raw = storage?.getItem(KEY) ?? "{}";
+      const v: unknown = raw.length > MAX_RAW ? null : JSON.parse(raw);
+      if (v && typeof v === "object" && !Array.isArray(v)) {
         for (const [k, e] of Object.entries(v as Record<string, unknown>)) {
           const o = e as { at?: unknown; attempts?: unknown } | null;
-          if (!o || typeof o.at !== "number" || !o.attempts || typeof o.attempts !== "object") continue;
-          const attempts: Record<string, Attempt> = {};
-          for (const [id, a] of Object.entries(o.attempts as Record<string, unknown>)) {
+          if (!ENTRY_KEY.test(k) || !o || typeof o !== "object" || typeof o.at !== "number" || !Number.isFinite(o.at)) continue;
+          if (!o.attempts || typeof o.attempts !== "object" || Array.isArray(o.attempts)) continue;
+          const attempts = Object.create(null) as Record<string, Attempt>;
+          for (const [id, a] of Object.entries(o.attempts as Record<string, unknown>).slice(-MAX_ATTEMPTS)) {
             const x = a as { txId?: unknown; stage?: unknown } | null;
-            if (x && (x.stage === "stopped" || x.stage === "in-flight" || x.stage === "failed") && (x.txId === null || tx(x.txId))) {
-              attempts[id.slice(0, 40)] = { stage: x.stage, txId: x.txId as string | null };
+            if (ATTEMPT_ID.test(id) && x && typeof x === "object" && (x.stage === "stopped" || x.stage === "in-flight" || x.stage === "failed") && (x.txId === null || tx(x.txId))) {
+              attempts[id] = { stage: x.stage, txId: x.txId as string | null };
             }
           }
-          memory[k] = { at: o.at, attempts };
+          const entry = { at: o.at, attempts };
+          if (fresh(entry)) memory[k] = entry;
         }
       }
     } catch {
-      /* corrupt or unavailable */
+      /* corrupt or unavailable: start empty */
     }
     return memory;
   };
   const save = () => {
     const m = load();
-    for (const [k, v] of Object.entries(m)) if (now() - v.at > MAX_AGE_MS) delete m[k];
+    for (const [k, v] of Object.entries(m)) if (!fresh(v)) delete m[k];
+    // At most MAX_TASKS tasks: the oldest go first.
+    const keys = Object.keys(m).sort((a, b) => m[a]!.at - m[b]!.at);
+    for (const k of keys.slice(0, Math.max(0, keys.length - MAX_TASKS))) delete m[k];
     try {
       storage?.setItem(KEY, JSON.stringify(m));
     } catch {
@@ -123,21 +136,30 @@ export function createSignedTaskStore(storage: MiniStorage | null, now: () => nu
       if (!owner || !valid(owner, taskId)) return;
       const m = load();
       const k = key(owner, taskId);
-      const e = m[k] ?? { at: now(), attempts: {} };
-      const next = nextAttempt(e.attempts[attemptId], s);
+      if (!ATTEMPT_ID.test(attemptId)) return;
+      const e = m[k] && fresh(m[k]) ? m[k] : { at: now(), attempts: Object.create(null) as Record<string, Attempt> };
+      const prev = Object.hasOwn(e.attempts, attemptId) ? e.attempts[attemptId] : undefined;
+      const next = nextAttempt(prev, s);
       if (!next) return;
-      const prev = e.attempts[attemptId];
       if (prev && prev.stage === next.stage && prev.txId === next.txId) return;
-      m[k] = { at: now(), attempts: { ...e.attempts, [attemptId]: next } };
-      save();
+      const attempts = Object.assign(Object.create(null) as Record<string, Attempt>, e.attempts, { [attemptId]: next });
+      // At most MAX_ATTEMPTS per task: drop the oldest that cannot still be in flight first.
+      let ids = Object.keys(attempts);
+      while (ids.length > MAX_ATTEMPTS) {
+        const victim = ids.find((id) => attempts[id]!.stage !== "in-flight" && id !== attemptId) ?? ids[0]!;
+        delete attempts[victim];
+        ids = Object.keys(attempts);
+      }
+      m[k] = { at: now(), attempts };
+      save(); // synchronous: persisted before the caller goes on (e.g. before the relay POST)
     },
     /** The relayer reported this tx terminally failed / dropped. */
     relayerFailed(owner: string | null | undefined, taskId: string, txId: string) {
       if (!owner || !valid(owner, taskId)) return;
       const m = load();
       const e = m[key(owner, taskId)];
-      if (!e) return;
-      const attempts = { ...e.attempts };
+      if (!e || !fresh(e)) return;
+      const attempts = Object.assign(Object.create(null) as Record<string, Attempt>, e.attempts);
       let changed = false;
       for (const [id, a] of Object.entries(attempts)) {
         if (a.stage === "in-flight" && a.txId === txId) {
@@ -153,15 +175,30 @@ export function createSignedTaskStore(storage: MiniStorage | null, now: () => nu
     get(owner: string | null | undefined, taskId: string): TaskSigning {
       if (!owner || !valid(owner, taskId)) return null;
       const k = key(owner, taskId);
-      const entry = load()[k];
+      const stored = load()[k];
+      const entry = stored && fresh(stored) ? stored : undefined; // the age limit applies on read too
       const hit = cache.get(k);
       if (hit && hit.entry === entry) return hit.summary;
       const summary = entry ? summarize(Object.values(entry.attempts)) : null;
       cache.set(k, { entry, summary });
       return summary;
     },
+    /** Another owner signed in: forget every other owner's records. */
+    retainOwner(owner: string | null | undefined) {
+      if (!owner || !ADDR.test(owner)) return;
+      const m = load();
+      const prefix = `${owner.toLowerCase()}|`;
+      let changed = false;
+      for (const k of Object.keys(m)) {
+        if (!k.startsWith(prefix)) {
+          delete m[k];
+          changed = true;
+        }
+      }
+      if (changed) save();
+    },
     clear() {
-      memory = {};
+      memory = Object.create(null) as Record<string, Entry>;
       cache.clear();
       try {
         storage?.removeItem(KEY);

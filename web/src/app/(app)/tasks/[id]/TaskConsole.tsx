@@ -323,8 +323,8 @@ function Console({ id }: { id: string }) {
 
       {mode === "not-started" ? (
         <div className="mb-8 rounded-md border border-dashed border-rule-strong bg-sheet p-5" data-testid="task-not-started">
-          <p className="font-medium text-ink">The transaction did not go through. Nothing was created.</p>
-          <p className="mt-1 text-sm text-ink-2">Start a new task.</p>
+          <p className="font-medium text-ink">The transaction sent from this browser did not go through.</p>
+          <p className="mt-1 text-sm text-ink-2">If you did not sign elsewhere, nothing was created. Start a new task.</p>
           <div className="mt-4">
             <PrimaryLink href="/tasks/new">New task</PrimaryLink>
           </div>
