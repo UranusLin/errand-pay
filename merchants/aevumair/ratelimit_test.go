@@ -117,3 +117,23 @@ func TestLimiter_trustedBypassUntrustedLimited(t *testing.T) {
 		t.Fatalf("loopback must be limited unless listed: %d", c)
 	}
 }
+
+// Final wave M4: loopback in both families, and IPv4-mapped forms on either
+// side, match AIR_TRUSTED_CLIENTS as documented ("127.0.0.1/32,::1/128").
+func TestLimiter_trustedLoopbackBothFamilies(t *testing.T) {
+	for _, tc := range []struct{ trusted, peer string }{
+		{"::1/128", "[::1]:5555"},
+		{"127.0.0.1/32", "[::ffff:127.0.0.1]:5555"},
+		{"127.0.0.1/32,::1/128", "127.0.0.1:5555"},
+		{"::ffff:127.0.0.1/128", "127.0.0.1:5555"},
+		{"::ffff:127.0.0.0/104", "[::ffff:127.0.0.9]:5555"},
+	} {
+		s := limitedService(60, 1, tc.trusted)
+		h := s.ipLimit(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+		for i := range 5 {
+			if c := hit(h, tc.peer, ""); c != http.StatusOK {
+				t.Fatalf("trusted %q, peer %s, request %d: %d", tc.trusted, tc.peer, i, c)
+			}
+		}
+	}
+}

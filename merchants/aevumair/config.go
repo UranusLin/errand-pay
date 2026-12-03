@@ -231,6 +231,11 @@ func parseTrustedClients(raw string) ([]netip.Prefix, error) {
 			if err != nil {
 				return nil, fmt.Errorf("AIR_TRUSTED_CLIENTS: %q is not an IP address or CIDR prefix", part)
 			}
+			// An IPv4-mapped prefix (::ffff:a.b.c.d/n, n >= 96) is the IPv4
+			// prefix: peers are compared unmapped.
+			if p.Addr().Is4In6() && p.Bits() >= 96 {
+				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+			}
 			out = append(out, p.Masked())
 			continue
 		}
