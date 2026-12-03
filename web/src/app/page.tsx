@@ -66,7 +66,8 @@ export default function Landing() {
                 </Link>
               </div>
               <p className="mt-4 text-sm text-ink-2">
-                You only sign messages. A relayer sends every transaction and pays the gas.
+                Vault operations only need your signature: a relayer sends them and pays the gas. Funding the vault is a normal token
+                transfer from your wallet.
               </p>
             </div>
 

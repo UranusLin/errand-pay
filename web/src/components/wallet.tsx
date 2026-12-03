@@ -20,6 +20,13 @@ export function ConnectButton({ className, label = "Connect wallet", onConnected
     () => "ethereum" in window,
     () => true,
   );
+  // A phone has no extension wallets: without WalletConnect (NEXT_PUBLIC_WC_PROJECT_ID) the way
+  // in is the wallet app's own in-app browser.
+  const touch = useSyncExternalStore(
+    noopSubscribe,
+    () => window.matchMedia("(pointer: coarse)").matches,
+    () => false,
+  );
 
   // EIP-6963 wallets appear as their own connectors (with an rdns); the generic "injected"
   // connector (window.ethereum) is offered only when window.ethereum exists and no announced
@@ -58,7 +65,11 @@ export function ConnectButton({ className, label = "Connect wallet", onConnected
         )}
       </div>
       {usable.length === 0 ? (
-        <p className="text-sm text-ink-2">No browser wallet found. Install one (for example MetaMask or Rabby) and reload.</p>
+        <p className="text-sm text-ink-2" data-testid="no-wallet">
+          {touch
+            ? "No browser wallet found. Open this page in your wallet's in-app browser."
+            : "No browser wallet found. Install one (for example MetaMask or Rabby) and reload, or open this page in your wallet's in-app browser on a phone."}
+        </p>
       ) : null}
       {error ? (
         <p role="alert" className="text-sm text-fail">
@@ -100,8 +111,9 @@ export function SignInPanel() {
       <p className="label">Owner sign-in</p>
       <h1 className="mt-2 font-display text-4xl leading-tight text-ink sm:text-5xl">Take the leash.</h1>
       <p className="mt-3 text-ink-2">
-        Sign in with the wallet that will own your vault. Your wallet only signs messages here; it never sends a
-        transaction and never pays gas.
+        Sign in with the wallet that will own your vault. Signing in and every vault operation only take a signature; the
+        relayer sends them and pays the gas. The one transaction you send yourself is the tUSD8 that funds your vault, a normal
+        token transfer that needs a little tQDAY for gas.
       </p>
       <ol className="mt-8 divide-y divide-rule rounded-md border border-rule bg-sheet">
         <li className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5">
@@ -114,7 +126,7 @@ export function SignInPanel() {
                 Connected as <span className="num text-ink">{shortAddress(address)}</span>
               </p>
             ) : (
-              <p className="mt-1 text-sm text-ink-2">Any EVM wallet. You don&apos;t need tQDAY for gas.</p>
+              <p className="mt-1 text-sm text-ink-2">Any EVM wallet. Signing needs no tQDAY; funding your vault later does.</p>
             )}
           </div>
           {isConnected ? <StatusPill tone="ok">Connected</StatusPill> : <ConnectButton />}
