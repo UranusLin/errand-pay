@@ -1065,11 +1065,15 @@ type stepToolResult struct {
 }
 
 type stepPayment struct {
-	QuoteID   string `json:"quoteId"`
-	Merchant  string `json:"merchant"`
-	Display   string `json:"display"`
-	Attempt   int    `json:"attempt"`
-	RelayTxID string `json:"relayTxId,omitempty"`
+	QuoteID  string `json:"quoteId"`
+	Merchant string `json:"merchant"` // display name
+	// MerchantAddress and AmountBaseUnits come from the signed cart, so the
+	// console can match an approval (merchant, amount) to this payment.
+	MerchantAddress string `json:"merchantAddress,omitempty"`
+	AmountBaseUnits string `json:"amountBaseUnits,omitempty"`
+	Display         string `json:"display"`
+	Attempt         int    `json:"attempt"`
+	RelayTxID       string `json:"relayTxId,omitempty"`
 	// Status: submitting (write-ahead, nothing known yet) | submitted (relay
 	// row known) | unknown (relay lookup failed) | paid | needs_approval |
 	// declined | rejected | not_submitted (relayer confirmed no row).

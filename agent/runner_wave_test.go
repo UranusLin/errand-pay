@@ -306,3 +306,22 @@ func longWaits(ws []time.Duration) int {
 	}
 	return n
 }
+
+// Prelive wave G5: every payment step carries the cart's merchant address and
+// amount in base units.
+func TestSteps_paymentCarriesAmountAndMerchantAddress(t *testing.T) {
+	h := newRunHarness(t, []step{search("Aevum Air"), quote("Aevum Air", "off_a1"), pay("q_off_a1"), orderOf(), finish("booked")})
+	bookedOrders(h.a)
+	h.start()
+	h.wait()
+	h.wantStatus(agent.StatusSucceeded)
+	ps := h.payloads(agent.StepPayment)
+	if len(ps) == 0 {
+		t.Fatal("no payment steps")
+	}
+	for _, p := range ps {
+		if p["amountBaseUnits"] != "1050000" || p["merchantAddress"] != h.a.addr.Hex() || p["merchant"] != "Aevum Air" {
+			t.Fatalf("payment step = %v", p)
+		}
+	}
+}

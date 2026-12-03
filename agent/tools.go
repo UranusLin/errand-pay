@@ -995,6 +995,12 @@ func (rn *run) recordPayment(ctx context.Context, vq verifiedQuote, quoteID stri
 	p.QuoteID = quoteID
 	p.Merchant = vq.merchant.Name
 	p.Display = vq.display
+	if vq.cart.Merchant != (common.Address{}) {
+		p.MerchantAddress = vq.cart.Merchant.Hex()
+	}
+	if vq.cart.Amount != nil {
+		p.AmountBaseUnits = vq.cart.Amount.String()
+	}
 	if p.Attempt == 0 {
 		if ps := rn.st.pays[quoteID]; ps != nil {
 			p.Attempt = ps.Attempt
