@@ -1,5 +1,6 @@
 import { isAddress } from "viem";
 import { apiFetch } from "./api";
+import { cleanLabel } from "./text";
 
 export interface KnownMerchant {
   name: string;
@@ -31,7 +32,7 @@ export async function fetchKnownMerchants(fetchImpl: typeof fetch = globalThis.f
     const body = await apiFetch<unknown>("/api/v1/agent/merchants", { fetch: fetchImpl, silent401: true });
     if (!body || typeof body !== "object" || !Array.isArray((body as { items?: unknown }).items)) return null;
     return ((body as { items: unknown[] }).items).filter(isMerchant).map((m) => ({
-      name: m.name,
+      name: cleanLabel(m.name),
       merchant: m.merchant,
       rate: m.rate,
       allowlisted: m.allowlisted,

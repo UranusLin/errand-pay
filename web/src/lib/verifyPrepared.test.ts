@@ -192,3 +192,25 @@ describe("verifyPrepared hardening", () => {
     ).toBe("a USD budget was given without a rate");
   });
 });
+
+describe("verified payload is immutable", () => {
+  it("domain, types and message are deep-frozen (mutation throws in strict mode)", () => {
+    const r = verifyPrepared({ op: "setPaused", params: { paused: true } }, golden.response, VAULT, NOW);
+    if (!r.ok) throw new Error("expected ok");
+    const t = r.verified.typed as unknown as { domain: Record<string, unknown>; types: Record<string, { type: string }[]>; message: Record<string, unknown> };
+    expect(() => {
+      t.domain.verifyingContract = "0x0000000000000000000000000000000000000bad";
+    }).toThrow(TypeError);
+    expect(() => {
+      t.message.dataHash = "0x00";
+    }).toThrow(TypeError);
+    expect(() => {
+      t.types.OwnerOp![0]!.type = "uint8";
+    }).toThrow(TypeError);
+    expect(() => {
+      (r.verified as unknown as { decoded: { paused: boolean } }).decoded.paused = false;
+    }).toThrow(TypeError);
+    // The golden input itself was copied, not frozen.
+    expect(Object.isFrozen(golden.response.typedData.domain)).toBe(false);
+  });
+});

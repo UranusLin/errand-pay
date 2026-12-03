@@ -57,6 +57,22 @@ export function SigningSummary({ summary }: { summary: OpSummary }) {
             ))}
           </dl>
         ) : null}
+        {summary.subject ? (
+          <div className="mt-3 border-t border-dashed border-rule-strong pt-2" data-testid="op-summary-subject">
+            <p className="label">{summary.subject.heading}</p>
+            <dl className="mt-1.5 grid gap-x-4 gap-y-1.5 text-sm text-ink-2 sm:grid-cols-[max-content_minmax(0,1fr)]">
+              {summary.subject.lines.map((l, i) => (
+                <div key={`${l.label}-${i}`} className="contents">
+                  <dt className="text-xs sm:pt-0.5">{l.label}</dt>
+                  <dd className="min-w-0">
+                    <span className={cx(l.kind === "time" ? "" : "num break-all")}>{l.value}</span>
+                    {l.note ? <span className="block text-xs">{l.note}</span> : null}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        ) : null}
         <p className="mt-2 text-xs text-ink-2">{summary.footer}</p>
       </div>
     </div>

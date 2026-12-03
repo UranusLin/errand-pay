@@ -13,7 +13,7 @@ import {
 } from "./ownerOp";
 import { useVault } from "./queries";
 import { useSessionOwner } from "./session";
-import { pendingTxs } from "./pendingTxs";
+import { abandonRecorder } from "./pendingTxs";
 import { checkVault } from "./vaultCheck";
 import { signTypedDataWithWallet } from "./walletSign";
 
@@ -69,7 +69,8 @@ export function useOwnerOp(refresh: readonly (readonly unknown[])[]) {
               signTypedData: (v) => signTypedDataWithWallet(v, owner),
               // vaultOf(owner) needs the owner; without a known owner the check is skipped.
               checkVault: owner ? (v) => checkVault(owner, v) : undefined,
-              onAbandoned: (txId) => pendingTxs.add(owner ?? "session", txId),
+              // Recorded only under a known owner (cleared on sign-out).
+              onAbandoned: abandonRecorder(owner),
             },
           ),
         ),
@@ -80,7 +81,11 @@ export function useOwnerOp(refresh: readonly (readonly unknown[])[]) {
 
   const createVault = useCallback(
     async () =>
-      finish(await runner.start((deps) => runCreateVault({ ...deps, onAbandoned: (txId) => pendingTxs.add(owner ?? "session", txId) }))),
+      finish(
+        await runner.start((deps) =>
+          runCreateVault({ ...deps, onAbandoned: abandonRecorder(owner) }),
+        ),
+      ),
     [finish, owner, runner],
   );
 

@@ -13,13 +13,20 @@ import { StatusPill, Tick } from "./ui";
  */
 export function PendingTxsIndicator() {
   const qc = useQueryClient();
-  const key = useSessionOwner() ?? "session";
+  const owner = useSessionOwner();
   useSyncExternalStore(pendingTxs.subscribe, pendingTxs.version, () => 0);
-  const ids = pendingTxs.list(key).map((x) => x.id);
+  const ids = owner ? pendingTxs.list(owner).map((x) => x.id) : [];
   const idsKey = ids.join(",");
 
+  // The 10-minute age-out also runs on a timer, not only when the list is read.
   useEffect(() => {
-    if (!idsKey) return;
+    const t = setInterval(() => pendingTxs.pruneExpired(), 30_000);
+    return () => clearInterval(t);
+  }, []);
+
+  useEffect(() => {
+    if (!idsKey || !owner) return;
+    const key = owner;
     const ctrl = new AbortController();
     const poll = async () => {
       for (const id of idsKey.split(",")) {
@@ -40,7 +47,7 @@ export function PendingTxsIndicator() {
       ctrl.abort();
       clearInterval(t);
     };
-  }, [idsKey, key, qc]);
+  }, [idsKey, owner, qc]);
 
   if (ids.length === 0) return null;
   return (

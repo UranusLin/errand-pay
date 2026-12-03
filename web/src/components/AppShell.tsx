@@ -139,7 +139,6 @@ export function AppShell({ children }: { children: ReactNode }) {
             <span className="hidden sm:inline">
               <VaultPill />
             </span>
-
           </div>
           <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
             <span className="hidden sm:contents">

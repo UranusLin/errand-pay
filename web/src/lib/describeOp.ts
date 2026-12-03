@@ -1,5 +1,6 @@
 import { getAddress } from "viem";
 import { formatToken, formatUnits } from "./amount";
+import { cleanLabel } from "./text";
 import type { DecodedOp } from "./verifyPrepared";
 
 /** Display-only extras. Token amounts and addresses always come from the decoded calldata. */
@@ -17,6 +18,12 @@ export interface DescribeContext {
   names?: Record<string, string>;
   /** The vault address could not be checked against the factory (RPC unreachable). */
   vaultUnverified?: boolean;
+  /**
+   * For id-only ops (approve, reject, confirmOrder, disputeOrder, closeTask, revokeTask,
+   * requestCloseChannel): what the dashboard's INDEXED record says the id refers to. Shown under
+   * a separate heading; it is not part of the signature.
+   */
+  subject?: { lines: SummaryLine[] };
 }
 
 export type SummaryLineKind = "address" | "amount" | "text" | "time";
@@ -30,11 +37,21 @@ export interface SummaryLine {
   note?: string;
 }
 
+export const SUBJECT_HEADING = "From the dashboard (not part of the signature)";
+export const ID_ONLY_LINE: SummaryLine = {
+  label: "What is signed",
+  value: "Only this id. Your wallet cannot show what it refers to.",
+  kind: "text",
+};
+const ID_ONLY_OPS = new Set(["approve", "reject", "confirmOrder", "disputeOrder", "closeTask", "revokeTask", "requestCloseChannel"]);
+
 export interface OpSummary {
   /** One plain-language sentence. */
   headline: string;
-  /** Label → full value, rendered monospace for addresses/amounts. */
+  /** Label → full value, rendered monospace for addresses/amounts. Only what is signed. */
   lines: SummaryLine[];
+  /** Id-only ops: the indexed record the id refers to, under SUBJECT_HEADING. Not signed. */
+  subject?: { heading: string; lines: SummaryLine[] };
   /** Always "This sends nothing from your wallet." */
   footer: string;
   /** Accessible plain-text version (live region, tests). */
@@ -46,7 +63,8 @@ export const SUMMARY_FOOTER = "This sends nothing from your wallet.";
 function addr(label: string, a: string, ctx: DescribeContext): SummaryLine {
   const full = getAddress(a);
   const name = ctx.names?.[full.toLowerCase()];
-  return name ? { label, value: full, kind: "address", note: `labelled "${name}" by the directory` } : { label, value: full, kind: "address" };
+  const clean = name ? cleanLabel(name) : "";
+  return clean ? { label, value: full, kind: "address", note: `labelled "${clean}" by the directory` } : { label, value: full, kind: "address" };
 }
 
 const amount = (label: string, v: bigint, note?: string): SummaryLine =>
@@ -113,9 +131,9 @@ function body(d: DecodedOp, ctx: DescribeContext): { headline: string; lines: Su
     case "requestCloseChannel":
       return { headline: "You are closing a payment channel.", lines: [{ label: "Channel ID", value: d.channelId, kind: "text" }] };
     case "approve":
-      return { headline: `You are approving payment request #${d.id}.`, lines: [] };
+      return { headline: `You are approving payment request #${d.id}.`, lines: [{ label: "Approval ID", value: d.id.toString(), kind: "text" }] };
     case "reject":
-      return { headline: `You are rejecting payment request #${d.id}.`, lines: [] };
+      return { headline: `You are rejecting payment request #${d.id}.`, lines: [{ label: "Approval ID", value: d.id.toString(), kind: "text" }] };
     case "confirmOrder":
       return { headline: "You are confirming delivery of an order.", lines: [{ label: "Order key", value: d.orderKey, kind: "text" }] };
     case "disputeOrder":
@@ -126,6 +144,8 @@ function body(d: DecodedOp, ctx: DescribeContext): { headline: string; lines: Su
 /** What the user is about to sign, built only from the verified calldata. */
 export function describeOp(d: DecodedOp, ctx: DescribeContext = {}): OpSummary {
   const { headline, lines } = body(d, ctx);
+  const idOnly = ID_ONLY_OPS.has(d.op);
+  if (idOnly) lines.push(ID_ONLY_LINE);
   if (ctx.deadline !== undefined && ctx.now !== undefined) {
     const secs = Number(ctx.deadline - BigInt(Math.floor(ctx.now)));
     lines.push({ label: "Signature expires", value: secs <= 0 ? "expired" : `in ${Math.max(1, Math.round(secs / 60))} min`, kind: "time" });
@@ -133,6 +153,15 @@ export function describeOp(d: DecodedOp, ctx: DescribeContext = {}): OpSummary {
   if (ctx.vaultUnverified) {
     lines.push({ label: "Vault", value: "could not independently verify the vault address", kind: "text" });
   }
-  const text = [headline, ...lines.map((l) => `${l.label}: ${l.value}${l.note ? ` (${l.note})` : ""}.`), SUMMARY_FOOTER].join(" ");
-  return { headline, lines, footer: SUMMARY_FOOTER, text };
+  const subjectLines = idOnly && ctx.subject?.lines.length ? ctx.subject.lines.map((l) => ({ ...l, note: l.note ? cleanLabel(l.note) : undefined })) : null;
+  const line = (l: SummaryLine) => `${l.label}: ${l.value}${l.note ? ` (${l.note})` : ""}.`;
+  const text = [
+    headline,
+    ...lines.map(line),
+    ...(subjectLines ? [`${SUBJECT_HEADING}:`, ...subjectLines.map(line)] : []),
+    SUMMARY_FOOTER,
+  ].join(" ");
+  const summary: OpSummary = { headline, lines, footer: SUMMARY_FOOTER, text };
+  if (subjectLines) summary.subject = { heading: SUBJECT_HEADING, lines: subjectLines.map(({ note, ...l }) => (note ? { ...l, note } : l)) };
+  return summary;
 }

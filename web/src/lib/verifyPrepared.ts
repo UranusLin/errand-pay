@@ -73,6 +73,15 @@ export type VerifiedPrepared = {
 
 const registry = new WeakSet<object>();
 
+/** Freezes an object graph so same-origin code cannot change verified data before signing. */
+function deepFreeze<T>(v: T): T {
+  if (v && typeof v === "object" && !Object.isFrozen(v)) {
+    Object.freeze(v);
+    for (const k of Object.keys(v)) deepFreeze((v as Record<string, unknown>)[k]);
+  }
+  return v;
+}
+
 /** Runtime half of the brand: true only for objects created by verifyPrepared. */
 export function isVerified(v: unknown): v is VerifiedPrepared {
   return typeof v === "object" && v !== null && registry.has(v);
@@ -278,7 +287,12 @@ export function verifyPrepared(req: PrepareRequest, prep: PreparedOp, vault: str
     if (deadline <= now) throw new Mismatch("deadline has passed", "clock");
     if (deadline > now + BigInt(MAX_DEADLINE_AHEAD_S)) throw new Mismatch("deadline is more than an hour ahead", "clock");
 
-    const verified = Object.freeze({ decoded, typed: toViemTypedData(td), deadline, display: req.display }) as VerifiedPrepared;
+    const verified = deepFreeze({
+      decoded,
+      typed: toViemTypedData(td),
+      deadline,
+      display: req.display ? { ...req.display } : undefined,
+    }) as VerifiedPrepared;
     registry.add(verified);
     return { ok: true, verified };
   } catch (e) {

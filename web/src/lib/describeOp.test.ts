@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeOp, type SummaryLine } from "./describeOp";
+import { ID_ONLY_LINE, SUBJECT_HEADING, describeOp, type SummaryLine } from "./describeOp";
 import type { DecodedOp } from "./verifyPrepared";
 
 const A = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC" as const;
@@ -32,13 +32,17 @@ describe("describeOp", () => {
         { label: "To", value: A, kind: "address" },
       ],
     ],
-    [{ op: "revokeTask", taskId: H }, "You are revoking a task. Its session key stops working.", [{ label: "Task ID", value: H, kind: "text" }]],
-    [{ op: "closeTask", taskId: H }, "You are closing a task.", [{ label: "Task ID", value: H, kind: "text" }]],
-    [{ op: "requestCloseChannel", channelId: H }, "You are closing a payment channel.", [{ label: "Channel ID", value: H, kind: "text" }]],
-    [{ op: "approve", id: 7n }, "You are approving payment request #7.", []],
-    [{ op: "reject", id: 7n }, "You are rejecting payment request #7.", []],
-    [{ op: "confirmOrder", orderKey: H }, "You are confirming delivery of an order.", [{ label: "Order key", value: H, kind: "text" }]],
-    [{ op: "disputeOrder", orderKey: H }, "You are disputing an order.", [{ label: "Order key", value: H, kind: "text" }]],
+    [{ op: "revokeTask", taskId: H }, "You are revoking a task. Its session key stops working.", [{ label: "Task ID", value: H, kind: "text" }, ID_ONLY_LINE]],
+    [{ op: "closeTask", taskId: H }, "You are closing a task.", [{ label: "Task ID", value: H, kind: "text" }, ID_ONLY_LINE]],
+    [
+      { op: "requestCloseChannel", channelId: H },
+      "You are closing a payment channel.",
+      [{ label: "Channel ID", value: H, kind: "text" }, ID_ONLY_LINE],
+    ],
+    [{ op: "approve", id: 7n }, "You are approving payment request #7.", [{ label: "Approval ID", value: "7", kind: "text" }, ID_ONLY_LINE]],
+    [{ op: "reject", id: 7n }, "You are rejecting payment request #7.", [{ label: "Approval ID", value: "7", kind: "text" }, ID_ONLY_LINE]],
+    [{ op: "confirmOrder", orderKey: H }, "You are confirming delivery of an order.", [{ label: "Order key", value: H, kind: "text" }, ID_ONLY_LINE]],
+    [{ op: "disputeOrder", orderKey: H }, "You are disputing an order.", [{ label: "Order key", value: H, kind: "text" }, ID_ONLY_LINE]],
   ];
   it.each(cases.map(([d, headline, lines], i) => ({ name: `${i} ${d.op}`, d, headline, lines })))("$name", ({ d, headline, lines }) => {
     const s = describeOp(d, ctx);
@@ -94,5 +98,52 @@ describe("describeOp", () => {
     expect(describeOp({ op: "setPaused", paused: true }, { vaultUnverified: true }).lines).toEqual([
       { label: "Vault", value: "could not independently verify the vault address", kind: "text" },
     ]);
+  });
+});
+
+describe("id-only ops: what is signed vs what the dashboard says", () => {
+  const idOnly: DecodedOp[] = [
+    { op: "approve", id: 7n },
+    { op: "reject", id: 7n },
+    { op: "confirmOrder", orderKey: H },
+    { op: "disputeOrder", orderKey: H },
+    { op: "closeTask", taskId: H },
+    { op: "revokeTask", taskId: H },
+    { op: "requestCloseChannel", channelId: H },
+  ];
+  const subject = {
+    lines: [
+      { label: "Merchant", value: A, kind: "address" as const, note: 'labelled "Aevum\u202E riA" by the directory' },
+      { label: "Amount", value: "50.00 tUSD8", kind: "amount" as const },
+      { label: "Task ID", value: H, kind: "text" as const },
+    ],
+  };
+
+  it.each(idOnly.map((d) => ({ name: d.op, d })))("$name without subject: says only the id is signed, no subject block", ({ d }) => {
+    const s = describeOp(d);
+    expect(s.lines).toContainEqual(ID_ONLY_LINE);
+    expect(s.subject).toBeUndefined();
+    expect(s.text).toContain("What is signed: Only this id. Your wallet cannot show what it refers to.");
+  });
+
+  it.each(idOnly.map((d) => ({ name: d.op, d })))("$name with subject: separate heading, not mixed into the signed lines", ({ d }) => {
+    const s = describeOp(d, { subject });
+    expect(s.lines).not.toContainEqual(subject.lines[1]);
+    expect(s.subject?.heading).toBe(SUBJECT_HEADING);
+    expect(s.subject?.lines).toEqual([
+      { label: "Merchant", value: A, kind: "address", note: 'labelled "Aevum riA" by the directory' },
+      subject.lines[1],
+      subject.lines[2],
+    ]);
+    expect(s.text).toContain(`${SUBJECT_HEADING}: Merchant: ${A}`);
+  });
+
+  it("a subject is ignored for ops whose calldata carries the values", () => {
+    expect(describeOp({ op: "setPaused", paused: true }, { subject }).subject).toBeUndefined();
+  });
+
+  it("directory names are cleaned of bidi/format characters", () => {
+    const s = describeOp({ op: "setPayee", payee: A, allowed: true }, { names: { [A.toLowerCase()]: "Air\u202Elivee\u200B" } });
+    expect(s.lines[0]!.note).toBe('labelled "Airlivee" by the directory');
   });
 });
