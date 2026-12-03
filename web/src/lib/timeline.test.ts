@@ -183,3 +183,69 @@ describe("projection of the scripted run", () => {
     expect(finalPaymentRef(items)).toEqual({ state: "in_flight" });
   });
 });
+
+describe("hostile payloads", () => {
+  it("wrong types never crash and never surface as text", () => {
+    const evil: RawStep[] = [
+      { seq: 1, kind: "status", payload: { event: 42, merchants: "nope", payment: { state: "paid", orderKey: 7 } }, createdAt: "" },
+      { seq: 2, kind: "thought", payload: { text: { toString: "x" } }, createdAt: "" },
+      { seq: 3, kind: "tool_call", payload: { id: ["a"], name: null, args: "x" }, createdAt: "" },
+      { seq: 4, kind: "tool_result", payload: { id: 5, name: "search_flights", ok: "yes", data: { offers: "many" } }, createdAt: "" },
+      { seq: 5, kind: "tool_result", payload: { id: "t", name: "search_flights", ok: true, data: { offers: [null, 1, { offerId: 9 }, { offerId: "o", stops: -3, priceUsd: 1 }] } }, createdAt: "" },
+      { seq: 6, kind: "payment", payload: { quoteId: { a: 1 }, attempt: "2", status: 5, blocked: "true", errorName: "<img src=x>", display: 7 }, createdAt: "" },
+      { seq: 7, kind: "error", payload: null, createdAt: "" },
+      { seq: 8, kind: "mystery", payload: { x: 1 }, createdAt: "" },
+      { seq: 9, kind: "payment", payload: "string payload", createdAt: "" },
+    ];
+    const items = buildTimeline(evil);
+    const pay = items.filter((i): i is PaymentItem => i.type === "payment");
+    expect(pay[0]).toMatchObject({ look: "pending", errorName: null, display: "" });
+    const offers = items.find((i): i is ToolItem => i.type === "tool" && i.key === "tool-t")!;
+    if (offers.view.tool !== "search_flights") throw new Error();
+    expect(offers.view.offers).toEqual([{ offerId: "o", carrier: "", flightNumber: "", departLocal: "", arriveLocal: "", stops: 0, priceUsd: "", amountBaseUnits: "" }]);
+    expect(JSON.stringify(items)).not.toContain("<img");
+  });
+
+  it("prototype-ish keys and names are plain data", () => {
+    const items = buildTimeline([
+      { seq: 1, kind: "status", payload: { event: "constructor" }, createdAt: "" },
+      { seq: 2, kind: "tool_call", payload: { id: "__proto__", name: "constructor", args: { merchant: "toString" } }, createdAt: "" },
+      { seq: 3, kind: "tool_result", payload: { id: "__proto__", name: "constructor", ok: false, code: "hasOwnProperty" }, createdAt: "" },
+      { seq: 4, kind: "error", payload: { code: "__proto__" }, createdAt: "" },
+    ]);
+    expect(items[0]).toMatchObject({ type: "status", lines: [{ text: "Agent update" }] });
+    expect(items[1]).toMatchObject({ type: "tool", name: "constructor", code: "unknown" }); // codes are snake_case tokens only
+    expect(toolErrorCopy("hasOwnProperty")).toBe("The tool call failed.");
+  });
+
+  it("a duplicate seq with different content: the first copy wins", () => {
+    const a: RawStep = { seq: 1, kind: "thought", payload: { text: "first" }, createdAt: "" };
+    const b: RawStep = { seq: 1, kind: "thought", payload: { text: "second" }, createdAt: "" };
+    let s = timelineReducer(initialTimeline, { type: "steps", items: [a] });
+    s = timelineReducer(s, { type: "steps", items: [b] });
+    expect(s.steps).toEqual([a]);
+  });
+
+  it("5,000 steps reduce and project in under 200 ms", () => {
+    const many: RawStep[] = Array.from({ length: 5000 }, (_, i) => {
+      const seq = i + 1;
+      const k = seq % 4;
+      return k === 0
+        ? { seq, kind: "status", payload: { event: "no_finish" }, createdAt: "" }
+        : k === 1
+          ? { seq, kind: "thought", payload: { text: `t${seq}` }, createdAt: "" }
+          : k === 2
+            ? { seq, kind: "tool_call", payload: { id: `c${seq}`, name: "check_budget", args: {} }, createdAt: "" }
+            : { seq, kind: "tool_result", payload: { id: `c${seq - 1}`, name: "check_budget", ok: true, data: {} }, createdAt: "" };
+    });
+    const t0 = performance.now();
+    let s = initialTimeline;
+    for (let i = 0; i < many.length; i += 100) s = timelineReducer(s, { type: "steps", items: many.slice(i, i + 100).toReversed() });
+    const items = buildTimeline(s.steps);
+    const ms = performance.now() - t0;
+    expect(s.steps).toHaveLength(5000);
+    expect(s.lastSeq).toBe(5000);
+    expect(items.length).toBeGreaterThan(1000);
+    expect(ms).toBeLessThan(200);
+  });
+});

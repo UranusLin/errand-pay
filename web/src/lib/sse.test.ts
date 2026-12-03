@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { BACKOFF, backoffDelay, createStepStream, type EventSourceLike } from "./sse";
+import { BACKOFF, backoffDelay, createStepStream, reconnectAfterEnd, type EventSourceLike } from "./sse";
 import type { RawStep } from "./timeline";
 
 class FakeES implements EventSourceLike {
@@ -224,5 +224,21 @@ describe("step stream", () => {
     h.fire(); // the timer fires anyway (our fake cannot cancel): nothing reconnects
     expect(FakeES.all).toHaveLength(1);
     expect(h.states.at(-1)).toBe("closed");
+  });
+});
+
+describe("reconnectAfterEnd (lazy reconnect after `event: end`)", () => {
+  const terminal = (s: string) => ["succeeded", "failed", "cancelled", "expired"].includes(s);
+  it.each([
+    [{ endStatus: "succeeded", hidden: false, taskStatus: "running" }, "stop"],
+    [{ endStatus: "expired", hidden: true, taskStatus: null }, "stop"],
+    [{ endStatus: "draft", hidden: true, taskStatus: null }, "wait-visible"],
+    [{ endStatus: "running", hidden: false, taskStatus: "running" }, "reconnect"],
+    [{ endStatus: "draft", hidden: false, taskStatus: "waiting_approval" }, "reconnect"],
+    [{ endStatus: "running", hidden: false, taskStatus: "succeeded" }, "stop"],
+    [{ endStatus: "running", hidden: false, taskStatus: null }, "stop"],
+    [{ endStatus: "", hidden: false, taskStatus: "running" }, "reconnect"],
+  ] as const)("%o → %s", (input, want) => {
+    expect(reconnectAfterEnd(input, terminal)).toBe(want);
   });
 });

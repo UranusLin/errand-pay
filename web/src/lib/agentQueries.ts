@@ -7,7 +7,7 @@ import { isTerminal, parseTask, parseTaskList, type AgentTask } from "./agent";
 import { parseApprovals } from "./approvals";
 import { createLimiter, merchantViewOfError, parseMerchantOrder, parseOrders, type MerchantView, type Order } from "./orders";
 import { markSignedOut, probeSession } from "./session";
-import { createStepStream, type EventSourceCtor, type StreamState } from "./sse";
+import { createStepStream, reconnectAfterEnd, type EventSourceCtor, type StreamState } from "./sse";
 import { initialTimeline, parseStep, timelineReducer, type RawStep } from "./timeline";
 
 export const AGENT_TASKS_KEY = ["agent-tasks"] as const;
@@ -223,23 +223,30 @@ export function useTaskSteps(id: string, live: boolean, EventSourceImpl?: EventS
           onEnd: (st) => {
             dispatch({ type: "end", status: st });
             void qc.invalidateQueries({ queryKey: agentTaskKey(id) });
-            if (isTerminal(st)) return;
-            // Idle close: reconnect lazily, never in a loop.
-            const again = async () => {
-              if (document.hidden || ctrl.signal.aborted) return;
-              const t = await qc.fetchQuery({ queryKey: agentTaskKey(id), staleTime: 0 }).catch(() => null);
+            // Idle close: reconnect lazily, never in a loop (see reconnectAfterEnd).
+            const decide = async () => {
               if (ctrl.signal.aborted) return;
-              if (t && !isTerminal((t as AgentTask).displayStatus)) setGeneration((g) => g + 1);
+              let taskStatus: string | null = null;
+              if (!document.hidden) {
+                const t = await qc.fetchQuery({ queryKey: agentTaskKey(id), staleTime: 0 }).catch(() => null);
+                taskStatus = t ? (t as AgentTask).displayStatus : null;
+              }
+              if (ctrl.signal.aborted) return;
+              const next = reconnectAfterEnd({ endStatus: st, hidden: document.hidden, taskStatus }, isTerminal);
+              if (next === "reconnect") setGeneration((g) => g + 1);
+              else if (next === "wait-visible") {
+                onVisible = () => {
+                  if (!document.hidden) {
+                    document.removeEventListener("visibilitychange", onVisible!);
+                    onVisible = null;
+                    void decide();
+                  }
+                };
+                document.addEventListener("visibilitychange", onVisible);
+              }
             };
-            if (document.hidden) {
-              onVisible = () => {
-                if (!document.hidden) {
-                  document.removeEventListener("visibilitychange", onVisible!);
-                  void again();
-                }
-              };
-              document.addEventListener("visibilitychange", onVisible);
-            } else setTimeout(() => void again(), 5000);
+            if (isTerminal(st)) return;
+            setTimeout(() => void decide(), 5000);
           },
         });
       } catch (e) {

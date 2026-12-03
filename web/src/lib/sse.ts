@@ -196,3 +196,15 @@ export function createStepStream(o: StepStreamOptions) {
     lastSeq: () => last,
   };
 }
+
+/**
+ * After `event: end`: a terminal status stops for good; a non-terminal one (an idle stream the
+ * server closed) reconnects lazily — only while the page is visible and only if a fresh read of
+ * the task still says it is not terminal. Unknown task status (read failed) → stop.
+ */
+export function reconnectAfterEnd(p: { endStatus: string; hidden: boolean; taskStatus: string | null }, isTerminal: (s: string) => boolean): "stop" | "wait-visible" | "reconnect" {
+  if (isTerminal(p.endStatus)) return "stop";
+  if (p.hidden) return "wait-visible";
+  if (p.taskStatus === null || isTerminal(p.taskStatus)) return "stop";
+  return "reconnect";
+}
