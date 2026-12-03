@@ -5,55 +5,87 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
-// RedactLogger wraps l so the Duffel token and the merchant key never reach
-// the log, even inside upstream error text that echoes them.
-func (c Config) RedactLogger(l *slog.Logger) *slog.Logger {
-	var secrets []string
+// secrets returns the values that must never be logged or printed: the
+// Duffel token, the merchant key (hex) and the database password.
+func (c Config) secrets() []string {
+	var out []string
 	if c.DuffelToken != "" {
-		secrets = append(secrets, c.DuffelToken)
+		out = append(out, c.DuffelToken)
 	}
 	if c.MerchantKey != nil {
-		secrets = append(secrets, hex.EncodeToString(crypto.FromECDSA(c.MerchantKey)))
+		out = append(out, hex.EncodeToString(crypto.FromECDSA(c.MerchantKey)))
 	}
-	if len(secrets) == 0 {
-		return l
+	// A very short password ("p", or a dev default) would blank ordinary
+	// words all over the log; only passwords of 8+ characters are scrubbed.
+	if pw := dbPassword(c.DatabaseURL); len(pw) >= minRedactLen {
+		out = append(out, pw)
 	}
-	return slog.New(&redactHandler{h: l.Handler(), secrets: secrets})
+	return out
 }
 
-type redactHandler struct {
-	h       slog.Handler
-	secrets []string
-}
-
-func (r *redactHandler) scrub(s string) string {
-	for _, sec := range r.secrets {
-		if strings.Contains(strings.ToLower(s), strings.ToLower(sec)) {
-			s = replaceFold(s, sec)
+// dbPassword extracts the password of a postgres URL or key=value DSN.
+func dbPassword(dsn string) string {
+	if u, err := url.Parse(dsn); err == nil && u.User != nil {
+		if pw, ok := u.User.Password(); ok {
+			return pw
 		}
+	}
+	if m := dsnPasswordRE.FindStringSubmatch(dsn); m != nil {
+		return strings.Trim(m[1], "'")
+	}
+	return ""
+}
+
+const minRedactLen = 8
+
+var dsnPasswordRE = regexp.MustCompile(`(?:^|\s)password=('[^']*'|\S+)`)
+
+// secretMatcher is a case-insensitive matcher over the ORIGINAL bytes
+// (regexp (?i) with quoted literals), so no lower-casing changes offsets.
+func secretMatcher(secrets []string) *regexp.Regexp {
+	var parts []string
+	for _, s := range secrets {
+		if s != "" {
+			parts = append(parts, regexp.QuoteMeta(s))
+		}
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return regexp.MustCompile(`(?i)(?:` + strings.Join(parts, "|") + `)`)
+}
+
+// Redact replaces every secret in s (for text printed outside the logger).
+func (c Config) Redact(s string) string {
+	if re := secretMatcher(c.secrets()); re != nil {
+		return re.ReplaceAllLiteralString(s, "[REDACTED]")
 	}
 	return s
 }
 
-func replaceFold(s, sec string) string {
-	ls, lsec := strings.ToLower(s), strings.ToLower(sec)
-	var b strings.Builder
-	for {
-		i := strings.Index(ls, lsec)
-		if i < 0 {
-			b.WriteString(s)
-			return b.String()
-		}
-		b.WriteString(s[:i])
-		b.WriteString("[REDACTED]")
-		s, ls = s[i+len(sec):], ls[i+len(sec):]
+// RedactLogger wraps l so the secrets never reach the log, even inside
+// upstream error text that echoes them.
+func (c Config) RedactLogger(l *slog.Logger) *slog.Logger {
+	re := secretMatcher(c.secrets())
+	if re == nil {
+		return l
 	}
+	return slog.New(&redactHandler{h: l.Handler(), re: re})
 }
+
+type redactHandler struct {
+	h  slog.Handler
+	re *regexp.Regexp
+}
+
+func (r *redactHandler) scrub(s string) string { return r.re.ReplaceAllLiteralString(s, "[REDACTED]") }
 
 func (r *redactHandler) attr(a slog.Attr) slog.Attr {
 	v := a.Value.Resolve()
@@ -89,9 +121,9 @@ func (r *redactHandler) WithAttrs(as []slog.Attr) slog.Handler {
 	for i, a := range as {
 		out[i] = r.attr(a)
 	}
-	return &redactHandler{h: r.h.WithAttrs(out), secrets: r.secrets}
+	return &redactHandler{h: r.h.WithAttrs(out), re: r.re}
 }
 
 func (r *redactHandler) WithGroup(name string) slog.Handler {
-	return &redactHandler{h: r.h.WithGroup(name), secrets: r.secrets}
+	return &redactHandler{h: r.h.WithGroup(name), re: r.re}
 }

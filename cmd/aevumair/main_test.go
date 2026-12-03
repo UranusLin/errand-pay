@@ -142,6 +142,11 @@ func TestServe_fakeDuffelSmoke(t *testing.T) {
 		t.Fatal("serve did not stop")
 	}
 	logs := out.String()
+	for _, w := range []string{"worker=fulfil", "worker=release", "worker=sweep"} {
+		if !strings.Contains(logs, w) {
+			t.Fatalf("%s not started: %s", w, logs)
+		}
+	}
 	if !strings.Contains(logs, "FAKE DUFFEL") || strings.Contains(logs, mkHex[:16]) {
 		t.Fatalf("logs: %s", logs)
 	}

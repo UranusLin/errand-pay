@@ -503,7 +503,12 @@ func (s *Service) adopt(ctx context.Context, r orderRow, ord duffel.Order) error
 	pctx, cancel := persistCtx(ctx)
 	defer cancel()
 	if ord.ID == "" || ord.BookingReference == "" {
-		_ = s.store.update(pctx, r.OrderKey, stBooking, `next_attempt_at = $4`, s.now().Add(backoff(r.Attempts)))
+		// Unusable answer: an order may exist. Bounded by the give-up like
+		// any other unknown outcome.
+		if head, err := s.chain.Head(ctx); err == nil && s.giveUpDue(r, head) {
+			return s.toCancelling(pctx, r, stBooking, fUnknownRefunded, true, "Duffel order without id or booking reference until give-up")
+		}
+		_ = s.store.update(pctx, r.OrderKey, stBooking, `attempts = attempts + 1, next_attempt_at = $4`, s.now().Add(backoff(r.Attempts)))
 		return errors.New("duffel order without id or booking reference; reconciling")
 	}
 	if err := s.store.update(pctx, r.OrderKey, stBooking,
@@ -544,6 +549,9 @@ func (s *Service) fulfil(ctx context.Context, r orderRow) error {
 				return err
 			}
 			return s.unpaidBooking(ctx, r, "escrow order is "+o.Status.String()+" without our proof")
+		}
+		if err := s.clearOdd(ctx, r, stBooked); err != nil {
+			return err
 		}
 		if head.Time > o.FulfillBy { // the contract allows block.timestamp == fulfillBy
 			return s.deadlineMissed(ctx, r)
@@ -614,10 +622,18 @@ func (s *Service) deadlineMissed(ctx context.Context, r orderRow) error {
 // unpaidBooking: we hold a booking but the escrow can no longer pay us
 // (confirmed at two block heights).
 func (s *Service) unpaidBooking(ctx context.Context, r orderRow, detail string) error {
-	out := s.cancelDuffel(ctx, r)
 	pctx, cancel := persistCtx(ctx)
 	defer cancel()
-	return s.toStuck(pctx, r, stBooked, fUnpaidCancelled, detail+"; Duffel "+out, `duffel_cancel = $6`, out)
+	if s.cancelDuffel(pctx, r) == "cancelled" {
+		if err := s.store.update(pctx, r.OrderKey, stBooked, `status = 'cancelled', failure = $4, duffel_cancel = 'cancelled'`, fUnpaidCancelled); err != nil {
+			return err
+		}
+		s.log.Warn("unpaid booking cancelled", "orderKey", r.OrderKey.Hex(), "bookingReference", r.BookingRef, "detail", detail)
+		return nil
+	}
+	// The cancel failed: stuck, and the follow-up sweep retries it.
+	return s.toStuck(pctx, r, stBooked, fUnpaidCancelPending, detail+"; Duffel cancel failed, retrying",
+		`duffel_cancel = 'cancel_failed', followup_since = $5, followup_next_at = $5`, s.now())
 }
 
 // ---- cancelling ----
@@ -638,21 +654,15 @@ func (s *Service) cancel(ctx context.Context, r orderRow) error {
 			return s.lagging(ctx, r, stCancelling)
 		}
 		if r.BookingRef != "" && o.FulfilledAt != 0 && o.ProofHash == crypto.Keccak256Hash([]byte(r.BookingRef)) {
-			// A timed-out markFulfilled mined after all: the order is paid.
-			pctx, cancel := persistCtx(ctx)
-			defer cancel()
-			if err := s.store.update(pctx, r.OrderKey, stCancelling,
-				`status = 'fulfilled', fulfilled_at = $4, unresolved = false, duffel_cancel_pending = false, failure = '', odd_status = '', next_attempt_at = $5`,
-				int64(o.FulfilledAt), s.now()); err != nil {
-				return err
-			}
-			s.log.Warn("markFulfilled landed before the refund; order fulfilled", "orderKey", r.OrderKey.Hex())
-			return nil
+			return s.lateFulfilled(ctx, r, o)
 		}
 		switch o.Status {
 		case EscrowRefunded:
 			return s.finishCancel(ctx, r, final, nil)
 		case EscrowFunded, EscrowDisputed:
+			if err := s.clearOdd(ctx, r, stCancelling); err != nil {
+				return err
+			}
 		default:
 			if act, err := s.oddStatus(ctx, r, stCancelling, o.Status, head); !act {
 				return err
@@ -671,6 +681,9 @@ func (s *Service) cancel(ctx context.Context, r orderRow) error {
 			continue
 		}
 		_ = s.store.update(ctx, r.OrderKey, stCancelling, `attempts = attempts + 1, next_attempt_at = $4`, s.now().Add(backoff(r.Attempts)))
+		if r.Attempts+1 == cancelEscalateAfter {
+			s.log.Error("refund keeps failing; still retrying", "orderKey", r.OrderKey.Hex(), "attempts", r.Attempts+1, "err", err)
+		}
 		return fmt.Errorf("cancel: %w", err)
 	}
 	return s.toStuck(ctx, r, stCancelling, fCancelFailed, "Escrow.cancel keeps reverting")
@@ -679,24 +692,38 @@ func (s *Service) cancel(ctx context.Context, r orderRow) error {
 // finishCancel records the refund and, if pending, cancels the Duffel booking
 // now that the escrow is Refunded (markFulfilled can no longer succeed).
 func (s *Service) finishCancel(ctx context.Context, r orderRow, final string, tx *common.Hash) error {
-	out := ""
-	if r.CancelPending {
-		out = s.cancelDuffel(ctx, r)
-	}
+	// The Duffel cancel and its record must survive a shutdown mid-way.
 	pctx, cancel := persistCtx(ctx)
 	defer cancel()
+	out, followup := "", false
+	switch {
+	case r.CancelPending:
+		out = s.cancelDuffel(pctx, r)
+		if out == "cancelled" {
+			final = stCancelled // booking cancelled, buyer refunded: resolved
+		} else {
+			final, followup = stStuck, true // the sweep retries the cancel
+		}
+	case final == stStuck:
+		followup = true // unknown outcome: the sweep looks for a surfaced order
+	}
 	var txb []byte
 	if tx != nil {
 		txb = tx.Bytes()
 	}
+	var since any
+	if followup {
+		since = s.now()
+	}
 	if err := s.store.update(pctx, r.OrderKey, stCancelling,
-		`status = $4, cancel_tx = $5, stuck_at = CASE WHEN $4 = 'stuck' THEN $6::timestamptz ELSE NULL END,
+		`status = $4, cancel_tx = $5, unresolved = ($4 = 'stuck'), followup_since = $6, followup_next_at = $6,
 		 duffel_cancel = CASE WHEN $7 THEN $8 ELSE duffel_cancel END, duffel_cancel_pending = false`,
-		final, txb, s.now(), r.CancelPending, out); err != nil {
+		final, txb, since, r.CancelPending, out); err != nil {
 		return err
 	}
 	if final == stStuck {
-		s.log.Error("order stuck: needs manual reconciliation", "orderKey", r.OrderKey.Hex(), "failure", r.Failure, "duffelCancel", out)
+		s.log.Error("order stuck: follow-up sweep running", "orderKey", r.OrderKey.Hex(), "failure", r.Failure,
+			"bookingReference", r.BookingRef, "duffelCancel", out)
 	} else {
 		s.log.Info("cancelled, buyer refunded", "orderKey", r.OrderKey.Hex(), "failure", r.Failure)
 	}
@@ -704,7 +731,7 @@ func (s *Service) finishCancel(ctx context.Context, r orderRow, final string, tx
 }
 
 func (s *Service) toCancelling(ctx context.Context, r orderRow, from, code string, unresolved bool, detail string) error {
-	if err := s.store.update(ctx, r.OrderKey, from, `status = 'cancelling', failure = $4, unresolved = $5, next_attempt_at = $6`,
+	if err := s.store.update(ctx, r.OrderKey, from, `status = 'cancelling', failure = $4, unresolved = $5, next_attempt_at = $6, attempts = 0`,
 		code, unresolved, s.now()); err != nil {
 		return err
 	}
@@ -713,17 +740,42 @@ func (s *Service) toCancelling(ctx context.Context, r orderRow, from, code strin
 }
 
 // toStuck is terminal for the worker; it logs at ERROR once (the
-// compare-and-swap succeeds once). extra may add "col = $6" with its args.
+// compare-and-swap succeeds once). extra may add "col = $5" with its args.
 func (s *Service) toStuck(ctx context.Context, r orderRow, from, code, detail string, extra ...any) error {
-	set := `status = 'stuck', failure = $4, stuck_at = $5`
+	set := `status = 'stuck', failure = $4`
 	var args []any
 	if len(extra) > 0 {
 		set += ", " + extra[0].(string)
 		args = extra[1:]
 	}
-	if err := s.store.update(ctx, r.OrderKey, from, set, append([]any{code, s.now()}, args...)...); err != nil {
+	if err := s.store.update(ctx, r.OrderKey, from, set, append([]any{code}, args...)...); err != nil {
 		return err
 	}
 	s.log.Error("order stuck: needs manual reconciliation", "orderKey", r.OrderKey.Hex(), "failure", code, "detail", detail)
 	return nil
+}
+
+// cancelEscalateAfter consecutive transient refund failures log one ERROR.
+const cancelEscalateAfter = 10
+
+// lateFulfilled: a timed-out markFulfilled mined after all; the order is paid.
+func (s *Service) lateFulfilled(ctx context.Context, r orderRow, o EscrowOrder) error {
+	pctx, cancel := persistCtx(ctx)
+	defer cancel()
+	if err := s.store.update(pctx, r.OrderKey, stCancelling,
+		`status = 'fulfilled', fulfilled_at = $4, unresolved = false, duffel_cancel_pending = false, failure = '', odd_status = '', next_attempt_at = $5`,
+		int64(o.FulfilledAt), s.now()); err != nil {
+		return err
+	}
+	s.log.Warn("markFulfilled landed before the refund; order fulfilled", "orderKey", r.OrderKey.Hex())
+	return nil
+}
+
+// clearOdd forgets an earlier unexpected-status observation once a normal
+// status is read, so it cannot pair with a much later one.
+func (s *Service) clearOdd(ctx context.Context, r orderRow, from string) error {
+	if r.OddStatus == "" {
+		return nil
+	}
+	return s.store.update(ctx, r.OrderKey, from, `odd_status = '', odd_block = 0`)
 }

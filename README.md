@@ -90,6 +90,8 @@ Local dev database: `task db:up`, then `ERRAND_DATABASE_URL=postgres://errand:er
 
 One process per merchant key: `serve` holds a per-merchant Postgres advisory lock (a second instance with the same key exits; different merchants share the database freely); the booking guard itself also compares `create_calls` on every write. Creates stop at `fulfillBy` - (`AIR_RECONCILE_DELAY` + `AIR_TX_TIMEOUT` + 2m); config refuses `AIR_FULFIL_WINDOW` - `AIR_QUOTE_TTL` below twice that. A hold booking (when instant payment is unavailable) is marked fulfilled while unpaid at Duffel: a real deployment needs an operator to pay it before `payment_required_by` (informational in the sandbox). `failure` in `GET /air/orders` is a code from `merchants/aevumair/failures.go` with a fixed `failureText`.
 
+A booking the merchant will not be paid for is cancelled at Duffel only after the escrow is refunded; a failed cancel is retried by the follow-up sweep (5 min, backoff to 1 h, ERROR per failure) for 24 h, then the row shows `failure: unpaid_booking_needs_manual_cancel`. Logs never contain the Duffel token, the merchant key or a database password of 8+ characters. Demo chains must produce blocks on their own (e.g. `anvil --block-time 1`): several decisions wait for the chain head or chain time to advance (confirmations, the two-height check of an unexpected escrow status, deadlines, the dispute window).
+
 API: `GET /air/info`, `POST /air/search`, `POST /air/quote`, `GET /air/orders/{orderKey}`, `GET /healthz`; errors are `application/problem+json` with `type` `urn:aevumair:problem:*`. A Go client is `aevumair.NewClient`.
 
 ### End-to-end test

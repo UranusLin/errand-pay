@@ -349,7 +349,9 @@ func TestUnit_lateFundingIsRefundedWithoutBooking(t *testing.T) {
 	}
 }
 
-func TestUnit_deadlinePassedAfterBookingIsStuckAndRefunded(t *testing.T) {
+// Deadline missed after booking: refund, then cancel the booking; a
+// successful Duffel cancel ends cancelled (not stuck).
+func TestUnit_deadlinePassedAfterBookingIsRefundedAndCancelled(t *testing.T) {
 	e := newUnit(t)
 	key := e.pay(e.quote("off_tpe_1"))
 	e.crashAt(fpBookedCommitted)
@@ -359,7 +361,7 @@ func TestUnit_deadlinePassedAfterBookingIsStuckAndRefunded(t *testing.T) {
 	_ = e.pass()
 	_ = e.pass()
 	v := e.view(key)
-	if v.State != stStuck || !strings.Contains(v.Failure, "deadline") {
+	if v.State != stCancelled || v.Failure != fDeadlineMissed {
 		t.Fatalf("view: %+v", v)
 	}
 	if e.w.status(key) != EscrowRefunded {
@@ -390,7 +392,7 @@ func TestUnit_buyerRefundBeforeFulfilIsStuck(t *testing.T) {
 	e.clk.Advance(10 * time.Second)
 	_ = e.pass()
 	v := e.view(key)
-	if v.State != stStuck || v.Status != "stuck" || v.Failure != fUnpaidCancelled {
+	if v.State != stCancelled || v.Failure != fUnpaidCancelled || !e.fd.Cancelled(e.fd.Orders()[0].ID) {
 		t.Fatalf("view: %+v", v)
 	}
 	if e.w.sendCount("cancel") != 0 || e.w.sendCount("markFulfilled") != 0 {

@@ -157,6 +157,7 @@ func TestFix_I4_sweepCancelsSurfacedOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.fd.SetFindInconclusive(false)
+	e.clk.Advance(6 * time.Minute) // past the sweep's backoff
 	if err := e.s.SweepOnce(e.ctx); err != nil {
 		t.Fatal(err)
 	}

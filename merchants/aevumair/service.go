@@ -161,6 +161,7 @@ func (s *Service) loop(ctx context.Context, name string, every time.Duration, on
 	if every <= 0 {
 		every = 2 * time.Second
 	}
+	s.log.Info("worker started", "worker", name, "every", every)
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {

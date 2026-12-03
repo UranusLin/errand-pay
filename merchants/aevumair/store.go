@@ -173,11 +173,11 @@ func (d *db) ingest(ctx context.Context, rows []newOrder, through uint64) error 
 	for _, r := range rows {
 		l := r.Log
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO air_orders (merchant, order_key, order_id, quote_id, buyer, amount, fulfill_by, block_number, log_tx, log_index, status, failure)
-			VALUES ($1, $2, $3, $4, $5, $6::numeric, $7, $8, $9, $10, $11, $12)
+			INSERT INTO air_orders (merchant, order_key, order_id, quote_id, buyer, amount, fulfill_by, block_number, log_tx, log_index, status, failure, next_attempt_at)
+			VALUES ($1, $2, $3, $4, $5, $6::numeric, $7, $8, $9, $10, $11, $12, $13)
 			ON CONFLICT (merchant, order_key) DO NOTHING`,
 			d.merchant, l.OrderKey.Bytes(), l.OrderID.Bytes(), r.QuoteID, l.Buyer.Bytes(), l.Amount.String(), int64(l.FulfillBy),
-			int64(l.Block), l.TxHash.Bytes(), int(l.LogIndex), r.Status, r.Failure); err != nil {
+			int64(l.Block), l.TxHash.Bytes(), int(l.LogIndex), r.Status, r.Failure, d.now()); err != nil {
 			return fmt.Errorf("insert order: %w", err)
 		}
 		if r.QuoteID != nil && r.Status == stFunded {
@@ -214,6 +214,9 @@ type orderRow struct {
 	OddStatus     string
 	OddBlock      uint64
 	CancelPending bool
+	FollowupSince *time.Time
+	FollowupTries int
+	FollowupDone  bool
 	Mode          string
 	Hold          bool
 	DuffelOrderID string
@@ -232,7 +235,8 @@ type orderRow struct {
 }
 
 const orderCols = `order_key, order_id, quote_id, buyer, amount::text, fulfill_by, status, create_calls, lookup_clear, last_create_at,
-	coalesce(offer_id, ''), rebook, passenger_ids, verify_cancel, block_number, odd_status, odd_block, duffel_cancel_pending, mode, hold,
+	coalesce(offer_id, ''), rebook, passenger_ids, verify_cancel, block_number, odd_status, odd_block, duffel_cancel_pending,
+	followup_since, followup_attempts, followup_done, mode, hold,
 	coalesce(duffel_order_id, ''), coalesce(booking_reference, ''), duffel_cancel, unresolved, failure, attempts, next_attempt_at,
 	booking_since, fulfil_tx, coalesce(fulfilled_at, 0), release_tx, cancel_tx, escrow_refunded`
 
@@ -253,7 +257,7 @@ func scanOrder(row pgx.Row) (orderRow, error) {
 		fulfillBy, fulfilled int64
 		blockNum, oddBlock   int64
 	)
-	err := row.Scan(&key, &oid, &o.QuoteID, &buyer, &amount, &fulfillBy, &o.Status, &o.CreateCalls, &o.LookupClear, &o.LastCreateAt, &o.OfferID, &o.Rebook, &o.PassengerIDs, &o.VerifyCancel, &blockNum, &o.OddStatus, &oddBlock, &o.CancelPending, &o.Mode, &o.Hold,
+	err := row.Scan(&key, &oid, &o.QuoteID, &buyer, &amount, &fulfillBy, &o.Status, &o.CreateCalls, &o.LookupClear, &o.LastCreateAt, &o.OfferID, &o.Rebook, &o.PassengerIDs, &o.VerifyCancel, &blockNum, &o.OddStatus, &oddBlock, &o.CancelPending, &o.FollowupSince, &o.FollowupTries, &o.FollowupDone, &o.Mode, &o.Hold,
 		&o.DuffelOrderID, &o.BookingRef, &o.DuffelCancel, &o.Unresolved, &o.Failure, &o.Attempts, &o.NextAttemptAt,
 		&o.BookingSince, &ftx, &fulfilled, &rtx, &ctxh, &o.Refunded)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -325,12 +329,12 @@ func (d *db) updateCalls(ctx context.Context, key common.Hash, calls int, set st
 	return nil
 }
 
-// unresolvedStuck lists stuck rows whose Duffel outcome was never known
-// (no order adopted) that went stuck after since: the follow-up sweep.
-func (d *db) unresolvedStuck(ctx context.Context, since time.Time) ([]orderRow, error) {
+// followups lists rows in the follow-up sweep that are due: an unknown
+// Duffel outcome after give-up, or a booking whose cancel has not succeeded.
+func (d *db) followups(ctx context.Context, now time.Time) ([]orderRow, error) {
 	rows, err := d.pool.Query(ctx, `SELECT `+orderCols+` FROM air_orders
-		WHERE merchant = $1 AND status = 'stuck' AND unresolved AND duffel_order_id IS NULL AND stuck_at > $2
-		ORDER BY stuck_at LIMIT 100`, d.merchant, since)
+		WHERE merchant = $1 AND followup_since IS NOT NULL AND NOT followup_done AND coalesce(followup_next_at, followup_since) <= $2
+		ORDER BY followup_since LIMIT 100`, d.merchant, now)
 	if err != nil {
 		return nil, err
 	}

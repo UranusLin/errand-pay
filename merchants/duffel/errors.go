@@ -7,7 +7,9 @@ import (
 	"time"
 )
 
-// APIError is a Duffel error response. It never contains credentials.
+// APIError is a Duffel error response. The client never puts credentials in
+// it, but Title and Message are Duffel's own text and could echo request
+// data (in principle even a credential): callers that log it should redact.
 type APIError struct {
 	Status                     int
 	Type, Code, Title, Message string

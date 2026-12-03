@@ -314,6 +314,8 @@ func testConfig(t testing.TB, keyHex string) Config {
 	return c
 }
 
+// newUnit runs on a fake clock fixed at 2026-12-02T00:00Z: no decision
+// depends on the wall clock or the database's now() (see newUnitAt).
 func newUnit(t *testing.T, offers ...duffel.Offer) *unitEnv {
 	t.Helper()
 	if len(offers) == 0 {
@@ -450,9 +452,40 @@ func (e *unitEnv) liveOrders() []duffel.Order {
 // can make every SearchOffers fail.
 type countingDuffel struct {
 	*duffel.Fake
-	finds     atomic.Int64
-	mu        sync.Mutex
-	searchErr error
+	finds       atomic.Int64
+	mu          sync.Mutex
+	searchErr   error
+	cancelFails int  // next n CancelOrder calls fail
+	emptyOrders bool // CreateOrder answers an order without id/reference
+}
+
+func (c *countingDuffel) CancelOrder(ctx context.Context, id string) error {
+	c.mu.Lock()
+	fail := c.cancelFails > 0
+	if fail {
+		c.cancelFails--
+	}
+	c.mu.Unlock()
+	if fail {
+		return &duffel.APIError{Status: 502, Type: "api_error", Code: "bad_gateway"}
+	}
+	return c.Fake.CancelOrder(ctx, id)
+}
+
+func (c *countingDuffel) CreateOrder(ctx context.Context, r duffel.OrderRequest) (duffel.Order, error) {
+	c.mu.Lock()
+	empty := c.emptyOrders
+	c.mu.Unlock()
+	if empty {
+		return duffel.Order{}, nil
+	}
+	return c.Fake.CreateOrder(ctx, r)
+}
+
+func (c *countingDuffel) set(f func(c *countingDuffel)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	f(c)
 }
 
 func (c *countingDuffel) FindOrderByIdempotencyKey(ctx context.Context, key string) (duffel.FindResult, error) {

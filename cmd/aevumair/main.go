@@ -53,14 +53,16 @@ func run(args []string, stderr io.Writer) int {
 // serve runs until SIGINT/SIGTERM. The merchant key and the Duffel token are
 // never printed: config errors are written without values.
 func serve(stderr io.Writer) int {
+	redact := func(s string) string { return s } // config errors never contain values
 	fail := func(err error) int {
-		_, _ = fmt.Fprintf(stderr, "aevumair serve: %v\n", err)
+		_, _ = fmt.Fprint(stderr, redact(fmt.Sprintf("aevumair serve: %v\n", err)))
 		return 1
 	}
 	cfg, err := aevumair.LoadConfig()
 	if err != nil {
 		return fail(err)
 	}
+	redact = cfg.Redact // e.g. a database error echoing the DSN
 	log := cfg.RedactLogger(slog.New(slog.NewTextHandler(stderr, nil))).With("merchant", cfg.Name)
 
 	var dc duffel.Client

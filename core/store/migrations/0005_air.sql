@@ -70,21 +70,35 @@ CREATE TABLE air_orders (
     hold              boolean     NOT NULL DEFAULT false,
     duffel_order_id   text,
     booking_reference text,
-    duffel_cancel     text        NOT NULL DEFAULT '',
+    -- Outcome of cancelling a booking we will not be paid for; the follow-up
+    -- sweep retries cancel_failed until cancelled or the 24 h window ends (manual).
+    duffel_cancel     text        NOT NULL DEFAULT '' CHECK (duffel_cancel IN ('', 'cancelled', 'cancel_failed', 'manual')),
     -- unresolved: the cancel path ends in 'stuck' instead of 'cancelled'
     -- (a Duffel order may exist that the buyer did not pay for).
     unresolved        boolean     NOT NULL DEFAULT false,
     -- failure: a code from merchants/aevumair/failures.go (never raw upstream text).
-    failure           text        NOT NULL DEFAULT '',
+    failure           text        NOT NULL DEFAULT '' CHECK (failure IN ('',
+                          'no_quote', 'quote_mismatch', 'too_late_to_book', 'booking_failed', 'offer_unavailable',
+                          'price_changed', 'unknown_outcome_refunded', 'unknown_outcome_needs_manual_check',
+                          'deadline_missed', 'unpaid_booking_cancelled', 'unpaid_booking_cancel_pending',
+                          'unpaid_booking_needs_manual_cancel', 'escrow_refunded', 'dispute_refunded',
+                          'escrow_unexpected', 'refund_failed',
+                          'reconciling', 'rate_limited', 'rebooking', 'checking_order', 'chain_lagging')),
     -- Unexpected escrow status seen (and at which block): acted on only when
     -- seen again at a higher block (a lagging node can answer stale state).
     odd_status        text        NOT NULL DEFAULT '',
     odd_block         bigint      NOT NULL DEFAULT 0,
     -- Cancel the Duffel booking only after the escrow is seen Refunded.
     duffel_cancel_pending boolean NOT NULL DEFAULT false,
-    stuck_at          timestamptz,
+    -- Follow-up sweep (24 h from followup_since): an unknown Duffel outcome
+    -- after give-up, or a booking whose cancel failed. Service clock only.
+    followup_since    timestamptz,
+    followup_attempts integer     NOT NULL DEFAULT 0,
+    followup_next_at  timestamptz,
+    followup_done     boolean     NOT NULL DEFAULT false,
     attempts          integer     NOT NULL DEFAULT 0,
-    next_attempt_at   timestamptz NOT NULL DEFAULT now(),
+    -- Always set from the service clock (never the database's now()).
+    next_attempt_at   timestamptz NOT NULL,
     booking_since     timestamptz,
     fulfil_tx         bytea       CHECK (fulfil_tx IS NULL OR length(fulfil_tx) = 32),
     fulfilled_at      bigint,
@@ -104,7 +118,7 @@ CREATE TABLE air_orders (
         status NOT IN ('fulfilled', 'released') OR fulfilled_at IS NOT NULL)
 );
 CREATE INDEX air_orders_work_idx ON air_orders (merchant, status, next_attempt_at);
-CREATE INDEX air_orders_sweep_idx ON air_orders (merchant, stuck_at) WHERE unresolved AND status = 'stuck';
+CREATE INDEX air_orders_sweep_idx ON air_orders (merchant, followup_next_at) WHERE followup_since IS NOT NULL AND NOT followup_done;
 
 -- Log-polling cursor: the last block whose OrderCreated logs were stored.
 CREATE TABLE air_cursor (
