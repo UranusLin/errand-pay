@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState, ListError, PageHeader, RowsSkeleton } from "@/components/agent/bits";
 import { OrderRow } from "@/components/agent/OrderRow";
 import { demoRateOf } from "@/lib/agent";
@@ -22,10 +22,18 @@ export function OrdersView() {
       window.removeEventListener("hashchange", read);
     };
   }, []);
+  // "View the order" lands on the row: scroll once per hash, highlight it briefly.
+  const scrolledFor = useRef("");
+  const [faded, setFaded] = useState("");
+  const hasData = !!orders.data;
   useEffect(() => {
-    if (!hash || !orders.data) return;
-    document.getElementById(hash)?.scrollIntoView({ block: "start" });
-  }, [hash, orders.data]);
+    if (!hash || !hasData || scrolledFor.current === hash) return;
+    scrolledFor.current = hash;
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    document.getElementById(hash)?.scrollIntoView({ block: "center", behavior: reduce ? "auto" : "smooth" });
+    const t = setTimeout(() => setFaded(hash), 2500);
+    return () => clearTimeout(t);
+  }, [hash, hasData]);
   const rows = (orders.data ?? []).toReversed();
   return (
     <div>
@@ -43,7 +51,7 @@ export function OrdersView() {
       ) : (
         <ul className="divide-y divide-rule rounded-md border border-rule bg-sheet" aria-label="Orders">
           {rows.map((o) => (
-            <OrderRow key={o.orderKey} order={o} name={names.get(o.merchant.toLowerCase())} rate={rate} highlighted={hash === `order-${o.orderKey.toLowerCase()}`} />
+            <OrderRow key={o.orderKey} order={o} name={names.get(o.merchant.toLowerCase())} rate={rate} highlighted={hash === `order-${o.orderKey.toLowerCase()}` && faded !== hash} />
           ))}
         </ul>
       )}

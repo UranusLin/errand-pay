@@ -413,6 +413,16 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await noHorizontalScroll(page);
   await shoot(page, "task-console-succeeded");
 
+  // "View the order" lands on the order's row, highlighted.
+  await page.getByTestId("task-result").getByRole("link", { name: "View the order" }).click();
+  await page.waitForURL(`**/orders#order-${FX.orderKey}`);
+  const target = page.locator(`[id="order-${FX.orderKey}"]`);
+  await expect(target).toBeInViewport();
+  await expect(target).toHaveAttribute("data-highlighted", "true");
+  await expect(target).toContainText("QX7K2M");
+  await page.goto(`/tasks/${FX.taskUuid}`);
+  await expect(page.getByTestId("booking-reference")).toHaveText("QX7K2M");
+
   // Tasks list with the new task.
   await page.goto("/tasks");
   await expect(page.getByTestId("task-row")).toHaveCount(3);

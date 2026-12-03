@@ -87,9 +87,10 @@ export function OrderRow({ order, name, rate, highlighted }: { order: Order; nam
   return (
     <li
       ref={ref}
-      id={`order-${order.orderKey}`}
+      id={`order-${order.orderKey.toLowerCase()}`}
       data-testid="order-row"
-      className={cx("scroll-mt-24 px-4 py-4 sm:px-5", highlighted && "bg-leash-soft/40")}
+      data-highlighted={highlighted || undefined}
+      className={cx("scroll-mt-24 px-4 py-4 transition-colors duration-[600ms] sm:px-5", highlighted && "bg-leash-soft/60")}
     >
       <div className="grid gap-x-6 gap-y-3 md:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1fr)]">
         <div className="min-w-0">
