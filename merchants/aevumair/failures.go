@@ -1,5 +1,7 @@
 package aevumair
 
+import "sort"
+
 // Failure codes stored in air_orders.failure and shown as `failure` by
 // GET /air/orders/{orderKey}, with a fixed sentence as `failureText`. Raw
 // upstream error text never reaches the public view; details are logged.
@@ -55,3 +57,15 @@ var failureTexts = map[string]string{
 }
 
 func failureText(code string) string { return failureTexts[code] }
+
+// FailureCodes is the merchant's whole failure vocabulary, sorted: every code
+// GET /air/orders/{orderKey} can report as `failure`. Consumers that map codes
+// to their own sentences test against it.
+func FailureCodes() []string {
+	out := make([]string, 0, len(failureTexts))
+	for k := range failureTexts {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}

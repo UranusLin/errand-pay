@@ -676,6 +676,7 @@ func (s *Server) handleAgentMerchants(w http.ResponseWriter, r *http.Request) {
 var orderFailureCodes = map[string]bool{
 	"no_quote": true, "quote_mismatch": true, "too_late_to_book": true, "booking_failed": true, "offer_unavailable": true,
 	"price_changed": true, "unknown_outcome_refunded": true, "deadline_missed": true, "unpaid_booking_cancelled": true,
+	"unpaid_booking_cancel_pending": true, "unpaid_booking_needs_manual_cancel": true, "unknown_outcome_needs_manual_check": true,
 	"escrow_refunded": true, "dispute_refunded": true, "escrow_unexpected": true, "refund_failed": true,
 	"reconciling": true, "rate_limited": true, "rebooking": true, "checking_order": true, "chain_lagging": true,
 }

@@ -1335,15 +1335,19 @@ var orderFailures = map[string]string{
 	"unknown_outcome_refunded": "the booking outcome could not be confirmed; the vault was refunded",
 	"deadline_missed":          "the merchant missed its fulfilment deadline; the vault is refunded",
 	"unpaid_booking_cancelled": "the booking was cancelled; nothing was paid to the merchant",
-	"escrow_refunded":          "the escrow was refunded to the vault",
-	"dispute_refunded":         "the dispute was resolved with a refund to the vault",
-	"escrow_unexpected":        "the escrow is in an unexpected state; a person must check it",
-	"refund_failed":            "the refund did not go through yet; a person must check it",
-	"reconciling":              "the merchant is confirming the booking with the airline",
-	"rate_limited":             "the airline is rate limiting the merchant; it will retry",
-	"rebooking":                "the merchant is rebooking the identical flight",
-	"checking_order":           "the merchant is checking the order with the airline",
-	"chain_lagging":            "the merchant is waiting for the chain",
+	// Stuck rows the merchant follows up (cancel retried, then a person).
+	"unpaid_booking_cancel_pending":      "the booking is being cancelled; nothing was paid to the merchant",
+	"unpaid_booking_needs_manual_cancel": "the booking could not be cancelled automatically; a person must cancel it; nothing was paid to the merchant",
+	"unknown_outcome_needs_manual_check": "the vault was refunded; whether a booking exists could not be confirmed and a person must check it",
+	"escrow_refunded":                    "the escrow was refunded to the vault",
+	"dispute_refunded":                   "the dispute was resolved with a refund to the vault",
+	"escrow_unexpected":                  "the escrow is in an unexpected state; a person must check it",
+	"refund_failed":                      "the refund did not go through yet; a person must check it",
+	"reconciling":                        "the merchant is confirming the booking with the airline",
+	"rate_limited":                       "the airline is rate limiting the merchant; it will retry",
+	"rebooking":                          "the merchant is rebooking the identical flight",
+	"checking_order":                     "the merchant is checking the order with the airline",
+	"chain_lagging":                      "the merchant is waiting for the chain",
 }
 
 var bookingRefRE = regexp.MustCompile(`^[A-Za-z0-9]{1,16}$`)
