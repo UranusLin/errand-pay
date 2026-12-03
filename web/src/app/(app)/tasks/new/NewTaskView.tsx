@@ -25,6 +25,7 @@ import {
 import { AGENT_TASKS_KEY, isAgentUnavailable } from "@/lib/agentQueries";
 import { ApiError, apiFetch, problemKind } from "@/lib/api";
 import { formatDual, usdToBase } from "@/lib/amount";
+import { fundingWarnings } from "@/lib/funding";
 import { usePayees, useVault } from "@/lib/queries";
 import { newAttemptId, signedTasks, signingTap } from "@/lib/signedTasks";
 import { useSessionOwner } from "@/lib/session";
@@ -131,7 +132,10 @@ export function NewTaskView() {
   if (vault.isError) return <ErrorPanel error={vault.error} onRetry={() => vault.refetch()} />;
 
   const errorsNow = values && draft ? validateForm(values, draft.merchants, today(), rate) : {};
-  const budgetDual = values && rate && !errorsNow.budgetUsd ? formatDual(values.budgetUsd, usdToBase(values.budgetUsd, rate), rate) : null;
+  const budgetBase = values && rate && !errorsNow.budgetUsd ? usdToBase(values.budgetUsd, rate) : null;
+  const budgetDual = values && rate && budgetBase !== null ? formatDual(values.budgetUsd, budgetBase, rate) : null;
+  // The vault enforces both at payment time; this only warns before the owner signs.
+  const funding = vault.data ? fundingWarnings(vault.data, budgetBase) : {};
 
   return (
     <div className="max-w-4xl">
@@ -143,18 +147,17 @@ export function NewTaskView() {
       <PageHeader title="New task" lede="Say what you need. You set the leash; the vault holds the agent to it on chain." />
 
       {vault.data === null ? (
-        <div className="mb-6 rounded-md border border-pending/40 bg-pending-soft px-4 py-3 text-sm">
+        // No draft request without a vault: the agent would draft a task nothing can pay for.
+        <div className="rounded-md border border-pending/40 bg-pending-soft px-4 py-3 text-sm" data-testid="vault-required">
           <p className="font-medium text-ink">Create your vault first.</p>
           <p className="mt-1 text-ink-2">
-            Tasks spend from your vault.{" "}
+            Tasks spend from your vault, within the limits you set there, so the agent drafts nothing until it exists.{" "}
             <Link href="/vault" className="font-semibold text-ink underline underline-offset-4">
-              Go to the vault
+              Set up your vault
             </Link>
           </p>
         </div>
-      ) : null}
-
-      {phase.kind !== "draft" ? (
+      ) : phase.kind !== "draft" ? (
         <>
           <TaskComposer onSubmit={(p) => void submitPrompt(p)} busy={phase.kind === "drafting"} error={promptError} initial={phase.kind === "drafting" ? phase.prompt : ""} />
           {draftError ? (
@@ -221,6 +224,26 @@ export function NewTaskView() {
             ) : null}
             <IntentForm draft={draft!} values={values!} onChange={setValues} rate={rate} serverErrors={serverErrors} showAll={showAll} locked={locked} />
             <div className="mt-6 border-t border-rule pt-5">
+              {funding.balance && !locked ? (
+                <div className="mb-4 rounded-md border-2 border-pending bg-pending-soft px-4 py-3 text-sm" data-testid="funding-balance">
+                  <p className="font-semibold text-ink">Your vault cannot cover this task yet.</p>
+                  <p className="mt-1 text-ink">{funding.balance}</p>
+                  <p className="mt-1 text-ink-2">
+                    You can still sign; the vault refuses any payment it cannot cover.{" "}
+                    <Link href="/vault#fund" className="font-semibold text-ink underline underline-offset-4">
+                      Fund your vault
+                    </Link>
+                  </p>
+                </div>
+              ) : null}
+              {funding.daily && !locked ? (
+                <p className="mb-4 rounded-md border border-pending/40 bg-pending-soft px-4 py-3 text-sm text-ink" data-testid="funding-daily">
+                  {funding.daily}{" "}
+                  <Link href="/vault#rules" className="font-semibold underline underline-offset-4">
+                    Check your rules
+                  </Link>
+                </p>
+              ) : null}
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                 <Button variant="primary" busy={op.busy} onClick={() => void confirm()} disabled={vault.data === null || locked || !rate || !onChain} data-testid="confirm-task" className="min-h-11">
                   Review and sign
