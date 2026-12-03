@@ -264,53 +264,32 @@ export function effectiveStatus(t: Pick<AgentTask, "displayStatus" | "expiresAt"
 }
 
 /**
- * What the console should be. For awaiting_signature (confirmed, not yet seen on chain):
- *   starting → the vault task is indexed, or this tab sent the createTask and it is not known to
- *              have failed ("Starting… your signature was sent");
- *   unknown  → this tab has no record: maybe signed elsewhere or not at all; poll, offer nothing
- *              destructive, say when it expires;
- *   declined → this tab KNOWS nothing went out (declined, refused, failed or dropped): the only
- *              state that may say "Nothing is on chain", with Sign again / Discard.
- * Other statuses: draft, live (running / waiting_approval), terminal (incl. derived expiry).
+ * What the console should be. For awaiting_signature (confirmed, not yet seen on chain), from
+ * this tab's record of its signing attempts (lib/signedTasks) and the indexed vault task:
+ *   starting        → the vault task is indexed, or an attempt here reached the relay stage and
+ *                     is not known to have failed (tx id known or not: may be in flight);
+ *   not-started     → the relayer reported this tab's only relayed tx failed or dropped;
+ *   not-signed-here → every attempt here stopped before the relay stage;
+ *   unknown         → no record here (maybe signed elsewhere).
+ * None of them offers anything destructive: an unsigned task expires on its own.
  */
-export type ConsoleMode = "draft" | "starting" | "unknown" | "declined" | "live" | "terminal";
+export type ConsoleMode = "draft" | "starting" | "not-started" | "not-signed-here" | "unknown" | "live" | "terminal";
 
 export function consoleMode(
   t: Pick<AgentTask, "status" | "displayStatus" | "expiresAt">,
   nowMs: number,
-  evidence: { record: "pending" | "failed" | null; chainTaskIndexed: boolean },
+  evidence: { signing: "in-flight" | "not-started" | "not-signed-here" | null; chainTaskIndexed: boolean },
 ): ConsoleMode {
   const s = effectiveStatus(t, nowMs);
   if (isTerminal(s)) return "terminal";
   if (s === "draft") return "draft";
   if (s === "awaiting_signature") {
-    if (evidence.chainTaskIndexed) return "starting"; // on chain, whatever this tab believed
-    if (evidence.record === "pending") return "starting";
-    if (evidence.record === "failed") return "declined";
+    if (evidence.chainTaskIndexed || evidence.signing === "in-flight") return "starting";
+    if (evidence.signing === "not-started") return "not-started";
+    if (evidence.signing === "not-signed-here") return "not-signed-here";
     return "unknown";
   }
   return "live";
-}
-
-/** Maps the end of a createTask op run to what this tab now knows (null = nothing to record). */
-export function signedStateOf(s: { state: string; txId?: string | null }): "pending" | "failed" | null {
-  switch (s.state) {
-    case "relaying":
-    case "mined":
-    case "mined-not-indexed":
-    case "indexed":
-      return "pending";
-    case "rejected":
-      return "failed";
-    case "failed":
-      return "failed"; // reverted, dropped, or refused by the relay's simulation: nothing on chain
-    case "error":
-      // Before the relay accepted it (no tx id): nothing went out. With a tx id (e.g. the poll
-      // timed out) the op may still land: keep it pending.
-      return s.txId ? "pending" : "failed";
-    default:
-      return null;
-  }
 }
 
 /** "in 12 min", "in 1 h 5 min", "Expired". */

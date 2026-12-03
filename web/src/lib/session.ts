@@ -27,6 +27,7 @@ export async function probeSession(fetchImpl?: typeof fetch): Promise<SessionSta
     if (e instanceof ApiError && e.problem.status === 401) {
       // The session ended (expired cookie, signed out elsewhere): no pending id may outlive it.
       pendingTxs.clearAll();
+      signedTasks.clear();
       return "signed-out";
     }
     throw e;
