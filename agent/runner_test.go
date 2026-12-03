@@ -128,6 +128,17 @@ func TestRun_overThresholdParksThenResumesOnApproval(t *testing.T) {
 	if !strings.Contains(kinds, "payment:submitting,payment:submitted,payment:needs_approval,status:waiting_approval,status:approval_resolved,payment:paid,tool_result:pay") {
 		t.Fatalf("steps = %s", kinds)
 	}
+	// The payCart tx only requested the approval; the money moved in the
+	// owner's approve tx, which the runner does not know: no txHash (C4).
+	for _, p := range h.payloads(agent.StepPayment) {
+		if p["status"] == "paid" && p["txHash"] != nil {
+			t.Fatalf("paid step after approval carries the request tx: %v", p)
+		}
+	}
+	var res map[string]any
+	if err := json.Unmarshal(h.task().Result, &res); err != nil || res["txHash"] != nil || res["orderKey"] == nil {
+		t.Fatalf("result after approval = %v (%v)", res, err)
+	}
 }
 
 func TestRun_rejectedApprovalLetsModelChooseAnother(t *testing.T) {

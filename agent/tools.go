@@ -1264,7 +1264,9 @@ func (rn *run) unpark(ctx context.Context, vq verifiedQuote, pend *pendingApprov
 	}
 	if approved {
 		key := OrderKeyOf(rn.task.Vault, vq.cart.OrderID)
-		p := stepPayment{Status: "paid", ApprovalID: pend.ApprovalID, OrderKey: key.Hex(), TxHash: hashOrEmpty(pend.TxHash)}
+		// No txHash: pend.TxHash is the payCart tx that only requested the
+		// approval; the transfer happened in the owner's approve tx.
+		p := stepPayment{Status: "paid", ApprovalID: pend.ApprovalID, OrderKey: key.Hex()}
 		if e := rn.recordPayment(ctx, vq, pend.QuoteID, p); e != nil {
 			return toolOutcome{end: e}
 		}
