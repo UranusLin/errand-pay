@@ -127,28 +127,33 @@ function ToolBody({ t, rate }: { t: ToolItem; rate: string | null }) {
             <caption className="sr-only">Offers from {v.merchant}</caption>
             <thead>
               <tr className="text-left">
-                <th scope="col" className="label px-3 py-1.5 font-medium">Flight</th>
-                <th scope="col" className="label px-3 py-1.5 font-medium">Local times</th>
+                <th scope="col" className="label px-2 py-1.5 font-medium sm:px-3">Flight</th>
+                <th scope="col" className="label hidden px-3 py-1.5 font-medium sm:table-cell">Local times</th>
                 <th scope="col" className="label hidden px-3 py-1.5 font-medium sm:table-cell">Stops</th>
-                <th scope="col" className="label px-3 py-1.5 text-right font-medium">Price</th>
+                <th scope="col" className="label px-2 py-1.5 text-right font-medium sm:px-3">Price</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-rule border-t border-rule">
-              {v.offers.map((o) => (
-                <tr key={o.offerId}>
-                  <td className="num px-3 py-1.5 whitespace-nowrap text-ink">{o.flightNumber || o.offerId}</td>
-                  <td className="num px-3 py-1.5 whitespace-nowrap text-ink-2">
-                    {hhmm(o.departLocal)} → {hhmm(o.arriveLocal)}
-                    {dayShift(o.departLocal, o.arriveLocal)}
-                    <span className="sm:hidden"> · {o.stops === 0 ? "nonstop" : `${o.stops} stop`}</span>
-                  </td>
-                  <td className="hidden px-3 py-1.5 text-ink-2 sm:table-cell">{o.stops === 0 ? "Nonstop" : `${o.stops} stop${o.stops > 1 ? "s" : ""}`}</td>
-                  <td className="num px-3 py-1.5 text-right text-ink">
-                    <span className="block whitespace-nowrap">${o.priceUsd}</span>
-                    <span className="block text-xs whitespace-nowrap text-ink-2">{o.amountBaseUnits ? formatToken(o.amountBaseUnits) : ""}</span>
-                  </td>
-                </tr>
-              ))}
+              {v.offers.map((o) => {
+                const times = `${hhmm(o.departLocal)} → ${hhmm(o.arriveLocal)}${dayShift(o.departLocal, o.arriveLocal)}`;
+                const stops = o.stops === 0 ? "Nonstop" : `${o.stops} stop${o.stops > 1 ? "s" : ""}`;
+                return (
+                  <tr key={o.offerId}>
+                    <td className="px-2 py-1.5 sm:px-3">
+                      <span className="num block whitespace-nowrap text-ink">{o.flightNumber || o.offerId}</span>
+                      <span className="num block text-xs text-ink-2 sm:hidden">
+                        {times} · {stops}
+                      </span>
+                    </td>
+                    <td className="num hidden px-3 py-1.5 whitespace-nowrap text-ink-2 sm:table-cell">{times}</td>
+                    <td className="hidden px-3 py-1.5 text-ink-2 sm:table-cell">{stops}</td>
+                    <td className="num px-2 py-1.5 text-right text-ink sm:px-3">
+                      <span className="block whitespace-nowrap">${o.priceUsd}</span>
+                      <span className="block text-xs whitespace-nowrap text-ink-2">{o.amountBaseUnits ? formatToken(o.amountBaseUnits) : ""}</span>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
           {v.more ? <p className="px-3 py-1.5 text-xs text-ink-2">and {v.more} more</p> : null}

@@ -1,0 +1,214 @@
+{
+ "taskUuid": "5b0c2a7e-1d2f-4c3b-9a8e-7f6d5c4b3a21",
+ "chainTaskId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+ "orderKey": "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+ "prompt": "Book an economy flight TPE→NRT on 12/20, budget 300",
+ "merchants": {
+  "items": [
+   {
+    "name": "Aevum Air",
+    "merchant": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+    "rate": "0.01",
+    "allowlisted": true,
+    "rateMismatch": false
+   },
+   {
+    "name": "ShadyFly",
+    "merchant": "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65",
+    "rate": "0.01",
+    "allowlisted": false,
+    "rateMismatch": false
+   }
+  ]
+ },
+ "draft": {
+  "id": "5b0c2a7e-1d2f-4c3b-9a8e-7f6d5c4b3a21",
+  "draft": {
+   "constraints": {
+    "kind": "flight",
+    "origin": "TPE",
+    "destination": "NRT",
+    "date": "2026-12-20",
+    "cabin": "economy",
+    "adults": 1,
+    "maxStops": 1,
+    "note": ""
+   },
+   "budgetUsd": "300.00",
+   "merchants": [
+    {
+     "name": "Aevum Air",
+     "merchant": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+     "rate": "0.01",
+     "allowlisted": true,
+     "rateMismatch": false
+    },
+    {
+     "name": "ShadyFly",
+     "merchant": "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65",
+     "rate": "0.01",
+     "allowlisted": false,
+     "rateMismatch": false
+    }
+   ],
+   "questions": [],
+   "warnings": [
+    "Assumed: economy, 1 adult, up to 1 stop - change if needed"
+   ]
+  }
+ },
+ "task": {
+  "id": "5b0c2a7e-1d2f-4c3b-9a8e-7f6d5c4b3a21",
+  "taskId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "status": "running",
+  "displayStatus": "running",
+  "prompt": "Book an economy flight TPE→NRT on 12/20, budget 300",
+  "constraints": {
+   "kind": "flight",
+   "origin": "TPE",
+   "destination": "NRT",
+   "date": "2026-12-20",
+   "cabin": "economy",
+   "adults": 1,
+   "maxStops": 1,
+   "note": ""
+  },
+  "budgetUsd": "300.00",
+  "sessionAddress": "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc",
+  "expiresAt": "__EXPIRES__",
+  "createdAt": "__CREATED__"
+ },
+ "result": {
+  "bookingReference": "QX7K2M",
+  "merchant": "Aevum Air",
+  "flight": "AV 802",
+  "priceUsd": "268.00",
+  "amount": "2680000",
+  "orderKey": "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+  "txHash": "0x7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+  "summary": "Booked AV 802 TPE→NRT on 12/20 with Aevum Air for $268.00, reference QX7K2M."
+ },
+ "otherTasks": [
+  {
+   "id": "0c1d2e3f-4a5b-4c6d-8e7f-901a2b3c4d5e",
+   "taskId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+   "status": "succeeded",
+   "displayStatus": "succeeded",
+   "prompt": "Fly me from Taipei to Osaka next Friday, nonstop, under $250",
+   "constraints": {
+    "kind": "flight",
+    "origin": "TPE",
+    "destination": "KIX",
+    "date": "2026-12-11",
+    "cabin": "economy",
+    "adults": 1,
+    "maxStops": 0,
+    "note": ""
+   },
+   "budgetUsd": "250.00",
+   "sessionAddress": null,
+   "expiresAt": "2026-12-02T10:30:00Z",
+   "createdAt": "2026-12-02T10:00:00Z",
+   "result": {
+    "bookingReference": "KX4P9D",
+    "merchant": "Aevum Air",
+    "flight": "AV 132",
+    "priceUsd": "212.00",
+    "amount": "2120000",
+    "orderKey": "0x6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f",
+    "summary": "Booked."
+   }
+  },
+  {
+   "id": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+   "taskId": "0x3333333333333333333333333333333333333333333333333333333333333333",
+   "status": "failed",
+   "displayStatus": "failed",
+   "prompt": "Two adults, business class SFO to Tokyo on 12/22, budget 2000",
+   "constraints": {
+    "kind": "flight",
+    "origin": "SFO",
+    "destination": "NRT",
+    "date": "2026-12-22",
+    "cabin": "business",
+    "adults": 2,
+    "maxStops": 1,
+    "note": ""
+   },
+   "budgetUsd": "2000.00",
+   "sessionAddress": null,
+   "expiresAt": "2026-12-01T09:30:00Z",
+   "createdAt": "2026-12-01T09:00:00Z",
+   "failure": "no offer satisfied the constraints within the budget"
+  }
+ ],
+ "orders": {
+  "items": [
+   {
+    "orderKey": "0x6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f",
+    "orderId": "0x6161616161616161616161616161616161616161616161616161616161616161",
+    "taskId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+    "merchant": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+    "amount": "2120000",
+    "fulfillBy": 1796400000,
+    "status": "released",
+    "proofHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+   },
+   {
+    "orderKey": "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+    "orderId": "0x5151515151515151515151515151515151515151515151515151515151515151",
+    "taskId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+    "merchant": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+    "amount": "2680000",
+    "fulfillBy": 1796400000,
+    "status": "fulfilled",
+    "proofHash": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
+   },
+   {
+    "orderKey": "0x7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+    "orderId": "0x7171717171717171717171717171717171717171717171717171717171717171",
+    "taskId": "0x3333333333333333333333333333333333333333333333333333333333333333",
+    "merchant": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+    "amount": "1990000",
+    "fulfillBy": 1796400000,
+    "status": "refunded",
+    "proofHash": null
+   }
+  ]
+ },
+ "merchantOrders": {
+  "0x6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f": {
+   "status": "released",
+   "bookingReference": "KX4P9D"
+  },
+  "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e": {
+   "status": "fulfilled",
+   "bookingReference": "QX7K2M",
+   "quotedOfferId": "off_a1",
+   "duffelOfferId": "off_0000AbCd",
+   "rebooked": false
+  },
+  "0x7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c": {
+   "status": "cancelled",
+   "failure": "booking_failed"
+  }
+ },
+ "approvalPending": {
+  "id": 1,
+  "taskId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "orderId": "0x5151515151515151515151515151515151515151515151515151515151515151",
+  "merchant": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+  "amount": "2680000",
+  "status": "pending"
+ },
+ "approvalHistory": [
+  {
+   "id": 0,
+   "taskId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+   "orderId": "0x6161616161616161616161616161616161616161616161616161616161616161",
+   "merchant": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+   "amount": "2120000",
+   "status": "approved"
+  }
+ ]
+}
