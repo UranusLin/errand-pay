@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -224,18 +225,25 @@ func TestDraft_promptInjectionCannotSetMerchantsOrBudgetBeyondSchema(t *testing.
 }
 
 func TestDraft_budgetRules(t *testing.T) {
-	cases := map[string]bool{
-		"300": true, "300.5": true, "300.00": true, "0.01": true, "100000.00": true, "100000": true,
-		"0": false, "0.00": false, "-5": false, "300.123": false, "100000.01": false, "100001": false,
-		"007": false, "1e3": false, "": false, " 300": false, "300 ": false, "$300": false, "3,000": false,
-		".5": false, "5.": false, "99999999999999": false, "NaN": false,
+	// Accepted values come back in the canonical 2-decimal form the confirm
+	// path stores ("300" -> "300.00"); rejected ones are an empty budget plus a
+	// question, never an error.
+	cases := map[string]string{
+		"300": "300.00", "300.5": "300.50", "300.00": "300.00", "0.01": "0.01", "100000.00": "100000.00", "100000": "100000.00",
+		"0": "", "0.00": "", "-5": "", "300.123": "", "100000.01": "", "100001": "",
+		"007": "", "1e3": "", "": "", " 300": "", "300 ": "", "$300": "", "3,000": "",
+		".5": "", "5.": "", "99999999999999": "", "NaN": "",
 	}
-	for in, ok := range cases {
+	for in, want := range cases {
 		p := goodProposal()
 		p["budgetUsd"] = in
 		d, _, _ := draftWith(t, agent.ScriptToolCall(agent.ToolProposeFlight, p))
-		if got := d.BudgetUSD != ""; got != ok || (ok && d.BudgetUSD != in) {
-			t.Errorf("budget %q: accepted=%v want %v", in, got, ok)
+		if d.BudgetUSD != want {
+			t.Errorf("budget %q: got %q want %q", in, d.BudgetUSD, want)
+		}
+		asked := slices.Contains(d.Questions, "What is your maximum budget in USD?")
+		if asked != (want == "") {
+			t.Errorf("budget %q: budget question asked=%v, want %v", in, asked, want == "")
 		}
 	}
 }

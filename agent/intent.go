@@ -206,6 +206,14 @@ func parseCents(s string) (cents int64, ok bool) {
 
 var maxBudgetCents, _ = parseCents(maxBudgetUSD)
 
+// canonicalUSD renders an amount parseCents accepted with exactly 2 decimals
+// ("300" -> "300.00", "300.5" -> "300.50"), the form Confirm stores. Call it
+// only on a value parseCents accepted.
+func canonicalUSD(s string) string {
+	c, _ := parseCents(s)
+	return fmt.Sprintf("%d.%02d", c/100, c%100)
+}
+
 // validBudget reports whether s is a canonical positive USD amount <= 100000.00.
 func validBudget(s string) bool {
 	c, ok := parseCents(s)
@@ -340,7 +348,7 @@ func interpretProposal(input json.RawMessage, today string) Draft {
 
 	var budget string
 	if v, ok := p.str("budgetUsd"); ok && given("budgetUsd") && validBudget(v) {
-		budget = v
+		budget = canonicalUSD(v) // the form confirm stores: "300" -> "300.00"
 	} else {
 		questions = append(questions, "What is your maximum budget in USD?")
 	}

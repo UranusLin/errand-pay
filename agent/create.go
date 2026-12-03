@@ -256,10 +256,8 @@ func (s *Service) prepare(ctx context.Context, owner common.Address, intent eip7
 // merchants sorted. Call it only on input validateInput accepted.
 func canonicalInput(in ConfirmInput) ConfirmInput {
 	in.Constraints = commerce.NormalizeConstraints(in.Constraints)
-	b, _ := parseCents(in.BudgetUSD)
-	m, _ := parseCents(in.MaxPerPurchaseUSD)
-	in.BudgetUSD = fmt.Sprintf("%d.%02d", b/100, b%100)
-	in.MaxPerPurchaseUSD = fmt.Sprintf("%d.%02d", m/100, m%100)
+	in.BudgetUSD = canonicalUSD(in.BudgetUSD)
+	in.MaxPerPurchaseUSD = canonicalUSD(in.MaxPerPurchaseUSD)
 	in.Merchants = slices.Clone(in.Merchants)
 	slices.SortFunc(in.Merchants, func(a, b common.Address) int { return bytes.Compare(a[:], b[:]) })
 	return in
