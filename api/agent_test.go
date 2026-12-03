@@ -471,7 +471,9 @@ func TestAgentAPI_confirmErrorMapping(t *testing.T) {
 		{"expired", agent.ErrIntentExpired, 409, "agent-intent-expired", ""},
 		{"conflict", agent.ErrConflict, 409, "agent-conflict", ""},
 		{"bad transition", agent.ErrBadTransition, 409, "agent-task-status", "status"},
-		{"unknown merchant", &agent.ValidationError{Fields: []agent.FieldError{{Field: "merchants", Message: "not offered by any configured merchant: [0xabc]"}}}, 400, "agent-merchant-not-allowed", "0xabc"},
+		{"unknown merchant", fmt.Errorf("%w: %w", agent.ErrUnknownMerchant, &agent.ValidationError{Fields: []agent.FieldError{{Field: "merchants", Message: "not offered by any configured merchant: [0xabc]"}}}), 400, "agent-merchant-not-allowed", "0xabc"},
+		// Same text without the typed error: no text matching, plain validation.
+		{"untyped merchants text", &agent.ValidationError{Fields: []agent.FieldError{{Field: "merchants", Message: "not offered by any configured merchant: [0xabc]"}}}, 400, "validation-failed", `"field":"merchants"`},
 		{"merchants invalid otherwise", &agent.ValidationError{Fields: []agent.FieldError{{Field: "merchants", Message: "must list 1 to 4 merchants"}}}, 400, "validation-failed", `"field":"merchants"`},
 		{"not found", agent.ErrNotFound, 404, "not-found", ""},
 		{"other", errBoom, 500, "internal", ""},

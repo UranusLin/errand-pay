@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math/big"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -60,6 +61,9 @@ type Deps struct {
 	Now       func() time.Time // default time.Now
 	Rate      string           // demo rate tUSD8 per USD; default DefaultRate
 	Log       *slog.Logger     // default slog.Default()
+	// DraftLimits are the rolling-24h draft caps (zero fields: defaults);
+	// SetDraftLimits replaces them.
+	DraftLimits DraftLimits
 	// Runner enables Start/Watch/Resume/Cancel/CheckRunCaps (nil: drafting only).
 	Runner *RunnerDeps
 }
@@ -68,7 +72,13 @@ type Deps struct {
 type Service struct {
 	d Deps
 	r *runnerState // nil without Deps.Runner
+
+	limMu    sync.Mutex
+	draftLim DraftLimits
 }
+
+// Rate is the demo rate (tUSD8 per USD) the Service converts budgets with.
+func (s *Service) Rate() string { return s.d.Rate }
 
 // NewService validates deps and builds a Service.
 func NewService(d Deps) (*Service, error) {
@@ -106,7 +116,7 @@ func NewService(d Deps) (*Service, error) {
 	if d.Log == nil {
 		d.Log = slog.Default()
 	}
-	svc := &Service{d: d}
+	svc := &Service{d: d, draftLim: d.DraftLimits}
 	if d.Runner != nil {
 		r, err := newRunnerState(*d.Runner)
 		if err != nil {
@@ -126,6 +136,10 @@ var (
 	ErrIntentExpired = errors.New("agent: the prepared intent has expired; change the expiry or re-submit with different input to start over")
 	// ErrConflict means a concurrent confirm changed the stored intent underneath us.
 	ErrConflict = errors.New("agent: task was changed by a concurrent confirm; retry")
+	// ErrUnknownMerchant means Confirm named a merchant the directory does not
+	// offer. Confirm wraps it together with a *ValidationError for the field
+	// "merchants", so errors.Is and errors.As both work.
+	ErrUnknownMerchant = errors.New("agent: merchant not offered by any configured merchant")
 )
 
 // PromptError is returned by DraftIntent for an unacceptable prompt.

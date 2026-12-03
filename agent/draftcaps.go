@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -33,21 +32,24 @@ type DraftLimits struct {
 	GlobalDay   int
 }
 
-var draftLimits sync.Map // *Service -> DraftLimits
-
-// SetDraftLimits configures the draft caps of s (call once at start-up).
-func (s *Service) SetDraftLimits(l DraftLimits) { draftLimits.Store(s, l) }
+// SetDraftLimits replaces the draft caps of s (Deps.DraftLimits sets them at
+// construction; zero fields mean the defaults).
+func (s *Service) SetDraftLimits(l DraftLimits) {
+	s.limMu.Lock()
+	defer s.limMu.Unlock()
+	s.draftLim = l
+}
 
 func (s *Service) draftLimits() DraftLimits {
+	s.limMu.Lock()
+	c := s.draftLim
+	s.limMu.Unlock()
 	l := DraftLimits{PerOwnerDay: DefaultDraftsPerOwnerDay, GlobalDay: DefaultDraftsGlobalDay}
-	if v, ok := draftLimits.Load(s); ok {
-		c := v.(DraftLimits)
-		if c.PerOwnerDay > 0 {
-			l.PerOwnerDay = c.PerOwnerDay
-		}
-		if c.GlobalDay > 0 {
-			l.GlobalDay = c.GlobalDay
-		}
+	if c.PerOwnerDay > 0 {
+		l.PerOwnerDay = c.PerOwnerDay
+	}
+	if c.GlobalDay > 0 {
+		l.GlobalDay = c.GlobalDay
 	}
 	return l
 }

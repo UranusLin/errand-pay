@@ -311,8 +311,12 @@ func (s *Server) agentInputError(w http.ResponseWriter, r *http.Request, err err
 			Type: slugValidation, Title: "Bad Request", Status: http.StatusBadRequest,
 			Detail: "the request has invalid fields", Fields: []FieldProblem{{Field: "prompt", Message: pe.Reason}},
 		})
-	case errors.As(err, &ve) && isUnknownMerchant(ve):
-		problem(w, r, http.StatusBadRequest, slugAgentMerchantDeny, "Bad Request", "merchant not allowed: "+ve.Fields[0].Message)
+	case errors.Is(err, agent.ErrUnknownMerchant):
+		detail := "merchant not allowed: not offered by any configured merchant"
+		if errors.As(err, &ve) && len(ve.Fields) > 0 {
+			detail = "merchant not allowed: " + ve.Fields[0].Message
+		}
+		problem(w, r, http.StatusBadRequest, slugAgentMerchantDeny, "Bad Request", detail)
 	case errors.As(err, &ve):
 		fields := make([]FieldProblem, 0, len(ve.Fields))
 		for _, f := range ve.Fields {
@@ -348,14 +352,6 @@ func (s *Server) agentInputError(w http.ResponseWriter, r *http.Request, err err
 	default:
 		s.serviceError(w, r, err)
 	}
-}
-
-// isUnknownMerchant detects the error Confirm returns for a merchant the
-// directory does not offer: the only error on the single field "merchants"
-// with that reason (the agent package has no distinct type for it).
-func isUnknownMerchant(ve *agent.ValidationError) bool {
-	return len(ve.Fields) == 1 && ve.Fields[0].Field == "merchants" &&
-		strings.HasPrefix(ve.Fields[0].Message, "not offered by any configured merchant")
 }
 
 // ---- POST /v1/agent/tasks/{id}/confirm ----

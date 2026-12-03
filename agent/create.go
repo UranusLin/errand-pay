@@ -334,7 +334,8 @@ func (s *Service) checkMerchants(ctx context.Context, vault common.Address, in C
 		}
 	}
 	if len(unknown) > 0 {
-		return &ValidationError{Fields: []FieldError{{"merchants", fmt.Sprintf("not offered by any configured merchant: %v", unknown)}}}
+		return fmt.Errorf("%w: %w", ErrUnknownMerchant,
+			&ValidationError{Fields: []FieldError{{"merchants", fmt.Sprintf("not offered by any configured merchant: %v", unknown)}}})
 	}
 	if in.AllowBlockedDemo {
 		return nil

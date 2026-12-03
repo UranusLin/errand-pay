@@ -170,6 +170,14 @@ func TestConfirm_merchantNotInDirectoryRejected(t *testing.T) {
 	if !errors.As(err, &ve) || ve.Fields[0].Field != "merchants" {
 		t.Fatalf("err = %v", err)
 	}
+	if !errors.Is(err, agent.ErrUnknownMerchant) {
+		t.Fatalf("an unknown merchant must be the typed ErrUnknownMerchant: %v", err)
+	}
+	// Other merchants-field validation errors are not ErrUnknownMerchant.
+	in.Merchants = nil
+	if _, err := h.svc.Confirm(context.Background(), h.owner, id, in); errors.Is(err, agent.ErrUnknownMerchant) || !errors.As(err, &ve) {
+		t.Fatalf("empty merchants: %v", err)
+	}
 }
 
 func TestConfirm_validation(t *testing.T) {

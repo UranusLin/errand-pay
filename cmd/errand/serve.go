@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/UranusLin/errand-pay/agent/wire"
 	"github.com/UranusLin/errand-pay/api"
 	"github.com/UranusLin/errand-pay/core/chain"
 	"github.com/UranusLin/errand-pay/core/config"
@@ -99,12 +100,12 @@ func serve(stderr io.Writer) int {
 		Config: cfg, RelayerAddress: rl.Address(), Vaults: vaultops.New(c, rl), Store: st,
 		Chain: api.ChainReader{C: c}, Events: ix, Logger: log,
 	}
-	var ag *agentRuntime
+	var ag *wire.Runtime
 	if on, missing := agentGate(cfg, log); on {
-		if ag, err = buildAgent(cfg, log, c, st, rl, ix); err != nil {
+		if ag, err = wire.Build(sigCtx, wire.Deps{Config: cfg, Log: log, Chain: c, Store: st, Relayer: rl, Indexer: ix}); err != nil {
 			return fail(err)
 		}
-		deps.Agent = ag.api // only ever a non-nil value: a nil *T inside the interface would not read as disabled
+		deps.Agent = ag.API // only ever a non-nil value: a nil *T inside the interface would not read as disabled
 	} else {
 		deps.AgentMissing = missing
 	}
@@ -127,11 +128,11 @@ func serve(stderr io.Writer) int {
 		// Pick up runs left over from the previous process; Watch's own resync
 		// retries if this fails. A Watch failure other than the shutdown context
 		// stops the process like the other components.
-		if err := ag.svc.Resume(gctx); err != nil {
+		if err := ag.Service.Resume(gctx); err != nil {
 			log.Error("agent resume failed; Watch will retry", "err", err)
 		}
 		g.Go(func() error {
-			if err := ag.svc.Watch(gctx); err != nil && !errors.Is(err, context.Canceled) {
+			if err := ag.Service.Watch(gctx); err != nil && !errors.Is(err, context.Canceled) {
 				return fmt.Errorf("agent watch: %w", err)
 			}
 			return nil
@@ -152,7 +153,7 @@ func serve(stderr io.Writer) int {
 			_ = srv.Close()
 		}
 		if ag != nil {
-			_ = ag.svc.Shutdown(ctx)
+			_ = ag.Service.Shutdown(ctx)
 		}
 		return nil
 	})

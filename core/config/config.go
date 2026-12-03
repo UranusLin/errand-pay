@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/UranusLin/errand-pay/core/commerce"
 )
 
 const minSessionSecretLen = 32
@@ -46,6 +48,10 @@ type Config struct {
 	AgentDraftsPerOwnerDay uint64   // ERRAND_AGENT_DRAFTS_PER_OWNER_DAY (1..100000, default 30)
 	AgentDraftsGlobalDay   uint64   // ERRAND_AGENT_DRAFTS_GLOBAL_DAY (1..100000, default 500)
 	AirURLs                []string // ERRAND_AIR_URLS (comma-separated merchant base URLs, at most 8)
+	// DemoRate is the demo tUSD8-per-USD rate the agent converts budgets with
+	// and the API reports (DEMO_USD_RATE, the variable the merchants read too;
+	// positive decimal, at most 6 fractional digits, default 0.01).
+	DemoRate string
 }
 
 const (
@@ -134,6 +140,10 @@ func Load() (Config, error) {
 	}
 	if c.AgentDraftsGlobalDay, err = uintVar("ERRAND_AGENT_DRAFTS_GLOBAL_DAY", 500); err != nil || c.AgentDraftsGlobalDay == 0 || c.AgentDraftsGlobalDay > maxAgentRunsPerDay {
 		errs = append(errs, fmt.Errorf("ERRAND_AGENT_DRAFTS_GLOBAL_DAY must be an integer from 1 to %d", maxAgentRunsPerDay))
+	}
+	c.DemoRate = strings.TrimSpace(str("DEMO_USD_RATE", "0.01"))
+	if _, err := commerce.ToBaseUnits("1", c.DemoRate); err != nil {
+		errs = append(errs, errors.New("DEMO_USD_RATE must be a positive decimal with at most 6 fractional digits, such as 0.01"))
 	}
 	if c.AirURLs, err = urlList("ERRAND_AIR_URLS", "http://localhost:8090", maxAirURLs); err != nil {
 		errs = append(errs, err)

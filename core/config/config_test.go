@@ -20,7 +20,7 @@ func clearEnv(t *testing.T) {
 		"ERRAND_SESSION_SECRET", "ERRAND_POLL_INTERVAL", "ERRAND_CONFIRMATIONS", "ERRAND_TRUST_PROXY", "ERRAND_MAX_VAULTS_PER_DAY", "ERRAND_MAX_RELAYS_PER_DAY",
 		"ERRAND_INDEXER_BATCH", "ERRAND_MAX_GAS",
 		"ERRAND_AGENT_ENABLED", "ERRAND_AGENT_KEY_SECRET", "ERRAND_AGENT_MODEL",
-		"ERRAND_AGENT_MAX_RUNS_PER_DAY", "ERRAND_AGENT_RUNS_PER_HOUR", "ERRAND_AGENT_DRAFTS_PER_OWNER_DAY", "ERRAND_AGENT_DRAFTS_GLOBAL_DAY", "ANTHROPIC_API_KEY", "ERRAND_AIR_URLS",
+		"ERRAND_AGENT_MAX_RUNS_PER_DAY", "ERRAND_AGENT_RUNS_PER_HOUR", "ERRAND_AGENT_DRAFTS_PER_OWNER_DAY", "ERRAND_AGENT_DRAFTS_GLOBAL_DAY", "ANTHROPIC_API_KEY", "ERRAND_AIR_URLS", "DEMO_USD_RATE",
 	} {
 		t.Setenv(k, "")
 	}
@@ -57,6 +57,7 @@ func TestLoad_defaults(t *testing.T) {
 		AgentDraftsPerOwnerDay: 30,
 		AgentDraftsGlobalDay:   500,
 		AirURLs:                []string{"http://localhost:8090"},
+		DemoRate:               "0.01",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
@@ -242,6 +243,10 @@ func TestLoad_agentInvalid(t *testing.T) {
 		{"ERRAND_AGENT_DRAFTS_PER_OWNER_DAY", "100001", "ERRAND_AGENT_DRAFTS_PER_OWNER_DAY"},
 		{"ERRAND_AGENT_DRAFTS_GLOBAL_DAY", "0", "ERRAND_AGENT_DRAFTS_GLOBAL_DAY"},
 		{"ERRAND_AGENT_DRAFTS_GLOBAL_DAY", "x", "ERRAND_AGENT_DRAFTS_GLOBAL_DAY"},
+		{"DEMO_USD_RATE", "0", "DEMO_USD_RATE"},
+		{"DEMO_USD_RATE", "-1", "DEMO_USD_RATE"},
+		{"DEMO_USD_RATE", "0.0000001", "DEMO_USD_RATE"},
+		{"DEMO_USD_RATE", "abc", "DEMO_USD_RATE"},
 		{"ERRAND_AIR_URLS", "ftp://a", "ERRAND_AIR_URLS"},
 		{"ERRAND_AIR_URLS", "http://user:pw@a", "ERRAND_AIR_URLS"},
 		{"ERRAND_AIR_URLS", "http://a/?k=v", "ERRAND_AIR_URLS"},
@@ -273,11 +278,12 @@ func TestLoad_agentOverrides(t *testing.T) {
 	t.Setenv("ERRAND_AGENT_DRAFTS_PER_OWNER_DAY", "7")
 	t.Setenv("ERRAND_AGENT_DRAFTS_GLOBAL_DAY", "9")
 	t.Setenv("ERRAND_AIR_URLS", "http://a:1, https://b.example ")
+	t.Setenv("DEMO_USD_RATE", "0.02")
 	c, err := config.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.AgentEnabled || c.AgentModel != "m" || c.AgentMaxRunsPerDay != 5 || c.AgentRunsPerHour != 3 || c.AgentDraftsPerOwnerDay != 7 || c.AgentDraftsGlobalDay != 9 ||
+	if c.AgentEnabled || c.AgentModel != "m" || c.AgentMaxRunsPerDay != 5 || c.AgentRunsPerHour != 3 || c.AgentDraftsPerOwnerDay != 7 || c.AgentDraftsGlobalDay != 9 || c.DemoRate != "0.02" ||
 		!reflect.DeepEqual(c.AirURLs, []string{"http://a:1", "https://b.example"}) {
 		t.Fatalf("%+v", c)
 	}
