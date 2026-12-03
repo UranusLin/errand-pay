@@ -56,7 +56,7 @@ func TestLoad_defaults(t *testing.T) {
 		AgentRunsPerHour:       5,
 		AgentDraftsPerOwnerDay: 30,
 		AgentDraftsGlobalDay:   500,
-		AirURLs:                []string{"http://localhost:8090"},
+		AirURLs:                []string{"http://127.0.0.1:8090"},
 		DemoRate:               "0.01",
 	}
 	if !reflect.DeepEqual(got, want) {

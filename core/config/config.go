@@ -145,7 +145,7 @@ func Load() (Config, error) {
 	if _, err := commerce.ToBaseUnits("1", c.DemoRate); err != nil {
 		errs = append(errs, errors.New("DEMO_USD_RATE must be a positive decimal with at most 6 fractional digits, such as 0.01"))
 	}
-	if c.AirURLs, err = urlList("ERRAND_AIR_URLS", "http://localhost:8090", maxAirURLs); err != nil {
+	if c.AirURLs, err = urlList("ERRAND_AIR_URLS", "http://127.0.0.1:8090", maxAirURLs); err != nil {
 		errs = append(errs, err)
 	}
 
