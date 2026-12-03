@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { expect, test, type Page, type Route } from "@playwright/test";
+import { expect, test, type Locator, type Page, type Route } from "@playwright/test";
 import { encodeFunctionData, keccak256, type Hex } from "viem";
 import { generatePrivateKey } from "viem/accounts";
 import { usdToBase } from "../src/lib/amount";
@@ -25,7 +25,7 @@ const STEPS = JSON.parse(readFileSync(path.join(import.meta.dirname, "fixtures",
   steps: { seq: number; kind: string; payload: unknown; createdAt: string }[];
 };
 
-async function shoot(page: Page, name: string, opts: { fullPage?: boolean } = {}) {
+async function shoot(page: Page, name: string, opts: { fullPage?: boolean; focus?: Locator } = {}) {
   if (!WRITE_SHOTS) return;
   for (const scheme of ["light", "dark"] as const) {
     for (const [label, width, height] of [
@@ -35,6 +35,7 @@ async function shoot(page: Page, name: string, opts: { fullPage?: boolean } = {}
       await page.setViewportSize({ width, height });
       await page.emulateMedia({ colorScheme: scheme, reducedMotion: "reduce" });
       await page.waitForTimeout(200);
+      if (opts.focus) await opts.focus.evaluate((el) => el.scrollIntoView({ block: "center" }));
       await page.screenshot({ path: path.join(SHOTS, `${name}-${scheme}-${label}.png`), fullPage: opts.fullPage ?? true, animations: "disabled" });
     }
   }
@@ -288,7 +289,6 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await expect(summary).toContainText("0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65");
   await expect(summary).toContainText("0x90F79bf6EB2c4f870365E785982E1f101E93b906");
   await expect(summary).toContainText("This sends nothing from your wallet.");
-  await page.getByTestId("op-summary").scrollIntoViewIfNeeded();
   await shoot(page, "task-new-summary");
   wallet.signDelayMs = 0;
 
@@ -309,16 +309,15 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await expect(blocked).toContainText("NotAllowedPayee");
   await expect(blocked).toContainText("No money moved.");
   await expect(blocked).toContainText("0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65");
-  await blocked.scrollIntoViewIfNeeded();
-  await shoot(page, "task-console-blocked", { fullPage: false });
+  await shoot(page, "task-console-blocked", { fullPage: false, focus: blocked });
 
   // Needs approval → approve inline.
   fx.scene = "approval";
   const ask = page.getByTestId("payment-needs-approval");
   await expect(ask).toBeVisible({ timeout: 20_000 });
   await expect(ask.getByRole("button", { name: "Approve" })).toBeEnabled({ timeout: 20_000 });
-  await ask.scrollIntoViewIfNeeded();
-  await shoot(page, "task-console-approval", { fullPage: false });
+  await expect(page.getByTestId("approval-banner")).toContainText("The agent is waiting for you.");
+  await shoot(page, "task-console-approval", { fullPage: false, focus: ask });
 
   // The Approvals page (the "approve on your phone" moment) shows the same request.
   await page.goto("/approvals");

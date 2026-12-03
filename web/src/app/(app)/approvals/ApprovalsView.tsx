@@ -46,7 +46,7 @@ function PendingCard({
           <p className="num mt-1 text-2xl font-medium text-ink sm:text-3xl">{formatToken(a.amount)}</p>
           {rate && baseToUsd(a.amount, rate) ? <p className="num text-sm text-ink-2">${baseToUsd(a.amount, rate)} at the demo rate</p> : null}
         </div>
-        <div className="text-right text-xs text-ink-2">
+        <div className="text-xs text-ink-2 sm:text-right">
           {created ? <p>{age(created, now)}</p> : null}
           {deadline && !expired ? <p className="text-ink">expires in {untilText(deadline, now)}</p> : null}
         </div>

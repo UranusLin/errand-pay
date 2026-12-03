@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ListError, TaskStatusPill } from "@/components/agent/bits";
 import { StepTimeline } from "@/components/agent/StepTimeline";
@@ -26,6 +26,21 @@ import type { SummaryLine } from "@/lib/describeOp";
 import { useKnownMerchants } from "@/lib/queries";
 import { buildTimeline, finalPaymentRef, pendingApprovals } from "@/lib/timeline";
 import { useOwnerOp } from "@/lib/useOwnerOp";
+
+/** Shown only when the stream has been down for a while (a short reconnect is silent). */
+function ReconnectNotice({ status }: { status: string }) {
+  const down = status === "retrying" || status === "connecting";
+  return down ? <DelayedReconnect /> : null;
+}
+
+function DelayedReconnect() {
+  const [show, setShow] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setShow(true), 6000);
+    return () => clearTimeout(t);
+  }, []);
+  return show ? <p className="mt-3 text-xs text-ink-2">Reconnecting to the live stream…</p> : null;
+}
 
 function ConsoleSkeleton() {
   return (
@@ -210,7 +225,7 @@ function Console({ id }: { id: string }) {
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-3">
             <TaskStatusPill status={status} />
-            {left ? (
+            {left && !terminal ? (
               <span className={cx("num text-sm", left === "Expired" ? "text-ink-2" : "text-ink")} data-testid="expiry">
                 {left === "Expired" ? "Expired" : `Expires ${left}`}
               </span>
@@ -226,6 +241,18 @@ function Console({ id }: { id: string }) {
         </div>
         <div className="flex flex-wrap gap-3 lg:justify-end">{!terminal && t.status !== "draft" ? <CancelRun id={id} /> : null}</div>
       </header>
+
+      {waiting.length && !terminal ? (
+        <div className="mb-8 flex flex-wrap items-center justify-between gap-3 rounded-md border border-pending bg-pending-soft px-4 py-3" data-testid="approval-banner" aria-live="polite">
+          <p className="text-sm text-ink">
+            <span className="font-semibold">The agent is waiting for you.</span> A purchase of{" "}
+            <span className="num">{waiting[0]!.display || "this amount"}</span> needs your approval.
+          </p>
+          <a href={`#${waiting[0]!.key}`} className="text-sm font-semibold text-ink underline underline-offset-4">
+            Review it
+          </a>
+        </div>
+      ) : null}
 
       {status === "draft" ? (
         <div className="mb-8 rounded-md border border-dashed border-rule-strong bg-sheet p-5">
@@ -257,9 +284,15 @@ function Console({ id }: { id: string }) {
           ) : items.length === 0 ? (
             <p className="text-sm text-ink-2">{live ? "Starting… the agent's first steps appear here." : "No steps were recorded."}</p>
           ) : (
-            <StepTimeline items={items} live={live} lastSeq={steps.state.lastSeq} ctx={{ rate, prompt: t.prompt, approvals: approvalMap }} />
+            <StepTimeline
+              items={items}
+              live={live}
+              waitingForOwner={waiting.length > 0}
+              lastSeq={steps.state.lastSeq}
+              ctx={{ rate, prompt: t.prompt, approvals: approvalMap }}
+            />
           )}
-          {steps.status === "retrying" ? <p className="mt-3 text-xs text-ink-2">Reconnecting to the live stream…</p> : null}
+          <ReconnectNotice status={steps.status} />
         </div>
 
         <aside className="order-1 space-y-6 lg:sticky lg:top-6 lg:order-2">

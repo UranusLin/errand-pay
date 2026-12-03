@@ -38,7 +38,7 @@ export function TaskMeter({
       </dt>
       <dd className="num text-sm text-ink">
         {formatToken(b)}
-        {usd(b) ? <span className="ml-1.5 text-xs text-ink-2">${usd(b)}</span> : null}
+        {usd(b) ? <span className="block text-xs text-ink-2">${usd(b)}</span> : null}
       </dd>
     </div>
   );
@@ -73,7 +73,7 @@ export function TaskMeter({
         </div>
         {maxPm > 0 && maxPm < 1000 ? <span className="absolute -top-1.5 h-6 w-0.5 bg-pending" style={{ left: pct(maxPm) }} /> : null}
       </div>
-      <dl className="grid grid-cols-2 gap-x-6 gap-y-2 sm:grid-cols-3">
+      <dl className="grid grid-cols-2 gap-x-6 gap-y-2">
         {figure("Committed", used, "bg-ink")}
         {figure("Remaining", remaining, closed ? "hatch-ink bg-sunk ring-1 ring-ink" : "bg-leash")}
         {maxPerPurchase !== undefined ? (

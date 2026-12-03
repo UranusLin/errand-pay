@@ -68,7 +68,7 @@ function Field({
 
 const inputCls = (err?: string, extra?: string) =>
   cx(
-    "min-h-10 w-full min-w-0 rounded-sm border bg-sheet px-3 text-sm text-ink focus:outline-2 focus:outline-offset-2 focus:outline-leash read-only:bg-sunk disabled:opacity-60",
+    "min-h-10 w-full min-w-0 rounded-sm border bg-sheet px-3 text-sm text-ink focus:outline-2 focus:outline-offset-2 focus:outline-leash disabled:opacity-60",
     err ? "border-fail" : "border-control",
     extra,
   );
@@ -276,7 +276,7 @@ export function IntentForm({
                 <label
                   className={cx(
                     "flex cursor-pointer items-start gap-3 rounded-sm border px-3 py-3",
-                    checked ? "border-ink bg-leash-soft/40" : "border-rule bg-sheet",
+                    checked ? (m.allowlisted ? "border-ink bg-leash-soft/40" : "border-ink bg-sunk") : "border-rule bg-sheet",
                     !can && "cursor-not-allowed opacity-60",
                     !m.allowlisted && can && "border-dashed",
                   )}

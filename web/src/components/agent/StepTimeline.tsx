@@ -24,9 +24,9 @@ const hhmm = (iso: string) => (iso.length >= 16 ? iso.slice(11, 16) : "—");
 const dayShift = (a: string, b: string) => (a.slice(0, 10) && b.slice(0, 10) && a.slice(0, 10) !== b.slice(0, 10) ? " +1" : "");
 
 /** The timeline's left rail: seq number in mono, hairline down the page. */
-function Rail({ seq, children, tone = "quiet", className }: { seq: number; children: ReactNode; tone?: "quiet" | "loud"; className?: string }) {
+function Rail({ seq, children, tone = "quiet", className, id }: { seq: number; children: ReactNode; tone?: "quiet" | "loud"; className?: string; id?: string }) {
   return (
-    <li className={cx("relative grid grid-cols-[2.25rem_minmax(0,1fr)] gap-x-3 sm:grid-cols-[2.75rem_minmax(0,1fr)]", className)} data-seq={seq}>
+    <li id={id} className={cx("relative grid grid-cols-[2.25rem_minmax(0,1fr)] gap-x-3 sm:grid-cols-[2.75rem_minmax(0,1fr)]", className)} data-seq={seq}>
       <span aria-hidden className={cx("num pt-0.5 text-right text-[0.6875rem] text-ink-3", tone === "loud" && "font-medium text-ink-2")}>
         {String(seq).padStart(2, "0")}
       </span>
@@ -247,7 +247,7 @@ function PaymentRow({ p, approval, stillPending, rate, prompt }: { p: PaymentIte
       );
     case "needs-approval":
       return (
-        <Rail seq={p.seq} tone="loud">
+        <Rail seq={p.seq} tone="loud" id={p.key} className="scroll-mt-24">
           <div data-testid="payment-needs-approval" data-look="needs-approval" className={cx(base, "border-pending bg-pending-soft")}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-lg font-semibold text-ink">Needs your approval</p>
@@ -383,7 +383,19 @@ function Item({ it, ctx }: { it: TimelineItem; ctx: TimelineContext }) {
  * The run as a ledger: one numbered line per stored step. Follows new activity unless the
  * owner scrolled up; then a "New activity" pill brings them back.
  */
-export function StepTimeline({ items, ctx, live, lastSeq }: { items: TimelineItem[]; ctx: TimelineContext; live: boolean; lastSeq: number }) {
+export function StepTimeline({
+  items,
+  ctx,
+  live,
+  lastSeq,
+  waitingForOwner = false,
+}: {
+  items: TimelineItem[];
+  ctx: TimelineContext;
+  live: boolean;
+  lastSeq: number;
+  waitingForOwner?: boolean;
+}) {
   const endRef = useRef<HTMLDivElement>(null);
   const following = useRef(true);
   const [unseen, setUnseen] = useState(false);
@@ -421,7 +433,13 @@ export function StepTimeline({ items, ctx, live, lastSeq }: { items: TimelineIte
           <li className="grid grid-cols-[2.25rem_minmax(0,1fr)] gap-x-3 sm:grid-cols-[2.75rem_minmax(0,1fr)]">
             <span />
             <p className="flex items-center gap-2 border-l border-dashed border-rule-strong pb-1 pl-4 text-xs text-ink-2" aria-live="polite">
-              <Tick /> Working
+              {waitingForOwner ? (
+                "Paused until you decide on the purchase above"
+              ) : (
+                <>
+                  <Tick /> Working
+                </>
+              )}
             </p>
           </li>
         ) : null}
