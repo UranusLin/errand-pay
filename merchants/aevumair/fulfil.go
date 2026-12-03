@@ -369,9 +369,11 @@ func (s *Service) book(ctx context.Context, r orderRow, fresh bool) error {
 			// cancelling, inconclusive -> retry, then unresolved stuck).
 			return s.store.updateCalls(ctx, r.OrderKey, calls, `verify_cancel = $5, next_attempt_at = $6, failure = $7`,
 				fBookingFailed, s.now(), fCheckingSale)
-		case duffel.IsAmbiguous(err) || !isAPI || ae.Status >= 500 || ae.Code == "duplicate_booking":
-			// The order may exist: never create again without a conclusive
-			// not-found; the next pass looks it up after the delay.
+		case duffel.IsAmbiguous(err) || !isAPI || ae.Status >= 500 || ae.Code == "duplicate_booking" || ae.Code == "order_creation_already_attempted":
+			// The order may exist (order_creation_already_attempted: an
+			// earlier create with this request may have landed): never
+			// create again without a conclusive not-found; the next pass
+			// looks it up after the delay.
 			_ = s.store.update(ctx, r.OrderKey, stBooking, `next_attempt_at = $4, failure = $5`,
 				s.now().Add(s.cfg.ReconcileDelay), fReconciling)
 			return fmt.Errorf("booking outcome unknown: %w", err)

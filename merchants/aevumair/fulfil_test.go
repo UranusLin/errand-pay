@@ -766,3 +766,20 @@ func TestUnit_alreadyBookedAfterRebookIsLookedUp(t *testing.T) {
 		t.Fatalf("view %+v orders %d", v, len(e.ourOrders(key)))
 	}
 }
+
+// Final wave M9: Duffel's order_creation_already_attempted means an earlier
+// create may have landed: ambiguous (reconcile by lookup), never a clean
+// cancel. Here the earlier create did land, so it is adopted, not refunded.
+func TestUnit_orderCreationAlreadyAttemptedIsAmbiguous(t *testing.T) {
+	e := newUnit(t)
+	key := e.pay(e.quote("off_tpe_1"))
+	e.fd.FailNextCreateAfterCommitWith(&duffel.APIError{Status: 422, Type: "validation_error", Code: "order_creation_already_attempted"})
+	_ = e.pass()
+	if st := e.state(key); st != stBooking {
+		t.Fatalf("state after order_creation_already_attempted = %s, want booking (reconciling)", st)
+	}
+	e.converge(key, stFulfilled)
+	if len(e.fd.Orders()) != 1 || e.fd.CreateCalls() != 1 {
+		t.Fatalf("orders=%d calls=%d", len(e.fd.Orders()), e.fd.CreateCalls())
+	}
+}
