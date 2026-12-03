@@ -64,7 +64,7 @@ func (s *Service) Watch(ctx context.Context) error {
 func (s *Service) safely(what string, f func()) {
 	defer func() {
 		if p := recover(); p != nil {
-			s.d.Log.Error("agent watcher panicked", "in", clip(what, 60), "panic", clip(fmt.Sprint(p), 200), "stack", string(debug.Stack()))
+			s.d.Log.Error("agent watcher panicked", "in", clip(what, 60), "panicType", fmt.Sprintf("%T", p), "stack", sanitizeStack(debug.Stack()))
 		}
 	}()
 	f()

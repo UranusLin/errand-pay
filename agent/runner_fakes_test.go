@@ -164,6 +164,10 @@ type fakeRelay struct {
 	held    map[uuid.UUID]func() relayer.Result
 	release chan struct{}
 	reqs    []vaultops.SessionOpRequest
+	// beforeAccept / afterAccept run around the relayer accepting a row (a
+	// non-nil error is returned to the caller; afterAccept's row is kept).
+	beforeAccept func(ctx context.Context) error
+	afterAccept  func(ctx context.Context) error
 }
 
 func newFakeRelay(v *fakeVault, sess common.Address) *fakeRelay {
@@ -203,11 +207,26 @@ func (f *fakeRelay) apply(kind string, cart eip712.Cart, res relayer.Result) rel
 	return res
 }
 
-func (f *fakeRelay) RelaySessionOp(_ context.Context, req vaultops.SessionOpRequest) (relayer.Result, error) {
+func (f *fakeRelay) RelaySessionOp(ctx context.Context, req vaultops.SessionOpRequest) (relayer.Result, error) {
 	signer, err := vaultops.SessionSigner(testChainID, req)
 	if err != nil || signer != f.sess {
 		return relayer.Result{}, vaultops.ErrBadSigner
 	}
+	if f.beforeAccept != nil {
+		if err := f.beforeAccept(ctx); err != nil {
+			return relayer.Result{}, err
+		}
+	}
+	res, err := f.accept(req)
+	if err == nil && f.afterAccept != nil {
+		if err := f.afterAccept(ctx); err != nil {
+			return relayer.Result{}, err
+		}
+	}
+	return res, err
+}
+
+func (f *fakeRelay) accept(req vaultops.SessionOpRequest) (relayer.Result, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	n := f.calls

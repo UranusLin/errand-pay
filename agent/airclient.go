@@ -53,8 +53,9 @@ const (
 
 // AirError is a failed merchant call. Status is the HTTP status (0 for a
 // transport failure or a malformed body); Type is the problem type slug when
-// the merchant sent application/problem+json. Detail is merchant text: show it
-// to the model only as a capped JSON value, never log it unbounded.
+// the merchant sent application/problem+json. Detail is the merchant's free
+// text: it is never shown to the model (the runner maps Type to its own
+// sentence) and is only logged, bounded and redacted.
 type AirError struct {
 	Status int
 	Type   string

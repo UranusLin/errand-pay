@@ -194,13 +194,20 @@ func (rn *run) inGrace() bool { return rn.hasPayment() && rn.st.c.overBase(rn.s.
 // capCheck runs a counters check against the caps in force; a hit names the
 // cap and, when a payment exists, the payment to follow up.
 func (rn *run) capCheck(check func(counters, Limits) error) error {
-	err := check(rn.st.c, rn.limits())
-	if err == nil {
-		return nil
-	}
+	return rn.capEnd(check(rn.st.c, rn.limits()))
+}
+
+// capEnd is the single exit for every run-ending cap: when a payment exists
+// the failure states it (paymentNote's contract), after the grace remark if
+// the grace was in force.
+func (rn *run) capEnd(err error) error {
 	var ce *capError
-	if errors.As(err, &ce) && rn.hasPayment() {
-		return &capError{msg: ce.msg + " (including the grace allowed to conclude after a payment)" + rn.paymentNote()}
+	if err == nil || !errors.As(err, &ce) || !rn.hasPayment() {
+		return err
 	}
-	return err
+	msg := ce.msg
+	if rn.st.c.overBase(rn.s.r.lim) {
+		msg += " (including the grace allowed to conclude after a payment)"
+	}
+	return &capError{msg: msg + rn.paymentNote()}
 }

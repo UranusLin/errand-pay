@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"reflect"
 	"strings"
@@ -38,7 +39,7 @@ func TestRun_happyPathBooksAndFinishes(t *testing.T) {
 		"status:run_started",
 		"thought", "tool_call:search_flights", "tool_result:search_flights",
 		"thought", "tool_call:get_quote", "tool_result:get_quote",
-		"thought", "tool_call:pay", "payment:submitted", "payment:paid", "tool_result:pay",
+		"thought", "tool_call:pay", "payment:submitting", "payment:submitted", "payment:paid", "tool_result:pay",
 		"thought", "tool_call:order_status", "tool_result:order_status",
 		"thought", "tool_call:finish", "tool_result:finish",
 		"status:succeeded",
@@ -115,7 +116,7 @@ func TestRun_overThresholdParksThenResumesOnApproval(t *testing.T) {
 		t.Fatalf("pay result after approval = %v", pr)
 	}
 	kinds := strings.Join(h.kinds(), ",")
-	if !strings.Contains(kinds, "payment:submitted,payment:needs_approval,status:waiting_approval,status:approval_resolved,payment:paid,tool_result:pay") {
+	if !strings.Contains(kinds, "payment:submitting,payment:submitted,payment:needs_approval,status:waiting_approval,status:approval_resolved,payment:paid,tool_result:pay") {
 		t.Fatalf("steps = %s", kinds)
 	}
 }
@@ -724,7 +725,7 @@ func TestRun_payIdempotentAcrossRestart(t *testing.T) {
 	bookedOrders(h.a)
 	h.relay.outcome = func(int, vaultops.SessionOpRequest) string { return "hold:paid" }
 	h.start()
-	waitFor(t, "submitted payment step", func() bool { return len(h.payloads(agent.StepPayment)) == 1 })
+	waitFor(t, "submitted payment step", func() bool { return len(h.payloads(agent.StepPayment)) == 2 }) // submitting, submitted
 	h.restart([]step{orderOf(), finish("booked")})
 	close(h.relay.release) // the transaction mines while we are down
 	if err := h.svc.Resume(context.Background()); err != nil {
@@ -736,7 +737,8 @@ func TestRun_payIdempotentAcrossRestart(t *testing.T) {
 		t.Fatalf("relay submissions = %d, want 1", calls)
 	}
 	pays := h.payloads(agent.StepPayment)
-	if len(pays) != 2 || pays[0]["status"] != "submitted" || pays[1]["status"] != "paid" || pays[0]["relayTxId"] != pays[1]["relayTxId"] {
+	if len(pays) != 3 || pays[0]["status"] != "submitting" || pays[1]["status"] != "submitted" || pays[2]["status"] != "paid" ||
+		pays[1]["relayTxId"] != pays[2]["relayTxId"] || pays[0]["idempotencyKey"] != pays[1]["idempotencyKey"] {
 		t.Fatalf("payment steps = %v", pays)
 	}
 	if txt := h.model.Requests()[0].Messages[0].Content[0].Text; !strings.Contains(txt, "A payment succeeded") {
@@ -890,6 +892,8 @@ func keyForms(raw []byte) []string {
 		new(big.Int).SetBytes(raw).String(),
 		b64Of(raw), b64URL(raw), b64Raw(raw), b64RawURL(raw),
 		string(raw),
+		strings.Trim(fmt.Sprintf("%v", raw), "[]"),      // %v of a byte slice: "12 34 …"
+		strings.Trim(fmt.Sprintf("%#v", raw)[7:], "{}"), // Go-syntax / traceback form: "0x12, 0x34, …"
 	}
 	return forms
 }
@@ -928,6 +932,60 @@ func (h *runHarness) scanEverything(t *testing.T) {
 }
 
 func TestSteps_neverContainSessionKey(t *testing.T) {
+	t.Run("panicking model adapter with the key in the panic value", func(t *testing.T) {
+		var h *runHarness
+		boom := func(agent.ModelRequest) (agent.ModelResponse, error) {
+			panic(struct {
+				K   []byte
+				Hex string
+			}{h.keyRaw, fmt.Sprintf("%x %v", h.keyRaw, h.keyRaw)})
+		}
+		h = newRunHarness(t, []step{boom})
+		h.start()
+		h.wait()
+		h.wantStatus(agent.StatusFailed)
+		h.scanEverything(t)
+	})
+	t.Run("panicking tool with the key in the panic value", func(t *testing.T) {
+		h := newRunHarness(t, []step{search("Aevum Air"), finish("gave_up")})
+		h.a.search = func() (agent.AirSearchResponse, error) { panic(fmt.Sprintf("%x|%v", h.keyRaw, h.keyRaw)) }
+		h.start()
+		h.wait()
+		h.wantStatus(agent.StatusFailed)
+		h.scanEverything(t)
+	})
+	t.Run("grace exhausted after a payment", func(t *testing.T) {
+		steps := []step{search("Aevum Air"), quote("Aevum Air", "off_a1"), pay("q_off_a1")}
+		h := newRunHarness(t, append(steps, budgets(20)...), withLimits(agent.Limits{MaxTurns: 3}))
+		h.start()
+		h.wait()
+		h.wantStatus(agent.StatusFailed)
+		h.scanEverything(t)
+	})
+	t.Run("price changed", func(t *testing.T) {
+		h := newRunHarness(t, []step{search("Aevum Air"), quote("Aevum Air", "off_a1"), finish("gave_up")})
+		h.a.tamper = func(r *agent.AirQuoteResponse) {
+			r.Item.PriceUSD, r.Cart.Amount = "180.00", "1800000"
+			r.Cart.ItemsHash = r.Item.Hash()
+			resign(h.a, r)
+		}
+		h.start()
+		h.wait()
+		h.scanEverything(t)
+	})
+	t.Run("payment in flight", func(t *testing.T) {
+		h := newRunHarness(t, []step{
+			search("Aevum Air"), quote("Aevum Air", "off_a1"), quote("Aevum Air", "off_a2"),
+			pay("q_off_a1"), pay("q_off_a2"), finish("gave_up"),
+		})
+		h.deps.Runner.Timing.WaitTimeout = 50 * time.Millisecond
+		h.svc = h.newService()
+		h.a.items = []commerce.FlightItem{flight("off_a1", "105.00"), flight("off_a2", "120.00")}
+		h.relay.outcome = func(int, vaultops.SessionOpRequest) string { return "hold:paid" }
+		h.start()
+		h.wait()
+		h.scanEverything(t)
+	})
 	t.Run("happy path", func(t *testing.T) {
 		h := newRunHarness(t, []step{search("Aevum Air"), quote("Aevum Air", "off_a1"), pay("q_off_a1"), orderOf(), finish("booked")})
 		h.start()

@@ -213,8 +213,14 @@ var (
 	errStopShutdown = errors.New("service shutting down")
 )
 
-// maxRestarts caps automatic restarts (resumes) of one run, so a run that
-// keeps crashing the process is not restarted forever.
+// beforeFinishWrite is a test hook (nil in production): it runs after a run
+// decided its end and before the terminal status is written.
+var beforeFinishWrite func(context.Context)
+
+// maxRestarts caps CONSECUTIVE resumes with no progress in between (only
+// status steps written since the previous resume), so a run that keeps
+// crashing the process is not restarted forever; ordinary restarts with
+// progress between them do not count.
 const maxRestarts = 3
 
 // ErrNotRunnable means Start was called for a task that is not running or waiting_approval.
@@ -419,6 +425,7 @@ func (s *Service) runTask(ctx context.Context, h *runHandle, id uuid.UUID) {
 			rn.wipe()
 		}
 	}()
+	s.markResume(ctx, id)
 	var err error
 	rn, err = s.loadRun(ctx, h, id, log)
 	if err != nil {
@@ -444,33 +451,132 @@ func (s *Service) runTask(ctx context.Context, h *runHandle, id uuid.UUID) {
 // text (plus the payment to follow up, if any), key wiped by SetStatus. The
 // stack is logged once, server-side.
 func (s *Service) recoverRun(ctx context.Context, id uuid.UUID, rn *run, p any, log *slog.Logger) {
+	defer func() {
+		if p2 := recover(); p2 != nil {
+			log.Error("agent run recovery failed", "panicType", fmt.Sprintf("%T", p2))
+			if rn != nil {
+				rn.wipe()
+			}
+		}
+	}()
 	var secret []byte
 	if rn != nil {
 		secret = rn.secret
 	}
-	log.Error("agent run panicked", "panic", RedactString(clip(fmt.Sprint(p), 200), secret), "stack", RedactString(string(debug.Stack()), secret))
+	// Only the panic's type and the stack's frames are logged: an arbitrary
+	// panic value could carry key material in a form redaction cannot see.
+	log.Error("agent run panicked", "panicType", fmt.Sprintf("%T", p), "stack", sanitizeStack(debug.Stack()))
 	end := &runEnd{status: StatusFailed, failure: "internal error"}
+	st := stepStatus{Event: "failed"}
 	if rn != nil {
 		end.failure += rn.paymentNote()
-		_ = rn.step(ctx, StepStatus, stepStatus{Event: "failed", Message: end.failure})
+		st.Payment = rn.paymentRef()
+	}
+	st.Message = end.failure
+	if rn != nil {
+		_ = rn.step(ctx, StepStatus, st)
 	}
 	s.writeEnd(ctx, id, secret, end, log)
 }
 
+// maxStackLog caps a logged stack; the top frames (the panicking one
+// included) are kept.
+const maxStackLog = 4 << 10
+
+// sanitizeStack keeps a stack's function names and file:line positions but
+// drops every argument list (raw argument words could hold key bytes) and
+// caps the result at 4 KiB.
+func sanitizeStack(b []byte) string {
+	lines := strings.Split(string(b), "\n")
+	for i, l := range lines {
+		if strings.HasPrefix(l, "\t") || !strings.HasSuffix(l, ")") {
+			continue
+		}
+		if j := strings.LastIndexByte(l, '('); j > 0 {
+			lines[i] = l[:j] + "(...)"
+		}
+	}
+	out := strings.Join(lines, "\n")
+	if len(out) > maxStackLog {
+		out = out[:maxStackLog]
+	}
+	return out
+}
+
+// markResume writes the "resumed" marker for a run that already has steps,
+// before any fallible loading, so a crash while loading still counts toward
+// the restart cap.
+func (s *Service) markResume(ctx context.Context, id uuid.UUID) {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	steps, err := s.r.d.Store.ListSteps(wctx, id, 0, 1)
+	if err != nil || len(steps) == 0 {
+		return
+	}
+	_, _ = s.r.d.Store.AppendStepWithSecrets(wctx, id, StepStatus, stepStatus{Event: "resumed"})
+}
+
 // paymentNote tells the owner about a payment that exists or is in flight
 // (empty when there is none), so a failed run still links to it.
+//
+// The three texts are a contract (the web parses them; prefer the structured
+// payment field of the terminal status step):
+//
+//	; a payment was made (order 0x<64 hex>): check the order
+//	; a payment is in flight (relay tx <uuid>): check it before paying again
+//	; a payment is waiting for approval (approval <n>, relay tx <uuid>)
+//
+// While a submission is not yet matched to a relay row ("submitting" or
+// "unknown"), the relay tx is the nil UUID.
 func (rn *run) paymentNote() string {
+	ref := rn.paymentRef()
+	if ref == nil {
+		return ""
+	}
+	switch ref.State {
+	case "paid":
+		return fmt.Sprintf("; a payment was made (order %s): check the order", ref.OrderKey)
+	case "needs_approval":
+		return fmt.Sprintf("; a payment is waiting for approval (approval %d, relay tx %s)", ref.ApprovalID, ref.relay())
+	default:
+		return fmt.Sprintf("; a payment is in flight (relay tx %s): check it before paying again", ref.relay())
+	}
+}
+
+// stepPaymentRef is the structured payment fact of a terminal status step.
+type stepPaymentRef struct {
+	State          string `json:"state"` // paid | in_flight | needs_approval
+	OrderKey       string `json:"orderKey,omitempty"`
+	RelayTxID      string `json:"relayTxId,omitempty"`
+	ApprovalID     uint64 `json:"approvalId,omitempty"`
+	IdempotencyKey string `json:"idempotencyKey,omitempty"`
+}
+
+func (r *stepPaymentRef) relay() string {
+	if r.RelayTxID == "" {
+		return uuid.Nil.String()
+	}
+	return r.RelayTxID
+}
+
+// paymentRef describes the run's payment, or nil when there is none.
+func (rn *run) paymentRef() *stepPaymentRef {
 	if p := rn.st.paid; p != nil {
-		return fmt.Sprintf("; a payment was made (order %s): check the order", p.OrderKey.Hex())
+		return &stepPaymentRef{State: "paid", OrderKey: p.OrderKey.Hex()}
 	}
-	if q := rn.st.unresolvedQuote(); q != "" {
-		ps := rn.st.pays[q]
-		if ps.Status == "needs_approval" && rn.st.pending != nil {
-			return fmt.Sprintf("; a payment is waiting for approval (approval %d, relay tx %s)", rn.st.pending.ApprovalID, ps.RelayID)
-		}
-		return fmt.Sprintf("; a payment is in flight (relay tx %s): check it before paying again", ps.RelayID)
+	q := rn.st.unresolvedQuote()
+	if q == "" {
+		return nil
 	}
-	return ""
+	ps := rn.st.pays[q]
+	ref := &stepPaymentRef{State: "in_flight", IdempotencyKey: ps.Key}
+	if ps.RelayID != uuid.Nil {
+		ref.RelayTxID = ps.RelayID.String()
+	}
+	if ps.Status == "needs_approval" && rn.st.pending != nil {
+		ref.State, ref.ApprovalID = "needs_approval", rn.st.pending.ApprovalID
+	}
+	return ref
 }
 
 // loadRun reads the task, opens the session key and rebuilds the run state.
@@ -526,8 +632,8 @@ func (s *Service) loadRun(ctx context.Context, h *runHandle, id uuid.UUID, log *
 	if err := rn.rebuild(ctx); err != nil {
 		return rn, err
 	}
-	if rn.st.resumes >= maxRestarts {
-		return rn, endFailed("the run was restarted %d times and is stopped; create a new task%s", maxRestarts, rn.paymentNote())
+	if rn.st.resumes > maxRestarts {
+		return rn, endFailed("the run was restarted %d times in a row without progress and is stopped; create a new task%s", maxRestarts, rn.paymentNote())
 	}
 	if err := rn.resolveMerchants(ctx); err != nil {
 		return rn, err
@@ -560,6 +666,9 @@ func (rn *run) finish(ctx context.Context, err error) {
 	}
 	var done *runEnd
 	booked := errors.As(err, &done) && done.status == StatusSucceeded
+	if beforeFinishWrite != nil {
+		beforeFinishWrite(ctx)
+	}
 	if cause := context.Cause(ctx); cause != nil && ctx.Err() != nil && !booked {
 		// Stopped from outside (owner cancel, chain close, shutdown): the
 		// canceller owns the status; shutdown leaves the run for Resume. A
@@ -584,7 +693,7 @@ func (rn *run) finish(ctx context.Context, err error) {
 		}
 	}
 	event := map[Status]string{StatusSucceeded: "succeeded", StatusFailed: "failed", StatusExpired: "expired", StatusCancelled: "cancelled"}[end.status]
-	_ = rn.step(ctx, StepStatus, stepStatus{Event: event, Message: end.failure})
+	_ = rn.step(ctx, StepStatus, stepStatus{Event: event, Message: end.failure, Payment: rn.paymentRef()})
 	rn.s.writeEnd(ctx, rn.task.ID, rn.secret, end, rn.log)
 }
 
@@ -633,8 +742,6 @@ func (rn *run) execute(ctx context.Context) error {
 			return err
 		}
 		rn.st.started = true
-	} else if err := rn.step(ctx, StepStatus, stepStatus{Event: "resumed"}); err != nil {
-		return err
 	}
 	if rn.task.Status == StatusWaitingApproval && rn.st.pending == nil {
 		// The status says parked but no approval was recorded (crash between
@@ -645,9 +752,16 @@ func (rn *run) execute(ctx context.Context) error {
 	}
 	var note string
 	if resumed {
-		// A payment submitted before the interruption is settled before anything else.
-		if qid := rn.st.inFlight(); qid != "" {
-			out := rn.payAttach(ctx, qid)
+		// A payment submitted (or about to be) before the interruption is
+		// resolved before anything else.
+		if qid := rn.st.unresolvedQuote(); qid != "" {
+			var out toolOutcome
+			switch ps := rn.st.pays[qid]; {
+			case ps.Status == "submitted" && ps.RelayID != uuid.Nil:
+				out = rn.payAttach(ctx, qid)
+			case ps.Status == "submitting" || ps.Status == "unknown":
+				out, _ = rn.resolveSubmission(ctx, qid)
+			}
 			if out.end != nil {
 				return out.end
 			}
@@ -888,6 +1002,8 @@ type stepStatus struct {
 	Merchants  []stepMerchant `json:"merchants,omitempty"`
 	ApprovalID uint64         `json:"approvalId,omitempty"`
 	Approved   *bool          `json:"approved,omitempty"`
+	// Payment is set on terminal status steps when a payment exists.
+	Payment *stepPaymentRef `json:"payment,omitempty"`
 }
 
 type stepThought struct {
@@ -920,19 +1036,24 @@ type stepToolResult struct {
 }
 
 type stepPayment struct {
-	QuoteID    string `json:"quoteId"`
-	Merchant   string `json:"merchant"`
-	Display    string `json:"display"`
-	Attempt    int    `json:"attempt"`
-	RelayTxID  string `json:"relayTxId,omitempty"`
-	Status     string `json:"status"` // submitted | paid | needs_approval | declined | rejected | not_submitted | pending
-	OrderKey   string `json:"orderKey,omitempty"`
-	ApprovalID uint64 `json:"approvalId,omitempty"`
-	TxHash     string `json:"txHash,omitempty"`
-	Blocked    bool   `json:"blocked,omitempty"`
-	ErrorName  string `json:"errorName,omitempty"`
-	Reason     string `json:"reason,omitempty"`
-	CreatedAt  uint64 `json:"approvalCreatedAt,omitempty"`
+	QuoteID   string `json:"quoteId"`
+	Merchant  string `json:"merchant"`
+	Display   string `json:"display"`
+	Attempt   int    `json:"attempt"`
+	RelayTxID string `json:"relayTxId,omitempty"`
+	// Status: submitting (write-ahead, nothing known yet) | submitted (relay
+	// row known) | unknown (relay lookup failed) | paid | needs_approval |
+	// declined | rejected | not_submitted (relayer confirmed no row).
+	// Unresolved: submitting, submitted, unknown, needs_approval.
+	Status         string `json:"status"`
+	IdempotencyKey string `json:"idempotencyKey,omitempty"`
+	OrderKey       string `json:"orderKey,omitempty"`
+	ApprovalID     uint64 `json:"approvalId,omitempty"`
+	TxHash         string `json:"txHash,omitempty"`
+	Blocked        bool   `json:"blocked,omitempty"`
+	ErrorName      string `json:"errorName,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	CreatedAt      uint64 `json:"approvalCreatedAt,omitempty"`
 }
 
 type stepError struct {
@@ -957,6 +1078,7 @@ type quoteNote struct {
 }
 
 type payState struct {
+	Key       string // idempotency key of the latest attempt
 	Attempt   int
 	RelayID   uuid.UUID
 	Status    string
@@ -1007,23 +1129,14 @@ func newRunState() runState {
 	}
 }
 
-// unresolvedQuote returns the quote whose payment is in flight: submitted
-// but not classified from chain truth, waiting for the owner's approval, or
-// in an unknown submission state. At most one exists per run.
+// unresolvedQuote returns the quote whose payment is in flight: about to be
+// submitted (write-ahead), submitted but not classified from chain truth,
+// waiting for the owner's approval, or in an unknown submission state. At
+// most one exists per run.
 func (s *runState) unresolvedQuote() string {
 	for q, p := range s.pays {
 		switch p.Status {
-		case "submitted", "needs_approval", "unknown":
-			return q
-		}
-	}
-	return ""
-}
-
-// inFlight returns a quote whose payment was submitted but not resolved.
-func (s *runState) inFlight() string {
-	for q, p := range s.pays {
-		if p.Status == "submitted" && p.RelayID != uuid.Nil {
+		case "submitting", "submitted", "needs_approval", "unknown":
 			return q
 		}
 	}
@@ -1065,6 +1178,9 @@ func (s *runState) applyPayment(p stepPayment) {
 			ps.RelayID = id
 		}
 	}
+	if p.IdempotencyKey != "" {
+		ps.Key = p.IdempotencyKey
+	}
 	ps.Status = p.Status
 	ps.ErrorName = p.ErrorName
 	if p.Blocked {
@@ -1102,6 +1218,9 @@ func (rn *run) rebuild(ctx context.Context) error {
 }
 
 func (s *runState) replay(st Step) {
+	if st.Kind != StepStatus {
+		s.resumes = 0 // progress since the last resume
+	}
 	switch st.Kind {
 	case StepStatus:
 		var p stepStatus
@@ -1180,6 +1299,9 @@ func (rn *run) summary() string {
 	b.WriteString("Resuming this task after an interruption; earlier turns are not shown. So far:\n")
 	n := 0
 	for _, o := range rn.st.offerList {
+		if latest, ok := rn.st.offers[o.Merchant][o.OfferID]; ok {
+			o = latest // the latest price shown (the one get_quote binds to)
+		}
 		fmt.Fprintf(&b, "- Offer %q from %q: %s, $%s\n", o.OfferID, o.Merchant, o.Flight, o.PriceUSD)
 		n++
 	}

@@ -92,7 +92,7 @@ func TestFix1_payInFlightBlocksOtherQuote(t *testing.T) {
 		twoOffers(h)
 		h.relay.outcome = func(int, vaultops.SessionOpRequest) string { return "hold:paid" }
 		h.start()
-		waitFor(t, "submitted", func() bool { return len(h.payloads(agent.StepPayment)) == 1 })
+		waitFor(t, "submitted", func() bool { return len(h.payloads(agent.StepPayment)) == 2 }) // submitting, submitted
 		h.restart([]step{pay("q_off_a2"), finish("gave_up")})
 		h.deps.Runner.Timing.WaitTimeout = 50 * time.Millisecond
 		if err := h.svc.Resume(context.Background()); err != nil {
@@ -174,7 +174,7 @@ func TestFix1_panicWithPaymentInFlightNamesIt(t *testing.T) {
 	h.start()
 	h.wait()
 	tk := h.wantStatus(agent.StatusFailed)
-	relayID := h.payloads(agent.StepPayment)[0]["relayTxId"].(string)
+	relayID := h.payloads(agent.StepPayment)[1]["relayTxId"].(string) // [0] is the write-ahead "submitting"
 	if !strings.HasPrefix(tk.Failure, "internal error") || !strings.Contains(tk.Failure, relayID) {
 		t.Fatalf("failure = %q", tk.Failure)
 	}
@@ -337,7 +337,7 @@ func TestFix1_caps(t *testing.T) {
 		h.start()
 		h.wait()
 		tk := h.wantStatus(agent.StatusFailed)
-		orderKey := h.payloads(agent.StepPayment)[1]["orderKey"].(string)
+		orderKey := h.payloads(agent.StepPayment)[2]["orderKey"].(string) // submitting, submitted, paid
 		if !strings.Contains(tk.Failure, "model turns") || !strings.Contains(tk.Failure, "payment") || !strings.Contains(tk.Failure, orderKey) {
 			t.Fatalf("failure = %q", tk.Failure)
 		}

@@ -270,8 +270,7 @@ func (rn *run) validate(name string, in map[string]json.RawMessage, ierr *toolEr
 func (rn *run) safeDispatch(ctx context.Context, name string, args any) (out toolOutcome) {
 	defer func() {
 		if p := recover(); p != nil {
-			rn.log.Error("agent tool panicked", "tool", name, "panic", RedactString(clip(fmt.Sprint(p), 200), rn.secret),
-				"stack", RedactString(string(debug.Stack()), rn.secret))
+			rn.log.Error("agent tool panicked", "tool", name, "panicType", fmt.Sprintf("%T", p), "stack", sanitizeStack(debug.Stack()))
 			if err := rn.step(ctx, StepError, stepError{Code: "internal_error", Message: "a tool failed with an internal error"}); err != nil {
 				out = toolOutcome{end: err}
 				return
@@ -391,8 +390,9 @@ func (rn *run) searchFlights(ctx context.Context, a searchArgs) toolOutcome {
 		return terr("unknown_merchant", "no merchant named %q in this task; use one of: %s", a.Merchant, rn.names())
 	}
 	if over := rn.st.c.Searches - rn.s.r.lim.MaxSearches; over > 0 {
+		// Searches 7, 8 and 9 get search_limit; the 10th ends the run.
 		if over > maxOverSearches {
-			return toolOutcome{end: capErr("stopped: the run reached its limit of %d flight searches", rn.s.r.lim.MaxSearches)}
+			return toolOutcome{end: rn.capEnd(capErr("stopped: the run reached its limit of %d flight searches", rn.s.r.lim.MaxSearches))}
 		}
 		return terr("search_limit", "no more searches in this task; choose from what you have or finish")
 	}
@@ -751,10 +751,20 @@ func (rn *run) pay(ctx context.Context, quoteID string) toolOutcome {
 			return terr("already_paid", "this quote is already paid; use order_status and finish")
 		case ps.Status == "declined":
 			return terr("quote_declined", "the owner declined this purchase; choose another offer")
+		case ps.Status == "needs_approval":
+			// Never signs: the payment waits for the owner (parks again).
+			if rn.st.pending != nil {
+				return rn.park(ctx)
+			}
+			return terr("payment_in_flight", "this payment waits for the owner's approval")
 		case ps.Status == "submitted" && ps.RelayID != uuid.Nil:
 			return rn.payAttach(ctx, quoteID)
-		case ps.Status == "unknown":
-			attempt = ps.Attempt // the submission under this key may exist: look it up again
+		case ps.Status == "submitting" || ps.Status == "unknown":
+			out, notReceived := rn.resolveSubmission(ctx, quoteID)
+			if !notReceived {
+				return out
+			}
+			attempt = ps.Attempt // confirmed never received: the same key may be submitted
 		case ps.Attempt >= maxPayAttempts:
 			return terr("retry_exhausted", "this quote could not be paid after %d attempts; consider another offer", maxPayAttempts)
 		}
@@ -767,6 +777,13 @@ func (rn *run) pay(ctx context.Context, quoteID string) toolOutcome {
 		return toolOutcome{err: te}
 	}
 	key := PayIdempotencyKey(rn.task.ID, quoteID, attempt)
+	// Write-ahead: the intent is persisted before anything is signed, so a
+	// crash between the relayer accepting the op and our next write still
+	// leaves this payment unresolved (resolved later by an idempotency lookup).
+	if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{Attempt: attempt, Status: "submitting", IdempotencyKey: key}); e != nil {
+		rn.log.Warn("agent payment intent not recorded", "quote", quoteID)
+		return terr("payment_unavailable", "the payment could not be recorded; nothing was signed; try again")
+	}
 	res, err := rn.s.r.d.Relayer.Lookup(ctx, key)
 	switch {
 	case err == nil:
@@ -779,33 +796,82 @@ func (rn *run) pay(ctx context.Context, quoteID string) toolOutcome {
 			}
 			rn.log.Warn("agent payment not submitted", "quote", quoteID, "err", err)
 			// Did the relayer keep a row anyway? Only a confirmed absence resolves the attempt.
-			found, lerr := rn.s.r.d.Relayer.Lookup(ctx, key)
-			switch {
-			case lerr == nil:
-				res = found
-			case errors.Is(lerr, relayer.ErrNotFound):
-				if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{Attempt: attempt, Status: "not_submitted"}); e != nil {
-					return toolOutcome{end: e}
-				}
-				return rn.infraFailure(quoteID)
-			default:
-				if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{Attempt: attempt, Status: "unknown"}); e != nil {
-					return toolOutcome{end: e}
-				}
-				return terr("payment_unavailable", "the payment state is unknown; call pay again with the same quoteId to check it")
-			}
+			return rn.resolveAfterSubmitError(ctx, vq, quoteID, key)
 		}
 	default:
-		if ps != nil && ps.Status == "unknown" {
-			return terr("payment_unavailable", "the payment state is still unknown; call pay again with the same quoteId later")
+		if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{Status: "unknown", IdempotencyKey: key}); e != nil {
+			return toolOutcome{end: e}
 		}
-		return terr("payment_unavailable", "payment could not be submitted; you may try once more")
+		return terr("payment_unavailable", "the payment state is unknown; call pay again with the same quoteId to check it")
 	}
 	// Persist the relay id before waiting, so a restart re-attaches to it.
-	if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{Attempt: attempt, RelayTxID: res.ID.String(), Status: "submitted"}); e != nil {
+	if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{RelayTxID: res.ID.String(), Status: "submitted", IdempotencyKey: key}); e != nil {
 		return toolOutcome{end: e}
 	}
 	return rn.settle(ctx, vq, quoteID, res)
+}
+
+func (rn *run) resolveAfterSubmitError(ctx context.Context, vq verifiedQuote, quoteID, key string) toolOutcome {
+	found, err := rn.s.r.d.Relayer.Lookup(ctx, key)
+	switch {
+	case err == nil:
+		if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{RelayTxID: found.ID.String(), Status: "submitted", IdempotencyKey: key}); e != nil {
+			return toolOutcome{end: e}
+		}
+		return rn.settle(ctx, vq, quoteID, found)
+	case errors.Is(err, relayer.ErrNotFound):
+		if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{Status: "not_submitted", IdempotencyKey: key}); e != nil {
+			return toolOutcome{end: e}
+		}
+		return rn.infraFailure(quoteID)
+	default:
+		if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{Status: "unknown", IdempotencyKey: key}); e != nil {
+			return toolOutcome{end: e}
+		}
+		return terr("payment_unavailable", "the payment state is unknown; call pay again with the same quoteId to check it")
+	}
+}
+
+// resolveSubmission settles a "submitting" or "unknown" payment from the
+// relayer: a row under its idempotency key is adopted (then waited for and
+// classified); a confirmed absence makes it not_submitted (notReceived true:
+// the same key may be submitted again); a failed lookup leaves it unresolved.
+func (rn *run) resolveSubmission(ctx context.Context, quoteID string) (out toolOutcome, notReceived bool) {
+	ps := rn.st.pays[quoteID]
+	key := ps.Key
+	if key == "" {
+		key = PayIdempotencyKey(rn.task.ID, quoteID, ps.Attempt)
+	}
+	vq, te, err := rn.loadQuoteForSettle(ctx, quoteID)
+	if err != nil {
+		return toolOutcome{end: err}, false
+	}
+	if te != nil {
+		return toolOutcome{err: te}, false
+	}
+	res, err := rn.s.r.d.Relayer.Lookup(ctx, key)
+	switch {
+	case err == nil:
+		if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{RelayTxID: res.ID.String(), Status: "submitted", IdempotencyKey: key}); e != nil {
+			return toolOutcome{end: e}, false
+		}
+		return rn.settle(ctx, vq, quoteID, res), false
+	case errors.Is(err, relayer.ErrNotFound):
+		if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{Status: "not_submitted", IdempotencyKey: key}); e != nil {
+			return toolOutcome{end: e}, false
+		}
+		return toolOutcome{}, true
+	default:
+		if ctx.Err() != nil {
+			return toolOutcome{end: ctx.Err()}, false
+		}
+		if ps.Status != "unknown" {
+			if e := rn.recordPayment(ctx, vq, quoteID, stepPayment{Status: "unknown", IdempotencyKey: key}); e != nil {
+				return toolOutcome{end: e}, false
+			}
+		}
+		return terr("payment_unavailable", "the payment state is still unknown; call pay again with the same quoteId later"), false
+	}
 }
 
 func (rn *run) infraFailure(quoteID string) toolOutcome {
