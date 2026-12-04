@@ -95,7 +95,13 @@ describe("merchant column: awaited, polling and no record", () => {
     expect(merchantAwaited(ok("cancelling"), paid, NOW)).toBe(false);
     expect(merchantAwaited(missing, paid, NOW + 1800)).toBe(false);
     for (const status of ["fulfilled", "released", "disputed", "refunded", "unknown"]) expect(merchantAwaited(missing, { status, fulfillBy: NOW + 1800 }, NOW)).toBe(false);
-    expect(merchantAwaited(missing, { status: "created", fulfillBy: null }, NOW)).toBe(true);
+    expect(merchantAwaited(missing, { status: "created", fulfillBy: null }, NOW)).toBe(false); // no deadline: never wait forever
+  });
+
+  it("keeps waiting for the reference when the escrow moves on before the merchant's answer does", () => {
+    expect(merchantAwaited(ok("funded"), { status: "fulfilled", fulfillBy: NOW + 1800 }, NOW)).toBe(true);
+    expect(merchantPollMs(ok("booking"), { status: "fulfilled", fulfillBy: NOW + 1800 }, NOW)).toBe(5000);
+    expect(merchantAwaited(ok("funded"), { status: "fulfilled", fulfillBy: NOW + 1800 }, NOW + 1800)).toBe(false);
   });
 
   it("never polls again once the merchant is final or has no record of a settled order", () => {

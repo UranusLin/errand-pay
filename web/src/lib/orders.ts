@@ -192,13 +192,13 @@ const MERCHANT_FINAL = ["released", "cancelled", "refunded", "expired"];
 const MERCHANT_BOOKING = ["quoted", "funded", "booking"];
 
 /**
- * True while the merchant's answer should arrive or change soon: the escrow is freshly paid
- * (`created`), its `fulfillBy` deadline is still ahead, and the merchant has not registered the
- * order yet, or is still booking it without a booking reference.
+ * True while the merchant's answer should arrive or change soon, i.e. before the order's
+ * `fulfillBy` deadline: the merchant is still booking it without a booking reference, or (only
+ * while the escrow is freshly paid, `created`) has not registered it yet.
  */
 export function merchantAwaited(v: MerchantView | undefined, o: Pick<Order, "status" | "fulfillBy">, nowS: number): boolean {
-  if (o.status !== "created" || (o.fulfillBy !== null && nowS >= o.fulfillBy)) return false;
-  if (!v || v.kind === "missing") return true;
+  if (o.fulfillBy === null || nowS >= o.fulfillBy) return false;
+  if (!v || v.kind === "missing") return o.status === "created";
   return v.kind === "ok" && !v.bookingReference && MERCHANT_BOOKING.includes(v.status);
 }
 
