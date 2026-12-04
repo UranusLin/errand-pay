@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ApiError } from "./api";
-import { MERCHANT_FAILURE, canConfirmOrDispute, createLimiter, escrowLabel, merchantAwaited, merchantPollMs, merchantViewOfError, noMerchantRecordNote, parseMerchantOrder, parseOrders, sortOrders, type Order } from "./orders";
+import { MERCHANT_FAILURE, canConfirmOrDispute, createLimiter, escrowLabel, merchantAwaited, merchantLoadingCopy, merchantPollMs, merchantViewOfError, noMerchantRecordNote, parseMerchantOrder, parseOrders, sortOrders, type Order } from "./orders";
 
 const K = `0x${"5e".repeat(32)}`;
 const M = "0x90F79bf6EB2c4f870365E785982E1f101E93b906";
@@ -118,6 +118,22 @@ describe("merchant column: awaited, polling and no record", () => {
     expect(noMerchantRecordNote({ status: "fulfilled", disputeWindowEndsAt: NOW - 60 }, NOW)).toBe("On chain: Delivered");
     expect(noMerchantRecordNote({ status: "unknown" }, NOW)).toBeNull();
     expect(noMerchantRecordNote({ status: "constructor" }, NOW)).toBeNull();
+  });
+});
+
+describe("merchant column before the merchant answers (lookups start when the row scrolls into view)", () => {
+  const NOW = 1_000_000;
+  it("a row whose escrow is final shows its on-chain state, never an endless 'Checking…'", () => {
+    expect(merchantLoadingCopy({ status: "released", fulfillBy: NOW - 3600 }, NOW)).toBe("On chain: Released to the merchant");
+    expect(merchantLoadingCopy({ status: "refunded", fulfillBy: NOW - 3600 }, NOW)).toBe("On chain: Refunded to your vault");
+    expect(merchantLoadingCopy({ status: "released", fulfillBy: NOW + 600 }, NOW)).toBe("On chain: Released to the merchant");
+  });
+
+  it("a freshly paid row waits for the merchant; anything else is being checked", () => {
+    expect(merchantLoadingCopy({ status: "created", fulfillBy: NOW + 600 }, NOW)).toBe("Waiting for the merchant…");
+    expect(merchantLoadingCopy({ status: "created", fulfillBy: NOW - 1 }, NOW)).toBe("Checking with the merchant…");
+    expect(merchantLoadingCopy({ status: "fulfilled", fulfillBy: NOW - 1 }, NOW)).toBe("Checking with the merchant…");
+    expect(merchantLoadingCopy({ status: "constructor", fulfillBy: null }, NOW)).toBe("Checking with the merchant…");
   });
 });
 

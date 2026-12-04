@@ -7,7 +7,7 @@ import { ORDERS_KEY, useMerchantOrder, useNow } from "@/lib/agentQueries";
 import { amountLine } from "@/lib/approvals";
 import { explorerAddress } from "@/lib/chain";
 import type { SummaryLine } from "@/lib/describeOp";
-import { canConfirmOrDispute, disputeWindowText, escrowTickMs, merchantAwaited, noMerchantRecordNote, orderEscrowLabel, type MerchantView, type Order } from "@/lib/orders";
+import { canConfirmOrDispute, disputeWindowText, escrowTickMs, merchantAwaited, merchantLoadingCopy, noMerchantRecordNote, orderEscrowLabel, type MerchantView, type Order } from "@/lib/orders";
 import { useOwnerOp } from "@/lib/useOwnerOp";
 
 const REFRESH = [ORDERS_KEY] as const;
@@ -33,7 +33,7 @@ function useVisible<T extends Element>() {
 
 function MerchantStatus({ v, order, nowS }: { v: MerchantView | undefined; order: Order; nowS: number }) {
   const awaited = merchantAwaited(v, order, nowS);
-  if (!v) return <span className="text-sm text-ink-2">{awaited ? "Waiting for the merchant…" : "Checking with the merchant…"}</span>;
+  if (!v) return <span className="text-sm text-ink-2">{merchantLoadingCopy(order, nowS)}</span>;
   switch (v.kind) {
     case "missing": {
       if (awaited) return <span className="text-sm text-ink-2">Waiting for the merchant to register the order…</span>;

@@ -220,6 +220,19 @@ export function noMerchantRecordNote(o: Pick<Order, "status" | "disputeWindowEnd
   return `On chain: ${orderEscrowLabel(o, nowS).label}`;
 }
 
+const ESCROW_FINAL = ["released", "refunded"];
+
+/**
+ * What the Merchant column says before the merchant has answered. Merchant lookups start only
+ * when a row scrolls into view, so a row below the fold has no answer at all: when its escrow is
+ * already final on chain, say that instead of "Checking…".
+ */
+export function merchantLoadingCopy(o: Pick<Order, "status" | "fulfillBy" | "disputeWindowEndsAt">, nowS: number): string {
+  if (merchantAwaited(undefined, o, nowS)) return "Waiting for the merchant…";
+  if (ESCROW_FINAL.includes(o.status)) return noMerchantRecordNote(o, nowS) ?? "Checking with the merchant…";
+  return "Checking with the merchant…";
+}
+
 /** Runs at most `n` tasks at once (the per-row merchant lookups). */
 export function createLimiter(n: number) {
   let active = 0;
