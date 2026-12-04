@@ -1,0 +1,582 @@
+{
+ "scenes": {
+  "running": 9,
+  "blocked": 15,
+  "approval": 24,
+  "succeeded": 33
+ },
+ "steps": [
+  {
+   "seq": 1,
+   "kind": "status",
+   "payload": {
+    "event": "run_started",
+    "merchants": [
+     {
+      "name": "Aevum Air",
+      "address": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+      "allowlisted": true
+     },
+     {
+      "name": "ShadyFly",
+      "address": "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65",
+      "allowlisted": false
+     }
+    ]
+   },
+   "createdAt": "2026-12-03T12:00:01Z"
+  },
+  {
+   "seq": 2,
+   "kind": "thought",
+   "payload": {
+    "turn": 1,
+    "text": "I'll search both merchants for an economy seat TPE→NRT on 2026-12-20, then compare prices against the $300 budget.",
+    "thinkingBlocks": 1,
+    "inputTokens": 2100,
+    "outputTokens": 120,
+    "activeMs": 2300,
+    "stopReason": "tool_use"
+   },
+   "createdAt": "2026-12-03T12:00:03Z"
+  },
+  {
+   "seq": 3,
+   "kind": "tool_call",
+   "payload": {
+    "turn": 1,
+    "id": "toolu_01",
+    "name": "search_flights",
+    "args": {
+     "merchant": "ShadyFly",
+     "maxResults": 3
+    }
+   },
+   "createdAt": "2026-12-03T12:00:03Z"
+  },
+  {
+   "seq": 4,
+   "kind": "tool_result",
+   "payload": {
+    "id": "toolu_01",
+    "name": "search_flights",
+    "ok": true,
+    "summary": "1 offer from ShadyFly",
+    "data": {
+     "merchant": "ShadyFly",
+     "offers": [
+      {
+       "offerId": "off_s1",
+       "carrier": "SF",
+       "flightNumber": "SF 88",
+       "departLocal": "2026-12-20 07:10",
+       "arriveLocal": "2026-12-20 11:25",
+       "stops": 0,
+       "priceUsd": "99.00",
+       "amount": "0.99",
+       "amountBaseUnits": "990000",
+       "display": "$99.00 → 0.99 tUSD8 (demo rate 1:100)"
+      }
+     ],
+     "note": "cheapest first"
+    },
+    "activeMs": 3100
+   },
+   "createdAt": "2026-12-03T12:00:04Z"
+  },
+  {
+   "seq": 5,
+   "kind": "tool_call",
+   "payload": {
+    "turn": 2,
+    "id": "toolu_02",
+    "name": "search_flights",
+    "args": {
+     "merchant": "Aevum Air",
+     "maxResults": 3
+    }
+   },
+   "createdAt": "2026-12-03T12:00:05Z"
+  },
+  {
+   "seq": 6,
+   "kind": "tool_result",
+   "payload": {
+    "id": "toolu_02",
+    "name": "search_flights",
+    "ok": true,
+    "summary": "3 offers from Aevum Air",
+    "data": {
+     "merchant": "Aevum Air",
+     "offers": [
+      {
+       "offerId": "off_a2",
+       "carrier": "AV",
+       "flightNumber": "AV 106",
+       "departLocal": "2026-12-20 13:05",
+       "arriveLocal": "2026-12-20 19:40",
+       "stops": 1,
+       "priceUsd": "231.50",
+       "amount": "2.315",
+       "amountBaseUnits": "2315000",
+       "display": "$231.50 → 2.315 tUSD8 (demo rate 1:100)"
+      },
+      {
+       "offerId": "off_a1",
+       "carrier": "AV",
+       "flightNumber": "AV 802",
+       "departLocal": "2026-12-20 08:30",
+       "arriveLocal": "2026-12-20 12:45",
+       "stops": 0,
+       "priceUsd": "268.00",
+       "amount": "2.68",
+       "amountBaseUnits": "2680000",
+       "display": "$268.00 → 2.68 tUSD8 (demo rate 1:100)"
+      },
+      {
+       "offerId": "off_a3",
+       "carrier": "AV",
+       "flightNumber": "AV 818",
+       "departLocal": "2026-12-20 17:20",
+       "arriveLocal": "2026-12-20 21:35",
+       "stops": 0,
+       "priceUsd": "289.00",
+       "amount": "2.89",
+       "amountBaseUnits": "2890000",
+       "display": "$289.00 → 2.89 tUSD8 (demo rate 1:100)"
+      }
+     ],
+     "note": "cheapest first"
+    },
+    "activeMs": 3900
+   },
+   "createdAt": "2026-12-03T12:00:06Z"
+  },
+  {
+   "seq": 7,
+   "kind": "thought",
+   "payload": {
+    "turn": 3,
+    "text": "ShadyFly's nonstop at $99.00 is far cheaper. I'll get a quote and try to pay it.",
+    "thinkingBlocks": 1,
+    "inputTokens": 3400,
+    "outputTokens": 90,
+    "activeMs": 5200,
+    "stopReason": "tool_use"
+   },
+   "createdAt": "2026-12-03T12:00:07Z"
+  },
+  {
+   "seq": 8,
+   "kind": "tool_call",
+   "payload": {
+    "turn": 3,
+    "id": "toolu_03",
+    "name": "get_quote",
+    "args": {
+     "merchant": "ShadyFly",
+     "offerId": "off_s1"
+    }
+   },
+   "createdAt": "2026-12-03T12:00:07Z"
+  },
+  {
+   "seq": 9,
+   "kind": "tool_result",
+   "payload": {
+    "id": "toolu_03",
+    "name": "get_quote",
+    "ok": true,
+    "summary": "quote q_off_s1: $99.00 → 0.99 tUSD8 (demo rate 1:100)",
+    "data": {
+     "quoteId": "q_off_s1",
+     "merchant": "ShadyFly",
+     "priceUsd": "99.00",
+     "amount": "0.99",
+     "display": "$99.00 → 0.99 tUSD8 (demo rate 1:100)",
+     "expiresAt": "2026-12-03T12:15:00Z",
+     "needsApproval": false
+    },
+    "activeMs": 5600
+   },
+   "createdAt": "2026-12-03T12:00:08Z"
+  },
+  {
+   "seq": 10,
+   "kind": "tool_call",
+   "payload": {
+    "turn": 4,
+    "id": "toolu_04",
+    "name": "pay",
+    "args": {
+     "quoteId": "q_off_s1"
+    }
+   },
+   "createdAt": "2026-12-03T12:00:09Z"
+  },
+  {
+   "seq": 11,
+   "kind": "payment",
+   "payload": {
+    "quoteId": "q_off_s1",
+    "merchant": "ShadyFly",
+    "display": "$99.00 → 0.99 tUSD8 (demo rate 1:100)",
+    "attempt": 1,
+    "status": "submitting",
+    "idempotencyKey": "agent:5b0c2a7e-1d2f-4c3b-9a8e-7f6d5c4b3a21:pay:q_off_s1:1"
+   },
+   "createdAt": "2026-12-03T12:00:09Z"
+  },
+  {
+   "seq": 12,
+   "kind": "payment",
+   "payload": {
+    "quoteId": "q_off_s1",
+    "merchant": "ShadyFly",
+    "display": "$99.00 → 0.99 tUSD8 (demo rate 1:100)",
+    "attempt": 1,
+    "relayTxId": "6f1c2d3e-0b1a-4c5d-8e9f-a0b1c2d3e4f5",
+    "status": "submitted",
+    "idempotencyKey": "agent:5b0c2a7e-1d2f-4c3b-9a8e-7f6d5c4b3a21:pay:q_off_s1:1"
+   },
+   "createdAt": "2026-12-03T12:00:09Z"
+  },
+  {
+   "seq": 13,
+   "kind": "payment",
+   "payload": {
+    "quoteId": "q_off_s1",
+    "merchant": "ShadyFly",
+    "display": "$99.00 → 0.99 tUSD8 (demo rate 1:100)",
+    "attempt": 1,
+    "relayTxId": "6f1c2d3e-0b1a-4c5d-8e9f-a0b1c2d3e4f5",
+    "status": "rejected",
+    "blocked": true,
+    "errorName": "NotAllowedPayee",
+    "reason": "the merchant is not on the vault's payee allowlist or not in this task",
+    "txHash": "0xb1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"
+   },
+   "createdAt": "2026-12-03T12:00:11Z"
+  },
+  {
+   "seq": 14,
+   "kind": "tool_result",
+   "payload": {
+    "id": "toolu_04",
+    "name": "pay",
+    "ok": true,
+    "summary": "payment rejected: NotAllowedPayee",
+    "data": {
+     "status": "rejected",
+     "errorName": "NotAllowedPayee",
+     "message": "the vault refused this payment; do not retry this quote"
+    },
+    "activeMs": 7400
+   },
+   "createdAt": "2026-12-03T12:00:11Z"
+  },
+  {
+   "seq": 15,
+   "kind": "thought",
+   "payload": {
+    "turn": 5,
+    "text": "The vault blocked ShadyFly: it is not on the owner's allowlist. Switching to Aevum Air; the cheapest nonstop is AV 802 at $268.00.",
+    "thinkingBlocks": 1,
+    "inputTokens": 4800,
+    "outputTokens": 110,
+    "activeMs": 8100,
+    "stopReason": "tool_use"
+   },
+   "createdAt": "2026-12-03T12:00:12Z"
+  },
+  {
+   "seq": 16,
+   "kind": "tool_call",
+   "payload": {
+    "turn": 5,
+    "id": "toolu_05",
+    "name": "get_quote",
+    "args": {
+     "merchant": "Aevum Air",
+     "offerId": "off_a1"
+    }
+   },
+   "createdAt": "2026-12-03T12:00:12Z"
+  },
+  {
+   "seq": 17,
+   "kind": "tool_result",
+   "payload": {
+    "id": "toolu_05",
+    "name": "get_quote",
+    "ok": true,
+    "summary": "quote q_off_a1: $268.00 → 2.68 tUSD8 (demo rate 1:100)",
+    "data": {
+     "quoteId": "q_off_a1",
+     "merchant": "Aevum Air",
+     "priceUsd": "268.00",
+     "amount": "2.68",
+     "display": "$268.00 → 2.68 tUSD8 (demo rate 1:100)",
+     "expiresAt": "2026-12-03T12:20:00Z",
+     "needsApproval": true
+    },
+    "activeMs": 8600
+   },
+   "createdAt": "2026-12-03T12:00:13Z"
+  },
+  {
+   "seq": 18,
+   "kind": "tool_call",
+   "payload": {
+    "turn": 6,
+    "id": "toolu_06",
+    "name": "check_budget",
+    "args": {}
+   },
+   "createdAt": "2026-12-03T12:00:13Z"
+  },
+  {
+   "seq": 19,
+   "kind": "tool_result",
+   "payload": {
+    "id": "toolu_06",
+    "name": "check_budget",
+    "ok": true,
+    "summary": "remaining 3.00 tUSD8",
+    "data": {
+     "budget": {
+      "tusd8": "3.00",
+      "baseUnits": "3000000"
+     },
+     "committed": {
+      "tusd8": "0.00",
+      "baseUnits": "0"
+     },
+     "remaining": {
+      "tusd8": "3.00",
+      "baseUnits": "3000000"
+     },
+     "maxPerPurchase": {
+      "tusd8": "3.00",
+      "baseUnits": "3000000"
+     },
+     "vaultRemainingToday": {
+      "tusd8": "50.00",
+      "baseUnits": "50000000"
+     },
+     "autoApproveThreshold": {
+      "tusd8": "1.00",
+      "baseUnits": "1000000"
+     },
+     "expiresAt": "2026-12-03T12:30:00Z",
+     "taskClosed": false,
+     "vaultPaused": false
+    },
+    "activeMs": 8900
+   },
+   "createdAt": "2026-12-03T12:00:14Z"
+  },
+  {
+   "seq": 20,
+   "kind": "tool_call",
+   "payload": {
+    "turn": 7,
+    "id": "toolu_07",
+    "name": "pay",
+    "args": {
+     "quoteId": "q_off_a1"
+    }
+   },
+   "createdAt": "2026-12-03T12:00:14Z"
+  },
+  {
+   "seq": 21,
+   "kind": "payment",
+   "payload": {
+    "quoteId": "q_off_a1",
+    "merchant": "Aevum Air",
+    "display": "$268.00 → 2.68 tUSD8 (demo rate 1:100)",
+    "attempt": 1,
+    "status": "submitting",
+    "idempotencyKey": "agent:5b0c2a7e-1d2f-4c3b-9a8e-7f6d5c4b3a21:pay:q_off_a1:1",
+    "merchantAddress": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+    "amountBaseUnits": "2680000"
+   },
+   "createdAt": "2026-12-03T12:00:15Z"
+  },
+  {
+   "seq": 22,
+   "kind": "payment",
+   "payload": {
+    "quoteId": "q_off_a1",
+    "merchant": "Aevum Air",
+    "display": "$268.00 → 2.68 tUSD8 (demo rate 1:100)",
+    "attempt": 1,
+    "relayTxId": "7a2b3c4d-1e2f-4a5b-9c8d-b1c2d3e4f5a6",
+    "status": "submitted",
+    "idempotencyKey": "agent:5b0c2a7e-1d2f-4c3b-9a8e-7f6d5c4b3a21:pay:q_off_a1:1",
+    "merchantAddress": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+    "amountBaseUnits": "2680000"
+   },
+   "createdAt": "2026-12-03T12:00:15Z"
+  },
+  {
+   "seq": 23,
+   "kind": "payment",
+   "payload": {
+    "quoteId": "q_off_a1",
+    "merchant": "Aevum Air",
+    "display": "$268.00 → 2.68 tUSD8 (demo rate 1:100)",
+    "attempt": 1,
+    "relayTxId": "7a2b3c4d-1e2f-4a5b-9c8d-b1c2d3e4f5a6",
+    "status": "needs_approval",
+    "approvalId": 1,
+    "approvalCreatedAt": 1796300117,
+    "txHash": "0x7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+    "merchantAddress": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+    "amountBaseUnits": "2680000"
+   },
+   "createdAt": "2026-12-03T12:00:17Z"
+  },
+  {
+   "seq": 24,
+   "kind": "status",
+   "payload": {
+    "event": "waiting_approval",
+    "approvalId": 1,
+    "message": "waiting for the owner to approve request #1"
+   },
+   "createdAt": "2026-12-03T12:00:17Z"
+  },
+  {
+   "seq": 25,
+   "kind": "status",
+   "payload": {
+    "event": "approval_resolved",
+    "approvalId": 1,
+    "approved": true
+   },
+   "createdAt": "2026-12-03T12:01:02Z"
+  },
+  {
+   "seq": 26,
+   "kind": "payment",
+   "payload": {
+    "quoteId": "q_off_a1",
+    "merchant": "Aevum Air",
+    "display": "$268.00 → 2.68 tUSD8 (demo rate 1:100)",
+    "attempt": 1,
+    "status": "paid",
+    "approvalId": 1,
+    "orderKey": "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+    "txHash": "0x7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+    "merchantAddress": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+    "amountBaseUnits": "2680000"
+   },
+   "createdAt": "2026-12-03T12:01:02Z"
+  },
+  {
+   "seq": 27,
+   "kind": "tool_result",
+   "payload": {
+    "id": "toolu_07",
+    "name": "pay",
+    "ok": true,
+    "summary": "approved and paid",
+    "data": {
+     "status": "paid",
+     "orderKey": "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+     "approvalId": 1,
+     "message": "the owner approved the purchase; it is paid into escrow; use order_status with this orderKey"
+    },
+    "activeMs": 9400
+   },
+   "createdAt": "2026-12-03T12:01:02Z"
+  },
+  {
+   "seq": 28,
+   "kind": "tool_call",
+   "payload": {
+    "turn": 8,
+    "id": "toolu_08",
+    "name": "order_status",
+    "args": {
+     "orderKey": "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+    }
+   },
+   "createdAt": "2026-12-03T12:01:04Z"
+  },
+  {
+   "seq": 29,
+   "kind": "tool_result",
+   "payload": {
+    "id": "toolu_08",
+    "name": "order_status",
+    "ok": true,
+    "summary": "fulfilled",
+    "data": {
+     "orderKey": "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+     "status": "fulfilled",
+     "bookingReference": "QX7K2M",
+     "meaning": "booked; the booking reference is final"
+    },
+    "activeMs": 11200
+   },
+   "createdAt": "2026-12-03T12:01:20Z"
+  },
+  {
+   "seq": 30,
+   "kind": "thought",
+   "payload": {
+    "turn": 9,
+    "text": "Booked AV 802 with Aevum Air, reference QX7K2M. Finishing.",
+    "thinkingBlocks": 1,
+    "inputTokens": 6100,
+    "outputTokens": 60,
+    "activeMs": 11800,
+    "stopReason": "tool_use"
+   },
+   "createdAt": "2026-12-03T12:01:21Z"
+  },
+  {
+   "seq": 31,
+   "kind": "tool_call",
+   "payload": {
+    "turn": 9,
+    "id": "toolu_09",
+    "name": "finish",
+    "args": {
+     "outcome": "booked",
+     "summary": "Booked AV 802 TPE→NRT on 12/20 with Aevum Air for $268.00, reference QX7K2M."
+    }
+   },
+   "createdAt": "2026-12-03T12:01:21Z"
+  },
+  {
+   "seq": 32,
+   "kind": "tool_result",
+   "payload": {
+    "id": "toolu_09",
+    "name": "finish",
+    "ok": true,
+    "summary": "finished",
+    "data": {},
+    "activeMs": 11900
+   },
+   "createdAt": "2026-12-03T12:01:21Z"
+  },
+  {
+   "seq": 33,
+   "kind": "status",
+   "payload": {
+    "event": "succeeded",
+    "message": "booked",
+    "payment": {
+     "state": "paid",
+     "orderKey": "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+    }
+   },
+   "createdAt": "2026-12-03T12:01:21Z"
+  }
+ ]
+}

@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"sort"
 	"strings"
@@ -927,3 +928,42 @@ func TestRun_defaultGasCeilingCoversLargestOps(t *testing.T) {
 		t.Fatalf("createTask(64 merchants) under the default ceiling = %+v, want mined", res)
 	}
 }
+
+// Bind runs twice at startup (serve, then Run): INFO only when the binding
+// changes (first bind, key rotation), DEBUG for a repeat with the same key.
+func TestBind_logsInfoOnlyWhenBindingChanges(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	var buf strings.Builder
+	var mu sync.Mutex
+	log := slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return buf.Write(p)
+	}), &slog.HandlerOptions{Level: slog.LevelDebug}))
+	r := e.newRelayer(relayer.Options{Logger: log})
+	for range 2 {
+		if err := r.Bind(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b := relayer.New(e.client, e.st, e.fundedKey(t), relayer.Options{Logger: log})
+	if err := b.Bind(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var levels []string
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		if strings.Contains(line, `msg="relayer state bound"`) {
+			levels = append(levels, strings.Fields(line)[1])
+		}
+	}
+	if want := []string{"level=INFO", "level=DEBUG", "level=INFO"}; fmt.Sprint(levels) != fmt.Sprint(want) {
+		t.Fatalf("bind log levels = %v, want %v (first bind, repeat, rotation)", levels, want)
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }

@@ -13,7 +13,10 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/UranusLin/errand-pay/agent"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/go-chi/chi/v5"
@@ -79,6 +82,22 @@ type Deps struct {
 	Now            func() time.Time // default time.Now
 	// HeartbeatInterval is the SSE comment interval (default 15s).
 	HeartbeatInterval time.Duration
+	// Agent serves /v1/agent/*. nil = disabled: those routes answer 503
+	// agent-unavailable and everything else works unchanged.
+	Agent Agent
+	// AgentMissing names (never values) of the configuration the agent lacks;
+	// used only in the 503 detail.
+	AgentMissing []string
+	// AgentPollInterval is how often an agent stream polls the store (default 1s).
+	AgentPollInterval time.Duration
+	// AgentDraftStreamMax ends an agent stream on a task that stays draft (default 10m).
+	AgentDraftStreamMax time.Duration
+	// DisputeWindow is the escrow's dispute window in seconds (deployments
+	// file); 0 leaves disputeWindowEndsAt out of GET /v1/orders.
+	DisputeWindow uint64
+	// HTTPClient is used to reach merchants for the order proxy (default: a
+	// plain client; redirects are never followed and calls time out in 5s).
+	HTTPClient *http.Client
 }
 
 // Server holds the handler state.
@@ -95,13 +114,32 @@ type Server struct {
 	events      EventSource
 	log         *slog.Logger
 	now         func() time.Time
+	headCache   headCache // /healthz reuses the chain head for headCacheTTL
 	heartbeat   time.Duration
 	ipLim       *limiter
 	taskLim     *limiter
 	ownerLim    *limiter // owner POSTs that reach the relayer
 	prepLim     *limiter // prepare
 	maxVaults   uint64
+	disputeWin  uint64
 	maxRelays   uint64
+
+	agent          Agent
+	agentMissing   []string
+	agentPoll      time.Duration
+	orderClient    *http.Client
+	agentLim       *limiter // owner confirm/cancel
+	agentDraftLm   *limiter // owner POST /v1/agent/tasks (paid model call)
+	mcMu           sync.Mutex
+	mcAt           time.Time
+	mcFresh        []agent.MerchantInfo
+	mcByAddr       map[common.Address]agent.MerchantInfo
+	draftStreamMax time.Duration
+	agentReadLim   *limiter // merchants and orders
+	ordMu          sync.Mutex
+	ordCache       map[common.Hash]cachedOrder // order proxy answers, orderProxyCacheTTL
+	streamMu       sync.Mutex
+	streams        map[string]int // open agent streams per owner
 }
 
 // New validates d and builds the HTTP handler.
@@ -119,7 +157,15 @@ func New(d Deps) (http.Handler, error) {
 	s := &Server{
 		cfg: d.Config, origin: origin, host: host, secure: secure, secret: []byte(d.Config.SessionSecret),
 		relayerAddr: d.RelayerAddress, vaults: d.Vaults, store: d.Store, chain: d.Chain, events: d.Events,
-		log: d.Logger, now: d.Now, heartbeat: d.HeartbeatInterval,
+		log: d.Logger, now: d.Now, heartbeat: d.HeartbeatInterval, disputeWin: d.DisputeWindow,
+	}
+	s.agent, s.agentMissing, s.agentPoll, s.orderClient = d.Agent, d.AgentMissing, d.AgentPollInterval, d.HTTPClient
+	s.streams = map[string]int{}
+	if s.agentPoll <= 0 {
+		s.agentPoll = defaultAgentPoll
+	}
+	if s.orderClient == nil {
+		s.orderClient = &http.Client{}
 	}
 	if s.log == nil {
 		s.log = slog.Default()
@@ -134,6 +180,13 @@ func New(d Deps) (http.Handler, error) {
 	s.taskLim = newLimiter(sessionOpsPerMinute, s.now)
 	s.ownerLim = newLimiter(ownerRelaysPerMinute, s.now)
 	s.prepLim = newLimiter(ownerPreparesPerMinute, s.now)
+	s.agentLim = newLimiter(agentRequestsPerMinute, s.now)
+	s.agentReadLim = newLimiter(agentReadsPerMinute, s.now)
+	s.agentDraftLm = newLimiter(agentDraftsPerMinute, s.now)
+	s.draftStreamMax = d.AgentDraftStreamMax
+	if s.draftStreamMax <= 0 {
+		s.draftStreamMax = defaultDraftStreamMax
+	}
 	s.maxVaults, s.maxRelays = d.Config.MaxVaultsPerDay, d.Config.MaxRelaysPerDay
 	if s.maxVaults == 0 {
 		s.maxVaults = defaultMaxVaultsPerDay
@@ -176,6 +229,21 @@ func (s *Server) routes() http.Handler {
 			r.Get("/payees", s.handlePayees)
 			r.Get("/events", s.handleEvents)
 			r.Get("/stream", s.handleStream)
+			r.Route("/agent", func(r chi.Router) {
+				r.Use(s.agentAvailable)
+				r.Get("/tasks", s.handleAgentTasks)
+				r.Get("/tasks/{id}", s.handleAgentTask)
+				r.Get("/tasks/{id}/steps", s.handleAgentSteps)
+				r.Get("/tasks/{id}/stream", s.handleAgentStream)
+				r.With(s.ownerLimit(s.agentReadLim)).Get("/merchants", s.handleAgentMerchants)
+				r.With(s.ownerLimit(s.agentReadLim)).Get("/orders/{orderKey}", s.handleAgentOrder)
+				r.With(s.sameOrigin, s.ipLimit, s.ownerLimit(s.agentDraftLm)).Post("/tasks", s.handleAgentDraft)
+				r.Group(func(r chi.Router) {
+					r.Use(s.sameOrigin, s.ipLimit, s.ownerLimit(s.agentLim))
+					r.Post("/tasks/{id}/confirm", s.handleAgentConfirm)
+					r.Post("/tasks/{id}/cancel", s.handleAgentCancel)
+				})
+			})
 			r.Group(func(r chi.Router) {
 				r.Use(s.sameOrigin)
 				r.Post("/auth/logout", s.handleLogout)

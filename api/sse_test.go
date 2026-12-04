@@ -47,6 +47,13 @@ func openStream(t *testing.T, e *env, c *http.Cookie, lastID string) (*sseClient
 	if resp.StatusCode != 200 || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		t.Fatalf("stream: %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
 	}
+	// Proxies (and Next's /api rewrite) must neither transform (gzip) nor buffer the stream.
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-cache, no-store, no-transform" {
+		t.Fatalf("cache-control %q", cc)
+	}
+	if xb := resp.Header.Get("X-Accel-Buffering"); xb != "no" {
+		t.Fatalf("x-accel-buffering %q", xb)
+	}
 	cl := newSSEClient(t, resp)
 	t.Cleanup(func() { _ = resp.Body.Close() })
 	return cl, cancel

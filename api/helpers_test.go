@@ -378,6 +378,7 @@ type problem struct {
 	Status    int    `json:"status"`
 	Detail    string `json:"detail"`
 	ErrorName string `json:"errorName"`
+	Reason    string `json:"reason"`
 	RequestID string `json:"requestId"`
 }
 

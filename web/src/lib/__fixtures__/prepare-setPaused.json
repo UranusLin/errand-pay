@@ -1,0 +1,27 @@
+{
+  "_comment": "POST /v1/vault/ops/prepare response shape (core/vaultops PrepareOwnerOp) for the known-answer vector in core/eip712/vectors_test.go TestOwnerOpDigest_knownAnswer and AgentVault.Rules.t.sol: setPaused(true), vault 0x...fA17, chain 44005, nonce 1, deadline 2000000000. expectedDigest is the Go/Solidity digest, not computed with viem.",
+  "expectedDigest": "0x210d62467f87eb218baad6a4c70d96cc938395588f4da28d7cf8a17af2ef746b",
+  "response": {
+    "typedData": {
+      "types": {
+        "EIP712Domain": [
+          {"name": "name", "type": "string"},
+          {"name": "version", "type": "string"},
+          {"name": "chainId", "type": "uint256"},
+          {"name": "verifyingContract", "type": "address"}
+        ],
+        "OwnerOp": [
+          {"name": "dataHash", "type": "bytes32"},
+          {"name": "nonce", "type": "uint256"},
+          {"name": "deadline", "type": "uint64"}
+        ]
+      },
+      "primaryType": "OwnerOp",
+      "domain": {"name": "AgentVault", "version": "1", "chainId": 44005, "verifyingContract": "0x000000000000000000000000000000000000fA17"},
+      "message": {"dataHash": "0x934346b662965b4644c3c4d5ccaf6768a47f508687e5beaab02a2dea84c07367", "nonce": "1", "deadline": "2000000000"}
+    },
+    "nonce": "1",
+    "deadline": "2000000000",
+    "data": "0x16c38b3c0000000000000000000000000000000000000000000000000000000000000001"
+  }
+}

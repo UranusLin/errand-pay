@@ -1,0 +1,3 @@
+{"data":[{"id":"ord_0100","type":"instant","booking_reference":"P1A","total_amount":"10.00","total_currency":"USD","metadata":{"idempotency_key":"other1"}},
+{"id":"ord_0101","type":"instant","booking_reference":"P1B","total_amount":"10.00","total_currency":"USD","metadata":null}],
+"meta":{"limit":50,"before":null,"after":"cur/1+x"}}

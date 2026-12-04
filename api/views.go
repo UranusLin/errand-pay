@@ -9,6 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/google/uuid"
 
+	"github.com/UranusLin/errand-pay/agent"
 	"github.com/UranusLin/errand-pay/core/relayer"
 	"github.com/UranusLin/errand-pay/core/store"
 )
@@ -21,6 +22,7 @@ type txView struct {
 	TxHash    *string `json:"txHash"`
 	Kind      string  `json:"kind,omitempty"`
 	ErrorName string  `json:"errorName,omitempty"`
+	Reason    string  `json:"reason,omitempty"` // failed Error(string)/Panic reverts only; sanitised
 }
 
 func hashPtr(h common.Hash) *string {
@@ -35,11 +37,17 @@ func newTxView(res relayer.Result) *txView {
 	if res.ID == uuid.Nil {
 		return nil
 	}
-	return &txView{ID: res.ID.String(), Status: res.Status, TxHash: hashPtr(res.TxHash), ErrorName: res.ErrorName}
+	return &txView{
+		ID: res.ID.String(), Status: res.Status, TxHash: hashPtr(res.TxHash), ErrorName: res.ErrorName,
+		Reason: revertReason(res.Status, res.ErrorName, res.ErrorDetail),
+	}
 }
 
 func relayTxView(t store.RelayTx) *txView {
-	v := &txView{ID: t.ID.String(), Status: t.Status, Kind: t.Kind, ErrorName: t.ErrorName}
+	v := &txView{
+		ID: t.ID.String(), Status: t.Status, Kind: t.Kind, ErrorName: t.ErrorName,
+		Reason: revertReason(t.Status, t.ErrorName, t.ErrorDetail),
+	}
 	if t.TxHash != nil {
 		v.TxHash = hashPtr(*t.TxHash)
 	}
@@ -97,7 +105,16 @@ type approvalView struct {
 	Merchant string `json:"merchant"`
 	Amount   string `json:"amount"`
 	Status   string `json:"status"`
+	// CreatedAt is the approval's createdAt (unix seconds; block time of
+	// ApprovalRequested) and ExpiresAt is createdAt + the vault's 24 h
+	// APPROVAL_TTL. Both are left out when the event is not indexed.
+	CreatedAt *uint64 `json:"createdAt,omitempty"`
+	ExpiresAt *uint64 `json:"expiresAt,omitempty"`
 }
+
+// approvalTTLSeconds is AgentVault.APPROVAL_TTL, from the one constant the
+// agent runner also uses.
+const approvalTTLSeconds = uint64(agent.ApprovalTTL / time.Second)
 
 type orderView struct {
 	OrderKey  string  `json:"orderKey"`
@@ -108,6 +125,11 @@ type orderView struct {
 	FulfillBy uint64  `json:"fulfillBy"`
 	Status    string  `json:"status"`
 	ProofHash *string `json:"proofHash"`
+	// FulfilledAt is the escrow's fulfilledAt (unix seconds; block time of
+	// OrderFulfilled) and DisputeWindowEndsAt is fulfilledAt + the escrow's
+	// dispute window. Left out until the order is fulfilled.
+	FulfilledAt         *uint64 `json:"fulfilledAt,omitempty"`
+	DisputeWindowEndsAt *uint64 `json:"disputeWindowEndsAt,omitempty"`
 }
 
 type payeeView struct {

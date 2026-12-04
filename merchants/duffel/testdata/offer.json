@@ -1,0 +1,6 @@
+{"data":{"id":"off_0001","total_amount":"125.00","total_currency":"USD","expires_at":"2026-12-02T10:30:00.545123Z",
+"owner":{"id":"arl_0001","iata_code":"ZZ","name":"Duffel Airways"},
+"payment_requirements":{"requires_instant_payment":true,"price_guarantee_expires_at":null,"payment_required_by":null},
+"passengers":[{"id":"pas_0001","type":"adult"}],
+"slices":[{"id":"sli_0001","origin":{"iata_code":"TPE"},"destination":{"iata_code":"NRT"},"segments":[
+{"id":"seg_1","departing_at":"2026-12-20T08:00:00","arriving_at":"2026-12-20T12:10:00","origin":{"iata_code":"TPE"},"destination":{"iata_code":"NRT"},"marketing_carrier":{"iata_code":"ZZ"},"marketing_carrier_flight_number":"1234","passengers":[{"passenger_id":"pas_0001","cabin_class":"business"}]}]}]}}

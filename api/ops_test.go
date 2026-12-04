@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/google/uuid"
@@ -349,4 +351,98 @@ func TestUnknownOpErrorsAreNotInternal(t *testing.T) {
 	e.vaults.relayErr = errors.Join(errors.New("ctx"), vaultops.ErrBadSigner)
 	body := map[string]any{"data": "0x01", "nonce": "5", "deadline": "1893456000", "signature": sig65}
 	wantProblem(t, e.call("POST", "/v1/vault/ops", body, withCookie(c), withHeader("Idempotency-Key", "x")), 403)
+}
+
+const erc20Detail = "execution reverted: Error(ERC20: transfer amount exceeds balance)"
+
+func TestProblemJSON_errorStringRevertCarriesReason(t *testing.T) {
+	e := newEnv(t)
+	c, _ := e.session(t)
+	body := map[string]any{"data": "0x01", "nonce": "5", "deadline": "1893456000", "signature": sig65}
+	e.vaults.relayRes = relayer.Result{ID: uuid.New(), Status: relayer.StatusFailed, ErrorName: "Error", ErrorDetail: erc20Detail}
+	p := wantProblem(t, e.call("POST", "/v1/vault/ops", body, withCookie(c), withHeader("Idempotency-Key", "e1")), 422)
+	if p.ErrorName != "Error" || p.Reason != "ERC20: transfer amount exceeds balance" ||
+		p.Detail != "the contract rejected the operation: ERC20: transfer amount exceeds balance" {
+		t.Fatalf("problem %+v", p)
+	}
+}
+
+func TestProblemJSON_panicRevertCarriesReason(t *testing.T) {
+	e := newEnv(t)
+	c, _ := e.session(t)
+	body := map[string]any{"data": "0x01", "nonce": "5", "deadline": "1893456000", "signature": sig65}
+	e.vaults.relayRes = relayer.Result{ID: uuid.New(), Status: relayer.StatusFailed, ErrorName: "Panic", ErrorDetail: "execution reverted: Panic(17)"}
+	p := wantProblem(t, e.call("POST", "/v1/vault/ops", body, withCookie(c), withHeader("Idempotency-Key", "p1")), 422)
+	if p.Reason != "panic 0x11" || p.Detail != "the contract rejected the operation: panic 0x11" {
+		t.Fatalf("problem %+v", p)
+	}
+}
+
+func TestProblemJSON_customErrorHasNoReason(t *testing.T) {
+	e := newEnv(t)
+	c, _ := e.session(t)
+	body := map[string]any{"data": "0x01", "nonce": "5", "deadline": "1893456000", "signature": sig65}
+	e.vaults.relayRes = relayer.Result{ID: uuid.New(), Status: relayer.StatusFailed, ErrorName: "PayeeNotAllowed", ErrorDetail: "execution reverted: PayeeNotAllowed"}
+	rec := e.call("POST", "/v1/vault/ops", body, withCookie(c), withHeader("Idempotency-Key", "c1"))
+	p := wantProblem(t, rec, 422)
+	if p.Reason != "" || strings.Contains(rec.Body.String(), `"reason"`) || p.Detail != "the contract rejected the operation: PayeeNotAllowed" {
+		t.Fatalf("problem %+v body %s", p, rec.Body.String())
+	}
+}
+
+func TestProblemJSON_reasonIsSanitised(t *testing.T) {
+	e := newEnv(t)
+	c, _ := e.session(t)
+	body := map[string]any{"data": "0x01", "nonce": "5", "deadline": "1893456000", "signature": sig65}
+	hostile := "bad\x1b[31m\r\nline\u202eevil\x00 \xff" + strings.Repeat("é", 300)
+	e.vaults.relayRes = relayer.Result{ID: uuid.New(), Status: relayer.StatusFailed, ErrorName: "Error", ErrorDetail: "execution reverted: Error(" + hostile + ")"}
+	p := wantProblem(t, e.call("POST", "/v1/vault/ops", body, withCookie(c), withHeader("Idempotency-Key", "s1")), 422)
+	if n := utf8.RuneCountInString(p.Reason); n != 200 {
+		t.Fatalf("reason has %d characters, want capped at 200: %q", n, p.Reason)
+	}
+	for _, r := range p.Reason {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			t.Fatalf("reason keeps control/format character %U: %q", r, p.Reason)
+		}
+	}
+	if !strings.HasPrefix(p.Reason, "bad[31mlineevil") {
+		t.Fatalf("reason = %q", p.Reason)
+	}
+	if p.Detail != "the contract rejected the operation: "+p.Reason {
+		t.Fatalf("detail %q does not carry the sanitised reason", p.Detail)
+	}
+}
+
+func TestTxs_failedCarriesReason(t *testing.T) {
+	e := newEnv(t)
+	c, owner := e.session(t)
+	failed, internal, sent := uuid.New(), uuid.New(), uuid.New()
+	e.store.txs[failed] = store.RelayTx{ID: failed, Vault: vaultFor(owner), Status: "failed", ErrorName: "Error", ErrorDetail: erc20Detail}
+	e.store.txs[internal] = store.RelayTx{ID: internal, Vault: vaultFor(owner), Status: "failed", ErrorName: "Error", ErrorDetail: "rpc: Error(internal stuff"}
+	e.store.txs[sent] = store.RelayTx{ID: sent, Vault: vaultFor(owner), Status: "sent", ErrorName: "Error", ErrorDetail: erc20Detail}
+
+	var v struct {
+		Status, ErrorName, Reason string
+	}
+	rec := e.call("GET", "/v1/txs/"+failed.String(), nil, withCookie(c))
+	decode(t, rec, &v)
+	if rec.Code != 200 || v.Status != "failed" || v.ErrorName != "Error" || v.Reason != "ERC20: transfer amount exceeds balance" {
+		t.Fatalf("failed tx: %d %s", rec.Code, rec.Body.String())
+	}
+	for _, id := range []uuid.UUID{internal, sent} {
+		rec := e.call("GET", "/v1/txs/"+id.String(), nil, withCookie(c))
+		if rec.Code != 200 || strings.Contains(rec.Body.String(), `"reason"`) || strings.Contains(rec.Body.String(), "internal stuff") {
+			t.Fatalf("tx %s: %d %s; want no reason", id, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestSessionTxs_failedCarriesReason(t *testing.T) {
+	e := newEnv(t)
+	id := uuid.New()
+	e.store.txs[id] = store.RelayTx{ID: id, Kind: "sessionOp:payCart", Vault: common.HexToAddress(addrA), Status: "failed", ErrorName: "Error", ErrorDetail: erc20Detail}
+	rec := e.call("GET", "/v1/session/txs/"+id.String(), nil)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"reason":"ERC20: transfer amount exceeds balance"`) {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
 }

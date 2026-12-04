@@ -1,0 +1,2 @@
+{"data":{"id":"ord_0002","type":"hold","booking_reference":"HLD456","total_amount":"125.00","total_currency":"USD",
+"payment_status":{"awaiting_payment":true,"payment_required_by":"2026-12-05T10:00:00Z","price_guarantee_expires_at":null}}}

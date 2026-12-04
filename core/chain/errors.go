@@ -2,6 +2,7 @@ package chain
 
 import (
 	"fmt"
+	"math/big"
 	"strings"
 	"sync"
 
@@ -24,13 +25,65 @@ func (e *RevertError) Error() string {
 		return fmt.Sprintf("execution reverted (unrecognised data 0x%x)", e.Raw)
 	}
 	if len(e.Args) == 0 {
-		return "execution reverted: " + e.Name
+		return revertedPrefix + e.Name
 	}
 	parts := make([]string, len(e.Args))
 	for i, a := range e.Args {
 		parts[i] = fmt.Sprint(a)
 	}
-	return fmt.Sprintf("execution reverted: %s(%s)", e.Name, strings.Join(parts, ", "))
+	return fmt.Sprintf(revertedPrefix+"%s(%s)", e.Name, strings.Join(parts, ", "))
+}
+
+// Reason is the human-readable reason of a standard revert: the message of
+// Error(string), or "panic 0x<code>" for Panic(uint256). It is "" for custom
+// errors and undecodable data. The text comes from the contract: untrusted.
+func (e *RevertError) Reason() string {
+	if len(e.Args) != 1 {
+		return ""
+	}
+	switch e.Name {
+	case "Error":
+		if s, ok := e.Args[0].(string); ok {
+			return s
+		}
+	case "Panic":
+		if n, ok := e.Args[0].(*big.Int); ok && n.Sign() >= 0 {
+			return fmt.Sprintf("panic 0x%x", n)
+		}
+	}
+	return ""
+}
+
+const revertedPrefix = "execution reverted: "
+
+// ReasonFromDetail recovers RevertError.Reason from what the relayer stores:
+// the error name and RevertError.Error() of the decoded revert. Any detail
+// that is not exactly that shape (broadcast or RPC errors, "reason
+// unavailable", relayer-generated failures) yields "".
+func ReasonFromDetail(name, detail string) string {
+	switch name {
+	case "Error":
+		inner, ok := strings.CutPrefix(detail, revertedPrefix+"Error(")
+		if !ok || !strings.HasSuffix(inner, ")") {
+			return ""
+		}
+		return strings.TrimSuffix(inner, ")")
+	case "Panic":
+		inner, ok := strings.CutPrefix(detail, revertedPrefix+"Panic(")
+		if !ok || !strings.HasSuffix(inner, ")") {
+			return ""
+		}
+		digits := strings.TrimSuffix(inner, ")")
+		if digits == "" || strings.Trim(digits, "0123456789") != "" {
+			return ""
+		}
+		n, ok := new(big.Int).SetString(digits, 10)
+		if !ok {
+			return ""
+		}
+		return (&RevertError{Name: "Panic", Args: []any{n}}).Reason()
+	}
+	return ""
 }
 
 var (

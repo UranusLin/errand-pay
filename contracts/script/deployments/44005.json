@@ -1,0 +1,11 @@
+{
+  "arbiter": "0x272b6d2de7bC0495F5711039efc1f1e507F4Ddb4",
+  "chainId": 44005,
+  "deployer": "0x272b6d2de7bC0495F5711039efc1f1e507F4Ddb4",
+  "disputeWindow": 600,
+  "escrow": "0x13167C3557Bbf1bF2a2B3103a17d51512f520C2f",
+  "factory": "0xF029475932E10982368bFc69e7b64c5FEbA3D605",
+  "paymentChannel": "0xb94cf003c5079992496AB7d5D8274a0CC6cA76aE",
+  "startBlock": 4627390,
+  "token": "0x456569838f1d43009A91ebA4263147Afd7233483"
+}

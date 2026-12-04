@@ -1,0 +1,4 @@
+{"data":[
+{"id":"ord_0300","type":"instant","booking_reference":"CNC001","total_amount":"31.21","total_currency":"USD","metadata":{"idempotency_key":"kc"},"cancelled_at":"2026-12-02T05:00:00Z","payment_status":{"awaiting_payment":false,"paid_at":"2026-12-02T04:00:00Z","payment_required_by":null,"price_guarantee_expires_at":null}},
+{"id":"ord_0301","type":"instant","booking_reference":"LIV001","total_amount":"31.21","total_currency":"USD","metadata":{"idempotency_key":"klive"},"cancelled_at":null,"payment_status":{"awaiting_payment":false}}],
+"meta":{"limit":50,"before":null,"after":null}}

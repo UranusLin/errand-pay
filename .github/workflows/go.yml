@@ -34,6 +34,8 @@ jobs:
         with:
           go-version-file: go.mod
       - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.0 # pinned: anvil and the abigen bindings must not drift with nightly
       - name: bindings are up to date
         run: |
           ./scripts/gen-bindings.sh
@@ -46,4 +48,10 @@ jobs:
         run: |
           go install mvdan.cc/gofumpt@v0.12.0
           test -z "$(gofumpt -l .)"
-      - run: go test ./...
+      - name: vet (incl. the e2e build tag)
+        run: |
+          go vet ./...
+          go vet -tags e2e ./e2e/
+      # The e2e suite (task go:e2e:require) is not run here: it forks the live
+      # Aevum testnet RPC. Run it locally before a demo (README).
+      - run: go test -race ./...

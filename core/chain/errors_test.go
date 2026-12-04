@@ -108,3 +108,55 @@ func TestRegisterErrors(t *testing.T) {
 		t.Fatalf("after registration Name = %q, want Boom", got)
 	}
 }
+
+func errorString(s string) []byte {
+	out := append(selector("Error(string)"), word([]byte{0x20})...)
+	out = append(out, word(big.NewInt(int64(len(s))).Bytes())...)
+	pad := (len(s) + 31) / 32 * 32
+	return append(out, common.RightPadBytes([]byte(s), max(pad, 32))...)
+}
+
+func TestRevertError_Reason(t *testing.T) {
+	tests := []struct {
+		name, want string
+		data       []byte
+	}{
+		{"Error(string)", "ERC20: transfer amount exceeds balance", errorString("ERC20: transfer amount exceeds balance")},
+		{"Error with parens", "a (b) c)", errorString("a (b) c)")},
+		{"Panic(uint256)", "panic 0x11", append(selector("Panic(uint256)"), word([]byte{0x11})...)},
+		{"custom error", "", selector("NotAllowedPayee()")},
+		{"custom error with args", "", append(selector("SafeERC20FailedOperation(address)"), word(common.HexToAddress("0x71").Bytes())...)},
+		{"unknown", "", []byte{1, 2, 3, 4}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rev := chain.DecodeRevert(tt.data)
+			if got := rev.Reason(); got != tt.want {
+				t.Fatalf("Reason() = %q, want %q", got, tt.want)
+			}
+			// The relayer stores rev.Name and rev.Error(); the reason must be
+			// recoverable from exactly that, and from nothing else.
+			if got := chain.ReasonFromDetail(rev.Name, rev.Error()); got != tt.want {
+				t.Fatalf("ReasonFromDetail(%q, %q) = %q, want %q", rev.Name, rev.Error(), got, tt.want)
+			}
+		})
+	}
+}
+
+func TestReasonFromDetail_rejectsOtherDetails(t *testing.T) {
+	for _, c := range [][2]string{
+		{"Error", "broadcast: Post \"http://node\": connection refused"},
+		{"Error", "execution reverted: Error(unterminated"},
+		{"Error", "reverted (reason unavailable)"},
+		{"Panic", "execution reverted: Panic(0x11)"},
+		{"Panic", "execution reverted: Panic(-1)"},
+		{"", "execution reverted: Error(x)"},
+		{"NonceConsumed", "nonce was used by a transaction other than this relay tx"},
+		{"GasLimitTooHigh", "gas limit 7000000 exceeds the per-transaction ceiling 6000000"},
+		{"PayeeNotAllowed", "execution reverted: PayeeNotAllowed"},
+	} {
+		if got := chain.ReasonFromDetail(c[0], c[1]); got != "" {
+			t.Errorf("ReasonFromDetail(%q, %q) = %q, want empty", c[0], c[1], got)
+		}
+	}
+}
