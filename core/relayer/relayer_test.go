@@ -679,7 +679,7 @@ func TestRun_gasAboveCeilingFailsWithoutNonce(t *testing.T) {
 	if err != nil || sub.Status != "queued" {
 		t.Fatalf("Submit = %+v, %v; want queued", sub, err)
 	}
-	run(t, r)
+	stopR := run(t, r)
 	res := wait(t, r, sub.ID)
 	if res.Status != "failed" || res.ErrorName != "GasLimitTooHigh" {
 		t.Fatalf("result = %+v, want failed/GasLimitTooHigh", res)
@@ -694,6 +694,10 @@ func TestRun_gasAboveCeilingFailsWithoutNonce(t *testing.T) {
 	if n, err := e.eth.NonceAt(context.Background(), r.Address(), nil); err != nil || n != 0 {
 		t.Fatalf("on-chain nonce = %d, %v; want 0", n, err)
 	}
+
+	// Stop r (and wait for its Run to return) first: a still-running r would
+	// poll the next queued row and fail it against its own 21000 ceiling.
+	stopR()
 
 	// Under the ceiling the same call goes through.
 	r2 := e.newRelayer(relayer.Options{MaxGas: 3_000_000})
