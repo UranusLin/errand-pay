@@ -108,8 +108,12 @@ func TestRun_overThresholdParksThenResumesOnApproval(t *testing.T) {
 	bookedOrders(h.a)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() { _ = h.svc.Watch(ctx) }()
+	// Start the run before Watch: Watch's first resync would otherwise see
+	// the signed task and mark it running itself, and h.start's MarkRunning
+	// would then fail with ErrBadTransition.
 	h.start()
+	go func() { _ = h.svc.Watch(ctx) }()
+	waitFor(t, "subscription", func() bool { return h.events.subscribers() > 0 })
 	waitFor(t, "waiting_approval", func() bool { return h.task().Status == agent.StatusWaitingApproval })
 	time.Sleep(100 * time.Millisecond) // several park polls
 	if n := len(h.model.Requests()); n != 3 {
@@ -921,8 +925,8 @@ func TestRun_keyWipedOnEveryTerminalPath(t *testing.T) {
 		h := newRunHarness(t, []step{b.step})
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		h.start() // before Watch, whose first resync would otherwise start the run itself
 		go func() { _ = h.svc.Watch(ctx) }()
-		h.start()
 		<-b.entered
 		waitFor(t, "subscription", func() bool { return h.events.subscribers() > 0 })
 		go func() { time.Sleep(20 * time.Millisecond); close(b.release) }()
