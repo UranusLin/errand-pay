@@ -2,12 +2,12 @@
 
 import { useEffect, useRef, useState } from "react";
 import { OpStatus } from "../OpStatus";
-import { Button, CopyButton, ExternalLink, Skeleton, StatusPill, cx } from "../ui";
+import { Button, CopyButton, ExternalLink, StatusPill, cx } from "../ui";
 import { ORDERS_KEY, useMerchantOrder, useNow } from "@/lib/agentQueries";
 import { amountLine } from "@/lib/approvals";
 import { explorerAddress } from "@/lib/chain";
 import type { SummaryLine } from "@/lib/describeOp";
-import { canConfirmOrDispute, disputeWindowText, escrowTickMs, orderEscrowLabel, type MerchantView, type Order } from "@/lib/orders";
+import { canConfirmOrDispute, disputeWindowText, escrowTickMs, merchantAwaited, noMerchantRecordNote, orderEscrowLabel, type MerchantView, type Order } from "@/lib/orders";
 import { useOwnerOp } from "@/lib/useOwnerOp";
 
 const REFRESH = [ORDERS_KEY] as const;
@@ -31,11 +31,20 @@ function useVisible<T extends Element>() {
   return { ref, visible };
 }
 
-function MerchantStatus({ v }: { v: MerchantView | undefined }) {
-  if (!v) return <Skeleton className="h-5 w-32" />;
+function MerchantStatus({ v, order, nowS }: { v: MerchantView | undefined; order: Order; nowS: number }) {
+  const awaited = merchantAwaited(v, order, nowS);
+  if (!v) return <span className="text-sm text-ink-2">{awaited ? "Waiting for the merchant…" : "Checking with the merchant…"}</span>;
   switch (v.kind) {
-    case "pending":
-      return <span className="text-sm text-ink-2">Pending at the merchant</span>;
+    case "missing": {
+      if (awaited) return <span className="text-sm text-ink-2">Waiting for the merchant to register the order…</span>;
+      const note = noMerchantRecordNote(order, nowS);
+      return (
+        <span className="block text-sm">
+          <span className="text-ink-2">No merchant record</span>
+          {note ? <span className="block text-xs text-ink-2">{note}</span> : null}
+        </span>
+      );
+    }
     case "unreachable":
       return <span className="text-sm text-ink-2">Merchant unreachable</span>;
     case "error":
@@ -46,6 +55,7 @@ function MerchantStatus({ v }: { v: MerchantView | undefined }) {
           <span className="text-ink">{v.label}</span>
           {v.rebooked ? <span className="block text-xs text-ink-2">Rebooked on the identical flight from a fresh offer.</span> : null}
           {v.failure ? <span className="block text-xs text-ink-2">{v.failure}</span> : null}
+          {awaited ? <span className="block text-xs text-ink-2">The booking reference appears here when the merchant books.</span> : null}
         </span>
       );
   }
@@ -125,7 +135,7 @@ export function OrderRow({ order, name, rate, highlighted }: { order: Order; nam
         <div>
           <p className="label">Merchant</p>
           <div className="mt-1">
-            <MerchantStatus v={merchant.data} />
+            <MerchantStatus v={merchant.data} order={order} nowS={now / 1000} />
           </div>
           {bookingRef ? (
             <p className="mt-2 flex items-center gap-2">

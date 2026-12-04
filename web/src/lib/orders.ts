@@ -1,4 +1,4 @@
-import { lookupCopy } from "./copy";
+import { hasCopy, lookupCopy } from "./copy";
 /**
  * Orders: the indexed escrow orders (GET /v1/orders) joined with the merchant's status
  * (GET /v1/agent/orders/{orderKey}), mapped to our own words. Merchant text is never shown:
@@ -160,7 +160,8 @@ export const merchantStatusLabel = (status: string) => lookupCopy(MERCHANT_STATU
 
 export type MerchantView =
   | { kind: "ok"; status: string; label: string; bookingReference: string; rebooked: boolean; failure: string | null }
-  | { kind: "pending" }
+  /** The merchant has no record of the order (the proxy's 404): not yet, or not at all. */
+  | { kind: "missing" }
   | { kind: "unreachable" }
   | { kind: "error"; error: unknown };
 
@@ -180,11 +181,43 @@ export function parseMerchantOrder(v: unknown): MerchantView {
   };
 }
 
-/** 404 (two meanings we cannot tell apart) → pending at the merchant; 502 → unreachable. */
+/** 404 → the merchant has no record (yet); 502 → unreachable. */
 export function merchantViewOfError(e: unknown): MerchantView {
-  if (e instanceof ApiError && e.problem.status === 404) return { kind: "pending" };
+  if (e instanceof ApiError && e.problem.status === 404) return { kind: "missing" };
   if (e instanceof ApiError && e.problem.status === 502) return { kind: "unreachable" };
   return { kind: "error", error: e };
+}
+
+const MERCHANT_FINAL = ["released", "cancelled", "refunded", "expired"];
+const MERCHANT_BOOKING = ["quoted", "funded", "booking"];
+
+/**
+ * True while the merchant's answer should arrive or change soon: the escrow is freshly paid
+ * (`created`), its `fulfillBy` deadline is still ahead, and the merchant has not registered the
+ * order yet, or is still booking it without a booking reference.
+ */
+export function merchantAwaited(v: MerchantView | undefined, o: Pick<Order, "status" | "fulfillBy">, nowS: number): boolean {
+  if (o.status !== "created" || (o.fulfillBy !== null && nowS >= o.fulfillBy)) return false;
+  if (!v || v.kind === "missing") return true;
+  return v.kind === "ok" && !v.bookingReference && MERCHANT_BOOKING.includes(v.status);
+}
+
+/**
+ * How often to ask the merchant: every 5 s while its answer is awaited (the server caches an
+ * answer for 5 s), never again once the merchant is final or has no record of a settled order,
+ * else every 20 s.
+ */
+export function merchantPollMs(v: MerchantView | undefined, o: Pick<Order, "status" | "fulfillBy">, nowS: number): number | false {
+  if (merchantAwaited(v, o, nowS)) return 5000;
+  if (v?.kind === "ok" && MERCHANT_FINAL.includes(v.status)) return false;
+  if (v?.kind === "missing") return false;
+  return 20_000;
+}
+
+/** What the Merchant column says when the merchant has no record and none is awaited. */
+export function noMerchantRecordNote(o: Pick<Order, "status" | "disputeWindowEndsAt">, nowS: number): string | null {
+  if (!hasCopy(ESCROW_LABEL, o.status)) return null;
+  return `On chain: ${orderEscrowLabel(o, nowS).label}`;
 }
 
 /** Runs at most `n` tasks at once (the per-row merchant lookups). */
