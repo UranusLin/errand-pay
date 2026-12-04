@@ -22,6 +22,64 @@ task db:up / db:down      # local Postgres 17 on host port 55432
 
 After cloning: `git submodule update --init --recursive && lefthook install`.
 
+## Run with Docker
+
+Everything (Postgres, `errand serve`, the two merchants Aevum Air and ShadyFly, the dashboard) runs from `deploy/compose.yml`. You need Docker with Compose v2.24 or newer. No Go, Node or Foundry is needed; no submodules either.
+
+1. `cp deploy/.env.example deploy/.env` (git-ignored). Fill in the secrets in `deploy/.env` (never on a command line):
+   - `ERRAND_RELAYER_PK`, `AIR_MERCHANT_PK`, `SHADY_MERCHANT_PK`: three **different** fresh private keys (hex). The relayer pays the gas of every sponsored transaction, and the merchants pay for `markFulfilled`/release, so each address needs tQDAY.
+   - `DUFFEL_TEST_TOKEN`: a Duffel **sandbox** token (`duffel_test_…`; live tokens are refused).
+   - `ANTHROPIC_API_KEY`: the agent's model key.
+   - `ERRAND_SESSION_SECRET`: `openssl rand -hex 32`.
+   - `ERRAND_AGENT_KEY_SECRET`: `openssl rand -base64 32` (must be base64 of 32 bytes; hex is refused). Keep it stable across restarts.
+   - `POSTGRES_PASSWORD`: `openssl rand -hex 24`. Set it before the first start (it is stored in the volume then).
+2. `docker compose -f deploy/compose.yml --profile web up -d --build`. The first build takes a few minutes. `docker compose -f deploy/compose.yml ps` shows all five containers `healthy`.
+3. Open **http://localhost:3000** (exactly this origin: `http://127.0.0.1:3000` is a different origin and sign-in fails; see `ERRAND_PUBLIC_ORIGIN` in `deploy/.env.example`).
+4. Fund the addresses. `curl -s 127.0.0.1:8080/healthz` shows the relayer address (`relayer`) and `chainId` 44005; `docker compose -f deploy/compose.yml logs air shady | grep 'http listening'` shows the merchant addresses. Get tQDAY (gas) and tUSD8 (the vault's spending money) from the QDay faucet, https://faucet.qday.info (the vault page links it too). The owner's wallet needs a little tQDAY to send the one transaction it pays for: funding the vault with tUSD8.
+
+Notes:
+- Published ports bind to `127.0.0.1` only: the API on `ERRAND_HTTP_PORT` (8080), the dashboard on `WEB_PORT` (3000). Postgres and the merchants are not published; `errand` reaches the merchants as `http://air:8090` and `http://shady:8090` on the compose network, whose subnet (`ERRAND_SUBNET`) the merchants trust, so the agent is not held to their 60/min per-IP limit.
+- Data lives in the `pgdata` volume (databases `errand` and `errand_air`, the merchants' shared database). Keep it: a fresh merchant database starts its escrow-log cursor at the chain head, and one merchant key must never run against two databases. `down` keeps the volume; `down -v` deletes it.
+- The public-demo caps in `deploy/.env.example` are low on purpose (3 agent runs per owner per hour, 40 per day, 10 drafts per owner per day, 100 in total); every draft is a paid model call.
+- The images: the repository root `Dockerfile` builds both Go binaries into one Alpine image (`errand serve` by default, `aevumair serve` for the merchants); `web/Dockerfile` builds the dashboard (build from the repository root: `docker build -f web/Dockerfile .`). Neither contains configuration or secrets.
+
+## Deploy the backend on a VPS, the web on Vercel
+
+**Backend (VPS).** Same `deploy/.env` as above, without the web profile:
+
+```sh
+docker compose -f deploy/compose.yml up -d --build      # postgres, errand, air, shady
+```
+
+The defaults fit a 2-core / 4 GB machine (memory limits: Postgres 768 MB, errand 512 MB, each merchant 256 MB; logs rotate at 3 x 10 MB per container). The API listens on `127.0.0.1:${ERRAND_HTTP_PORT}` only; point your existing reverse proxy (TLS) at it, e.g. nginx:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_http_version 1.1;
+    proxy_buffering off;          # agent console and /v1/stream are SSE
+    proxy_read_timeout 1h;
+}
+```
+
+In `deploy/.env` on the VPS:
+- `ERRAND_PUBLIC_ORIGIN=https://<your-dashboard-host>`: the dashboard's URL as the browser shows it (the Vercel production domain or your custom domain), no path. The dashboard calls the API through its own same-origin `/api` rewrite, which forwards the browser's `Origin` unchanged, and signs SIWE messages with `domain` = `location.host` and `uri` = `location.origin`. errand accepts a sign-in only when the domain equals this origin's host and the URI's origin equals this origin, and refuses state-changing requests whose `Origin` differs (403 `bad-origin`). With `https` the session cookie is `Secure`; it is set for the dashboard host through the rewrite. One origin only: Vercel preview URLs (`*-git-*.vercel.app`) cannot sign in.
+- `ERRAND_TRUST_PROXY`: `false` (the default) keys errand's per-IP limits (120 requests/min on unauthenticated and sponsored routes) on the proxy's address, so all visitors share one bucket: ample for a demo. `true` is safe here only because the API is reachable solely through your reverse proxy (published on `127.0.0.1`) **and** the proxy appends the peer address to `X-Forwarded-For` (nginx as above, Caddy's default); errand then reads the last entry. Requests that come through Vercel are then keyed by Vercel's egress address, not the visitor's. Never set `true` when the Next server is the entry point (its rewrite passes a client's `X-Forwarded-For` through verbatim).
+- The caps (`ERRAND_AGENT_*`, `ERRAND_MAX_*`): keep the conservative example values for a public demo.
+
+**Dashboard (Vercel).** Import the repository with **Root Directory `web/`** (keep "Include files outside the root directory" enabled: `next.config.ts` reads `../contracts/script/deployments/44005.json`), framework Next.js, Node.js 24 or newer; pnpm is picked up from `packageManager`. Environment variables (all public, all read at **build** time, so redeploy after changing them):
+
+| Variable | Example | Meaning |
+|---|---|---|
+| `ERRAND_API_URL` | `https://api.example.com` | the VPS reverse proxy's public URL; target of the `/api` rewrite, baked into the build |
+| `NEXT_PUBLIC_WC_PROJECT_ID` | `<walletconnect-project-id>` | optional; enables WalletConnect |
+| `ERRAND_WEB_RPC_URL` | `https://rpc-test.qday.info` | optional; public RPC for the vault check |
+| `ERRAND_WEB_FACTORY` | unset | optional; defaults to the committed factory |
+
+Then set `ERRAND_PUBLIC_ORIGIN` on the VPS to the Vercel domain and restart errand (`docker compose -f deploy/compose.yml up -d errand`). Not verified on Vercel itself: that its external rewrite streams the SSE endpoints without buffering (the console falls back to polling `/steps` when a stream stalls) and how it fills `X-Forwarded-For`.
+
 ## Go backend
 
 The `errand` binary (`task go:build` → `bin/errand`) has two commands:
