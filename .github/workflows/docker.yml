@@ -1,0 +1,39 @@
+name: docker
+
+on:
+  pull_request:
+    paths-ignore: ["docs/**"]
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**"]
+
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: compose file is valid with the example env
+        # -q only: a plain `config` would print the resolved values.
+        working-directory: deploy
+        env:
+          ERRAND_ENV_FILE: .env.example
+        run: docker compose -f compose.yml --env-file .env.example --profile web config -q
+      - uses: docker/setup-buildx-action@v3
+      - name: build the Go services image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          tags: errand-backend:ci
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+      - name: build the dashboard image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: web/Dockerfile
+          push: false
+          tags: errand-web:ci
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,mode=max,scope=web

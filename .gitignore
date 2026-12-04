@@ -18,3 +18,8 @@ web/test-results
 web/blob-report
 web/e2e/.stack.json
 web/*.tsbuildinfo
+
+# Docker deployment: real settings and throwaway test env files (deploy/.env.example is tracked)
+deploy/.env
+deploy/.env.*
+!deploy/.env.example

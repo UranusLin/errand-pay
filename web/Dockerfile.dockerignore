@@ -1,0 +1,20 @@
+# Build context for web/Dockerfile (context = repository root). Allowlist: the
+# dashboard sources and the public deployments file only. Secrets (.env*),
+# .git, node_modules, build output, screenshots and test artefacts stay out.
+*
+!web/
+!contracts/script/deployments/44005.json
+
+**/.env*
+web/node_modules/
+web/.next/
+web/.next-*/
+web/*.tsbuildinfo
+web/e2e/
+web/test-results/
+web/playwright-report/
+web/blob-report/
+web/**/*.test.ts
+web/**/*.test.tsx
+web/Dockerfile*
+**/.DS_Store

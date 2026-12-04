@@ -1,0 +1,20 @@
+# Build context for the root Dockerfile (the Go services). Allowlist: only the
+# Go sources, the module files and the public deployments file are sent to the
+# daemon. Secrets (.env*), .git, node_modules, build output, screenshots and
+# test artefacts never enter the context. web/Dockerfile has its own
+# web/Dockerfile.dockerignore.
+*
+!go.mod
+!go.sum
+!agent/
+!api/
+!cmd/
+!core/
+!merchants/
+!contracts/script/deployments/44005.json
+
+# Re-exclude anything sensitive or unneeded inside the allowlisted trees.
+**/.env*
+**/*_test.go
+**/testdata/
+**/.DS_Store
