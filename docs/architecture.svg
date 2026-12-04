@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="640" viewBox="0 0 1200 640" font-family="Helvetica, Arial, sans-serif">
+<defs><marker id="a" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#2b3140"/></marker>
+<marker id="g" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#1f6f5c"/></marker></defs>
+<rect width="1200" height="640" fill="#f7f4ee"/>
+<g fill="#fdfcf9" stroke="#8d8a82" stroke-width="1.5">
+<rect x="40" y="60" width="220" height="110" rx="6"/>
+<rect x="340" y="60" width="220" height="110" rx="6"/>
+<rect x="640" y="40" width="520" height="210" rx="6"/>
+<rect x="40" y="400" width="300" height="170" rx="6" stroke="#1f6f5c" stroke-width="2.5"/>
+<rect x="450" y="400" width="300" height="170" rx="6" stroke="#1f6f5c" stroke-width="2.5"/>
+<rect x="860" y="400" width="300" height="170" rx="6"/>
+</g>
+<g fill="#fdfcf9" stroke="#c9c5bb" stroke-width="1"><rect x="664" y="100" width="150" height="126" rx="4"/><rect x="826" y="100" width="150" height="126" rx="4"/><rect x="988" y="100" width="150" height="126" rx="4"/></g>
+<g fill="#2b3140">
+<g font-size="20" font-weight="700">
+<text x="150" y="100" text-anchor="middle">Owner</text><text x="450" y="100" text-anchor="middle">Dashboard</text><text x="664" y="76">errand serve</text>
+<text x="190" y="440" text-anchor="middle">AgentVault</text><text x="600" y="440" text-anchor="middle">Escrow</text><text x="1010" y="440" text-anchor="middle">Merchant service</text></g>
+<g font-size="15" fill="#5a6070">
+<text x="150" y="126" text-anchor="middle">browser wallet</text><text x="150" y="148" text-anchor="middle">signs typed data only</text>
+<text x="450" y="126" text-anchor="middle">Next.js</text><text x="450" y="148" text-anchor="middle">checks every hash it shows</text>
+<text x="800" y="76">Go</text>
+<text x="190" y="468" text-anchor="middle">daily limit, approval threshold,</text><text x="190" y="490" text-anchor="middle">merchant allowlist, per-task</text><text x="190" y="512" text-anchor="middle">budget and session key</text>
+<text x="600" y="468" text-anchor="middle">holds the payment,</text><text x="600" y="490" text-anchor="middle">dispute window,</text><text x="600" y="512" text-anchor="middle">refund on cancel</text>
+<text x="1010" y="468" text-anchor="middle">Go: flight search (Duffel),</text><text x="1010" y="490" text-anchor="middle">signed carts, booking,</text><text x="1010" y="512" text-anchor="middle">markFulfilled, release</text></g>
+<g font-size="16" font-weight="700"><text x="739" y="128" text-anchor="middle">Relayer</text><text x="901" y="128" text-anchor="middle">Indexer</text><text x="1063" y="128" text-anchor="middle">Agent</text></g>
+<g font-size="13.5" fill="#5a6070">
+<text x="739" y="152" text-anchor="middle">submits signed</text><text x="739" y="170" text-anchor="middle">operations,</text><text x="739" y="188" text-anchor="middle">pays the gas</text>
+<text x="901" y="152" text-anchor="middle">follows vault</text><text x="901" y="170" text-anchor="middle">and escrow</text><text x="901" y="188" text-anchor="middle">events</text>
+<text x="1063" y="152" text-anchor="middle">Claude with a</text><text x="1063" y="170" text-anchor="middle">per-task</text><text x="1063" y="188" text-anchor="middle">session key</text></g>
+<g font-size="13" fill="#1f6f5c" font-weight="700"><text x="190" y="548" text-anchor="middle">ON CHAIN · QDAY AEVUM 44005</text><text x="600" y="548" text-anchor="middle">ON CHAIN · QDAY AEVUM 44005</text></g>
+<g font-size="14" fill="#2b3140"><text x="300" y="104" text-anchor="middle">signs</text><text x="600" y="104" text-anchor="middle">/api</text>
+<text x="395" y="474" text-anchor="middle" fill="#1f6f5c" font-weight="700">payCart</text><text x="805" y="474" text-anchor="middle" fill="#1f6f5c" font-weight="700">release</text>
+<text x="210" y="318">signed operations (rules, tasks, approvals, payments)</text>
+<text x="1076" y="330">search, quotes</text></g>
+</g>
+<g stroke="#2b3140" stroke-width="1.8" fill="none" marker-end="url(#a)">
+<path d="M260 115 H338"/><path d="M560 115 H638"/>
+<path d="M739 226 V330 H190 V398"/>
+<path d="M1063 226 V398"/>
+</g>
+<g stroke="#1f6f5c" stroke-width="2.5" fill="none" marker-end="url(#g)"><path d="M340 485 H448"/><path d="M750 485 H858"/></g>
+</svg>

@@ -6,6 +6,25 @@ Send your AI on errands — not with your wallet.
 
 Errand is an agent-payment platform on QDay Aevum testnet (chainId 44005): agents pay for work with scoped, signed authorizations instead of holding a wallet. Solidity contracts live in `contracts/` (Foundry, Solidity 0.8.28, EVM `shanghai`).
 
+## How it works
+
+![Errand architecture](docs/architecture.png)
+
+The owner keeps tUSD8 in an `AgentVault` they own and sets three rules on chain: a daily limit, an amount above which every purchase needs the owner's signature, and a merchant allowlist. A task gives the agent a session key that is valid for that task only, until it expires, up to the task budget. The agent asks the vault to pay a merchant-signed cart; the vault refuses a merchant that is not allowlisted (`NotAllowedPayee`) and holds a purchase above the threshold until the owner approves it. Payments go into `Escrow`; the merchant marks the order fulfilled and the escrow releases after the dispute window, or refunds the vault if the order is cancelled. The owner only signs typed data: the relayer submits every operation and pays the gas.
+
+Demo video (3 min 20 s, one real run on the testnet): https://youtu.be/fGC-SB47QeI
+
+### Contracts on QDay Aevum testnet (44005)
+
+| Contract | Address |
+|---|---|
+| AgentVaultFactory | [`0xF029475932E10982368bFc69e7b64c5FEbA3D605`](https://explorer-test.qday.info/address/0xF029475932E10982368bFc69e7b64c5FEbA3D605) |
+| Escrow | [`0x13167C3557Bbf1bF2a2B3103a17d51512f520C2f`](https://explorer-test.qday.info/address/0x13167C3557Bbf1bF2a2B3103a17d51512f520C2f) |
+| PaymentChannel | [`0xb94cf003c5079992496AB7d5D8274a0CC6cA76aE`](https://explorer-test.qday.info/address/0xb94cf003c5079992496AB7d5D8274a0CC6cA76aE) |
+| tUSD8 (token) | [`0x456569838f1d43009A91ebA4263147Afd7233483`](https://explorer-test.qday.info/address/0x456569838f1d43009A91ebA4263147Afd7233483) |
+
+One real order from payment to release: [paid into escrow](https://explorer-test.qday.info/tx/0xaf79880011441609835fe03dce16d7fd98df40cba5e40cf5ba59a85380bcc5ad), [marked fulfilled](https://explorer-test.qday.info/tx/0x50c294c803a1ae3e4b8b3b21b842d95f3a618c2a3130c219725301e967ef7d3d), [released](https://explorer-test.qday.info/tx/0xd9a1361a64e75add9400a60c0250eea9fd0f8000c72ec479fd7d83ecf46a2634). Security notes: `docs/security.md`. API: `docs/api.md`. Demo script: `docs/demo-runbook.md`.
+
 ## Commands
 
 ```sh
