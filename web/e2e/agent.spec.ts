@@ -26,13 +26,17 @@ const STEPS = JSON.parse(readFileSync(path.join(import.meta.dirname, "fixtures",
   steps: { seq: number; kind: string; payload: unknown; createdAt: string }[];
 };
 
-async function shoot(page: Page, name: string, opts: { fullPage?: boolean; focus?: Locator } = {}) {
+const SIZES = [
+  ["desktop", 1440, 900],
+  ["mobile", 390, 844],
+] as const;
+/** Signing summaries are also checked at 1920 and 1280 (word wrapping in narrow columns). */
+const SUMMARY_SIZES = [...SIZES, ["wide", 1920, 1080], ["laptop", 1280, 800]] as const;
+
+async function shoot(page: Page, name: string, opts: { fullPage?: boolean; focus?: Locator; sizes?: readonly (readonly [string, number, number])[] } = {}) {
   if (!WRITE_SHOTS) return;
   for (const scheme of ["light", "dark"] as const) {
-    for (const [label, width, height] of [
-      ["desktop", 1440, 900],
-      ["mobile", 390, 844],
-    ] as const) {
+    for (const [label, width, height] of opts.sizes ?? SIZES) {
       await page.setViewportSize({ width, height });
       await page.emulateMedia({ colorScheme: scheme, reducedMotion: "reduce" });
       await page.waitForTimeout(200);
@@ -407,11 +411,18 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await expect(closeCard).toContainText("Its vault task is still open on chain. Close it to reclaim the unspent budget.");
   await shoot(page, "task-console-cancelled", { fullPage: false });
   // Close it: one click, then the chain read says closed and the affordance is gone.
-  wallet.signDelayMs = 800;
+  wallet.signDelayMs = WRITE_SHOTS ? 40_000 : 800;
+  // The run is over: an undecided request is decided on the Approvals page.
+  await expect(page.getByTestId("approval-ended")).toContainText("This run has ended. Decide this request on the Approvals page.");
+  await expect(closeCard.getByRole("button", { name: "Close task" })).toBeEnabled(); // after the vault read
   await closeCard.getByRole("button", { name: "Close task" }).click();
   await expect(closeCard.getByRole("button", { name: "Close task" })).toBeDisabled();
+  // The summary is too long for the narrow card: it is shown full-width in the main column.
+  await expect(page.getByTestId("close-summary").getByRole("heading")).toHaveText("You are closing a task.");
+  await expect(closeCard.getByTestId("op-summary")).toHaveCount(0);
+  await shoot(page, "task-console-close-summary", { fullPage: false, focus: page.getByTestId("close-summary"), sizes: SUMMARY_SIZES });
   wallet.signDelayMs = 0;
-  await expect(closeCard.locator('[data-op-state="indexed"]')).toContainText("Task closed. Its unspent budget is free again.", { timeout: 30_000 });
+  await expect(closeCard.locator('[data-op-state="indexed"]')).toContainText("Task closed. Its unspent budget is free again.", { timeout: 90_000 });
   await expect(closeCard.getByRole("button", { name: "Close task" })).toHaveCount(0);
   await expect(page.getByText("The vault task is closed on chain.")).toBeVisible();
   expect(fx.relayed).toContain("fx-close");
@@ -515,7 +526,7 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await page.goto(`/tasks/${FX.taskUuid}`);
   const row = page.getByTestId("payment-needs-approval");
   await expect(row.getByRole("button", { name: "Approve" })).toBeEnabled({ timeout: 20_000 });
-  wallet.signDelayMs = 1500;
+  wallet.signDelayMs = WRITE_SHOTS ? 40_000 : 1500;
   await row.getByRole("button", { name: "Approve" }).click();
   await expect(row.getByRole("button", { name: "Reject" })).toBeDisabled();
   const sum = row.getByTestId("op-summary");
@@ -525,9 +536,10 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   await expect(subject).toContainText("0x90F79bf6EB2c4f870365E785982E1f101E93b906");
   await expect(subject).toContainText("2.68 tUSD8 ($268.00 at the demo rate)");
   await expect(subject).toContainText(FX.prompt);
+  await shoot(page, "task-console-approve-summary", { fullPage: false, focus: sum, sizes: SUMMARY_SIZES });
   wallet.signDelayMs = 0;
   // Indexed: the request left the pending list, the agent has not written `paid` yet.
-  await expect(row.getByTestId("approval-decided")).toContainText("Approved. Waiting for the agent to continue…", { timeout: 30_000 });
+  await expect(row.getByTestId("approval-decided")).toContainText("Approved. Waiting for the agent to continue…", { timeout: 90_000 });
   await expect(row.locator('[data-op-state="indexed"]')).toContainText("Approved. The agent continues.");
   await expect(page.getByTestId("approval-banner")).toHaveCount(0);
   await expect(page.getByText("Paused until you decide on the purchase above")).toHaveCount(0);
@@ -547,6 +559,12 @@ test("fixture mode: draft → sign → live console (blocked, approval, booked) 
   // Approval path: the result has no payment tx hash (only the request tx was known).
   await expect(page.getByTestId("task-result").getByText(/Payment tx/)).toHaveCount(0);
   await expect(page.getByTestId("payment-paid")).toContainText("Aevum Air");
+  // Approval path: the step's tx is the request, never labelled as the payment.
+  await expect(page.getByTestId("payment-paid")).toContainText("Approval request tx");
+  await expect(page.getByTestId("payment-paid")).not.toContainText("Payment tx");
+  // Search tables show airports and local times, the date once.
+  await expect(page.getByTestId("tool-search_flights").nth(1)).toContainText("TPE 08:30 → NRT 12:45");
+  await expect(page.getByTestId("offers-caption").first()).toContainText("Departing 2026-12-20");
   await expect(page.getByTestId("payment-blocked")).toBeVisible();
   // Read top to bottom in the order it happened: blocked → waiting/approved → Paid.
   const rail = page.locator("[data-seq]");
