@@ -3,7 +3,7 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { problemMessage } from "@/lib/api";
 import { explorerTx } from "@/lib/chain";
-import type { OpSummary } from "@/lib/describeOp";
+import { breaksAnywhere, type OpSummary } from "@/lib/describeOp";
 import type { OwnerOpState } from "@/lib/ownerOp";
 import { revertCopy } from "@/lib/revertCopy";
 import { CopyButton, ExternalLink, StatusPill, Tick, cx, type Tone } from "./ui";
@@ -16,7 +16,9 @@ function SummaryLines({ lines }: { lines: OpSummary["lines"] }) {
         <div key={`${l.label}-${i}`} className="contents">
           <dt className="text-xs text-ink-2 sm:pt-0.5">{l.label}</dt>
           <dd className="min-w-0">
-            <span className={cx("text-ink", l.kind === "address" || l.kind === "amount" || l.kind === "text" ? "num break-all" : "")}>{l.value}</span>
+            <span className={cx("text-ink", l.kind === "address" || l.kind === "amount" || l.kind === "text" ? "num" : "", breaksAnywhere(l) ? "break-all" : "break-words")}>
+              {l.value}
+            </span>
             {l.note ? <span className="block text-xs text-ink-2">{l.note}</span> : null}
           </dd>
         </div>
@@ -33,7 +35,7 @@ function SummaryLines({ lines }: { lines: OpSummary["lines"] }) {
  * it as rendered (no separate sr-only text). `focus` scrolls it into view and moves focus to its
  * heading, a real heading element, when it appears.
  */
-function SigningSummary({ summary, focus = false }: { summary: OpSummary; focus?: boolean }) {
+export function SigningSummary({ summary, focus = false }: { summary: OpSummary; focus?: boolean }) {
   const headingRef = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     if (!focus) return;
@@ -66,7 +68,7 @@ function SigningSummary({ summary, focus = false }: { summary: OpSummary; focus?
                 <div key={`${l.label}-${i}`} className="contents">
                   <dt className="text-xs sm:pt-0.5">{l.label}</dt>
                   <dd className="min-w-0">
-                    <span className={cx(l.kind === "time" || l.kind === "sentence" ? "" : "num break-all")}>{l.value}</span>
+                    <span className={cx(l.kind === "time" || l.kind === "sentence" ? "" : "num", breaksAnywhere(l) ? "break-all" : "break-words")}>{l.value}</span>
                     {l.note ? <span className="block text-xs">{l.note}</span> : null}
                   </dd>
                 </div>
@@ -88,13 +90,15 @@ interface Props {
   onRetry?: () => void;
   /** Scroll the signing summary into view and focus its heading (long summaries, e.g. createTask). */
   focusSummary?: boolean;
+  /** The caller renders the signing summary elsewhere (a narrow column): say where it is. */
+  summaryBelow?: boolean;
 }
 
 /**
  * The inline status strip under the control that started an owner operation. Success copy is
  * shown only at `indexed`; `mined` and `mined-not-indexed` are explicit.
  */
-export function OpStatus({ state, success, className, onRetry, focusSummary = false }: Props) {
+export function OpStatus({ state, success, className, onRetry, focusSummary = false, summaryBelow = false }: Props) {
   if (state.state === "idle") return <div aria-live="polite" className={cx("min-h-0", className)} />;
   let tone: Tone = "pending";
   let pill = "";
@@ -106,7 +110,7 @@ export function OpStatus({ state, success, className, onRetry, focusSummary = fa
       break;
     case "signing":
       pill = "Sign in wallet";
-      text = "Check your wallet. Compare it with what you are signing:";
+      text = summaryBelow ? "Check your wallet. Compare it with the signing summary above the timeline." : "Check your wallet. Compare it with what you are signing:";
       break;
     case "relaying":
       pill = "Relaying";
@@ -160,7 +164,7 @@ export function OpStatus({ state, success, className, onRetry, focusSummary = fa
         {busy ? <Tick /> : null}
       </StatusPill>
       <span className={cx(tone === "fail" ? "text-fail" : "text-ink-2")}>{text}</span>
-      {state.state === "signing" ? <SigningSummary summary={state.summary} focus={focusSummary} /> : null}
+      {state.state === "signing" && !summaryBelow ? <SigningSummary summary={state.summary} focus={focusSummary} /> : null}
       {state.state === "error" && state.detail ? (
         // What the verification found, for the curious: never in the main error line.
         <details className="basis-full text-xs text-ink-2" data-testid="op-technical-details">

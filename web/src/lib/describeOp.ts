@@ -235,3 +235,13 @@ export function describeOp(d: DecodedOp, ctx: DescribeContext = {}): OpSummary {
   if (subjectLines) summary.subject = { heading: SUBJECT_HEADING, lines: subjectLines.map(({ note, ...l }) => (note ? { ...l, note } : l)) };
   return summary;
 }
+
+const HEX = /^0x[0-9a-fA-F]+$/;
+
+/**
+ * Only addresses and hex ids/hashes may break at any character (they have no word boundaries);
+ * every other value wraps at word boundaries (prose never breaks mid-word).
+ */
+export function breaksAnywhere(l: Pick<SummaryLine, "kind" | "value"> & Partial<SummaryLine>): boolean {
+  return l.kind === "address" || (l.kind === "text" && HEX.test(l.value));
+}

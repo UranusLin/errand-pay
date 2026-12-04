@@ -225,3 +225,15 @@ describe("id-only ops: what is signed vs what the dashboard says", () => {
     expect(s.lines[0]!.note).toBe('labelled "Airlivee" by the directory');
   });
 });
+
+describe("where a summary value may break (prose never mid-word)", () => {
+  it("addresses and hashes break anywhere; sentences and amounts wrap at words", async () => {
+    const { breaksAnywhere } = await import("./describeOp");
+    expect(breaksAnywhere({ label: "Payee", value: A, kind: "address" })).toBe(true);
+    expect(breaksAnywhere({ label: "Task ID", value: H, kind: "text" })).toBe(true);
+    expect(breaksAnywhere(ID_ONLY_LINE)).toBe(false);
+    expect(breaksAnywhere({ label: "Task", value: "Book an economy flight from Taipei to Tokyo Narita on December 27", kind: "text" })).toBe(false);
+    expect(breaksAnywhere({ label: "Amount", value: "2.68 tUSD8 ($268.00 at the demo rate)", kind: "amount" })).toBe(false);
+    expect(breaksAnywhere({ label: "Booking reference", value: "QX7K2M", kind: "text" })).toBe(false);
+  });
+});
