@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ApiError } from "./api";
-import { MERCHANT_FAILURE, canConfirmOrDispute, createLimiter, escrowLabel, merchantViewOfError, parseMerchantOrder, parseOrders } from "./orders";
+import { MERCHANT_FAILURE, canConfirmOrDispute, createLimiter, escrowLabel, merchantViewOfError, parseMerchantOrder, parseOrders, sortOrders, type Order } from "./orders";
 
 const K = `0x${"5e".repeat(32)}`;
 const M = "0x90F79bf6EB2c4f870365E785982E1f101E93b906";
@@ -47,6 +47,32 @@ describe("order rows", () => {
     expect(merchantViewOfError(problem(404))).toEqual({ kind: "pending" });
     expect(merchantViewOfError(problem(502))).toEqual({ kind: "unreachable" });
     expect(merchantViewOfError(problem(500)).kind).toBe("error");
+  });
+});
+
+describe("sortOrders", () => {
+  const o = (key: string, fulfillBy: number | null): Order => ({
+    orderKey: `0x${key.repeat(32)}`,
+    orderId: "",
+    taskId: "",
+    merchant: M,
+    amount: "1",
+    fulfillBy,
+    status: "created",
+    proofHash: null,
+  });
+
+  it("newest first by fulfillBy, whatever order the API sends (it sorts by order key)", () => {
+    const rows = [o("01", 1000), o("ff", 3000), o("7a", 2000)];
+    expect(sortOrders(rows).map((r) => r.fulfillBy)).toEqual([3000, 2000, 1000]);
+    expect(rows.map((r) => r.fulfillBy)).toEqual([1000, 3000, 2000]); // input untouched
+  });
+
+  it("is stable: ties break on the order key, rows without fulfillBy go last", () => {
+    const rows = [o("bb", null), o("cc", 2000), o("aa", 2000), o("01", null)];
+    const want = [o("aa", 2000), o("cc", 2000), o("01", null), o("bb", null)].map((r) => r.orderKey);
+    expect(sortOrders(rows).map((r) => r.orderKey)).toEqual(want);
+    expect(sortOrders(rows.toReversed()).map((r) => r.orderKey)).toEqual(want);
   });
 });
 

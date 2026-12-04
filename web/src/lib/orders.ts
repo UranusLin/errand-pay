@@ -50,6 +50,24 @@ export function parseOrders(v: unknown): Order[] {
   return out;
 }
 
+/**
+ * Newest first. The API lists orders by order key (a hash), and an order carries no creation
+ * time; `fulfillBy` is the merchant's quote time plus a fixed window, so it rises with each new
+ * order. Orders without it go last; the order key breaks ties so the list never reshuffles.
+ */
+export function sortOrders(orders: readonly Order[]): Order[] {
+  return orders.toSorted((a, b) => {
+    if (a.fulfillBy !== b.fulfillBy) {
+      if (a.fulfillBy === null) return 1;
+      if (b.fulfillBy === null) return -1;
+      return b.fulfillBy - a.fulfillBy;
+    }
+    const ka = a.orderKey.toLowerCase();
+    const kb = b.orderKey.toLowerCase();
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+}
+
 /** Escrow (on-chain) status, in our words. */
 export const ESCROW_LABEL: Record<string, { label: string; tone: "pending" | "mined" | "ok" | "fail" | "neutral" }> = {
   created: { label: "Paid into escrow", tone: "mined" },

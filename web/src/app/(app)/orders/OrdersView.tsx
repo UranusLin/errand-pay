@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState, ListError, PageHeader, RowsSkeleton } from "@/components/agent/bits";
 import { OrderRow } from "@/components/agent/OrderRow";
 import { useOrders } from "@/lib/agentQueries";
+import { sortOrders } from "@/lib/orders";
 import { useDemoRate, useKnownMerchants } from "@/lib/queries";
 
 export function OrdersView() {
@@ -33,7 +34,7 @@ export function OrdersView() {
     const t = setTimeout(() => setFaded(hash), 2500);
     return () => clearTimeout(t);
   }, [hash, hasData]);
-  const rows = (orders.data ?? []).toReversed();
+  const rows = useMemo(() => sortOrders(orders.data ?? []), [orders.data]);
   return (
     <div>
       <PageHeader title="Orders" lede="What your agents bought, held in escrow until the merchant delivers and you (or the window) release it." />
