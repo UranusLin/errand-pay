@@ -5,7 +5,7 @@ import { useEffect, useReducer, useRef, useState } from "react";
 import { ApiError, apiFetch, problemKind } from "./api";
 import { isTerminal, parseTask, parseTaskList, type AgentTask } from "./agent";
 import { parseApprovals } from "./approvals";
-import { createLimiter, merchantViewOfError, parseMerchantOrder, parseOrders, type MerchantView, type Order } from "./orders";
+import { createLimiter, merchantPollMs, merchantViewOfError, parseMerchantOrder, parseOrders, type MerchantView, type Order } from "./orders";
 import { markSignedOut, probeSession } from "./session";
 import { POLL_FALLBACK, createStepStream, pollFallback, reconnectAfterEnd, type EventSourceCtor, type StreamState } from "./sse";
 import { initialTimeline, parseStep, timelineReducer, type RawStep } from "./timeline";
@@ -135,7 +135,7 @@ export function useMerchantOrder(order: Order, visible: boolean) {
     enabled: visible,
     queryFn: ({ signal }) =>
       merchantLimit(async () => {
-        if (signal.aborted) return { kind: "pending" } as MerchantView;
+        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
         try {
           return parseMerchantOrder(await apiFetch<unknown>(`/api/v1/agent/orders/${encodeURIComponent(order.orderKey)}`, { signal }));
         } catch (e) {
@@ -145,11 +145,8 @@ export function useMerchantOrder(order: Order, visible: boolean) {
       }),
     retry: false,
     staleTime: 10_000,
-    refetchInterval: (q) => {
-      const d = q.state.data;
-      if (d?.kind === "ok" && ["released", "cancelled", "refunded", "expired"].includes(d.status)) return false;
-      return 20_000;
-    },
+    // Fast while the merchant's answer is awaited (right after a payment), then slow, then never.
+    refetchInterval: (q) => merchantPollMs(q.state.data, order, Date.now() / 1000),
   });
 }
 

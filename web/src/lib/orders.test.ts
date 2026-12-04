@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ApiError } from "./api";
-import { MERCHANT_FAILURE, canConfirmOrDispute, createLimiter, escrowLabel, merchantViewOfError, parseMerchantOrder, parseOrders } from "./orders";
+import { MERCHANT_FAILURE, canConfirmOrDispute, createLimiter, escrowLabel, merchantAwaited, merchantPollMs, merchantViewOfError, noMerchantRecordNote, parseMerchantOrder, parseOrders, sortOrders, type Order } from "./orders";
 
 const K = `0x${"5e".repeat(32)}`;
 const M = "0x90F79bf6EB2c4f870365E785982E1f101E93b906";
@@ -43,10 +43,81 @@ describe("order rows", () => {
     }
   });
 
-  it("404 → pending at the merchant, 502 → unreachable, other → error (never the upstream text)", () => {
-    expect(merchantViewOfError(problem(404))).toEqual({ kind: "pending" });
+  it("404 → no merchant record, 502 → unreachable, other → error (never the upstream text)", () => {
+    expect(merchantViewOfError(problem(404))).toEqual({ kind: "missing" });
     expect(merchantViewOfError(problem(502))).toEqual({ kind: "unreachable" });
     expect(merchantViewOfError(problem(500)).kind).toBe("error");
+  });
+});
+
+describe("sortOrders", () => {
+  const o = (key: string, fulfillBy: number | null): Order => ({
+    orderKey: `0x${key.repeat(32)}`,
+    orderId: "",
+    taskId: "",
+    merchant: M,
+    amount: "1",
+    fulfillBy,
+    status: "created",
+    proofHash: null,
+  });
+
+  it("newest first by fulfillBy, whatever order the API sends (it sorts by order key)", () => {
+    const rows = [o("01", 1000), o("ff", 3000), o("7a", 2000)];
+    expect(sortOrders(rows).map((r) => r.fulfillBy)).toEqual([3000, 2000, 1000]);
+    expect(rows.map((r) => r.fulfillBy)).toEqual([1000, 3000, 2000]); // input untouched
+  });
+
+  it("is stable: ties break on the order key, rows without fulfillBy go last", () => {
+    const rows = [o("bb", null), o("cc", 2000), o("aa", 2000), o("01", null)];
+    const want = [o("aa", 2000), o("cc", 2000), o("01", null), o("bb", null)].map((r) => r.orderKey);
+    expect(sortOrders(rows).map((r) => r.orderKey)).toEqual(want);
+    expect(sortOrders(rows.toReversed()).map((r) => r.orderKey)).toEqual(want);
+  });
+});
+
+describe("merchant column: awaited, polling and no record", () => {
+  const NOW = 1_000_000;
+  const paid = { status: "created", fulfillBy: NOW + 1800 };
+  const missing = { kind: "missing" } as const;
+  const ok = (status: string, bookingReference = "") => parseMerchantOrder({ status, bookingReference });
+
+  it("right after a payment the merchant's answer is awaited and polled every 5 s", () => {
+    for (const v of [undefined, missing, ok("quoted"), ok("funded"), ok("booking")]) {
+      expect(merchantAwaited(v, paid, NOW)).toBe(true);
+      expect(merchantPollMs(v, paid, NOW)).toBe(5000);
+    }
+  });
+
+  it("stops awaiting once the booking reference arrives, the escrow moves on, or fulfillBy passes", () => {
+    expect(merchantAwaited(ok("booking", "ABC123"), paid, NOW)).toBe(false);
+    expect(merchantPollMs(ok("booking", "ABC123"), paid, NOW)).toBe(20_000);
+    expect(merchantAwaited(ok("cancelling"), paid, NOW)).toBe(false);
+    expect(merchantAwaited(missing, paid, NOW + 1800)).toBe(false);
+    for (const status of ["fulfilled", "released", "disputed", "refunded", "unknown"]) expect(merchantAwaited(missing, { status, fulfillBy: NOW + 1800 }, NOW)).toBe(false);
+    expect(merchantAwaited(missing, { status: "created", fulfillBy: null }, NOW)).toBe(false); // no deadline: never wait forever
+  });
+
+  it("keeps waiting for the reference when the escrow moves on before the merchant's answer does", () => {
+    expect(merchantAwaited(ok("funded"), { status: "fulfilled", fulfillBy: NOW + 1800 }, NOW)).toBe(true);
+    expect(merchantPollMs(ok("booking"), { status: "fulfilled", fulfillBy: NOW + 1800 }, NOW)).toBe(5000);
+    expect(merchantAwaited(ok("funded"), { status: "fulfilled", fulfillBy: NOW + 1800 }, NOW + 1800)).toBe(false);
+  });
+
+  it("never polls again once the merchant is final or has no record of a settled order", () => {
+    for (const s of ["released", "cancelled", "refunded", "expired"]) expect(merchantPollMs(ok(s, "ABC123"), { status: "released", fulfillBy: NOW }, NOW)).toBe(false);
+    expect(merchantPollMs(missing, { status: "released", fulfillBy: NOW - 60 }, NOW)).toBe(false);
+    expect(merchantPollMs(missing, paid, NOW + 1800)).toBe(false);
+    expect(merchantPollMs({ kind: "unreachable" }, paid, NOW + 1800)).toBe(20_000);
+  });
+
+  it("with no merchant record the column shows the on-chain escrow state, never 'pending'", () => {
+    expect(noMerchantRecordNote({ status: "released" }, NOW)).toBe("On chain: Released to the merchant");
+    expect(noMerchantRecordNote({ status: "refunded" }, NOW)).toBe("On chain: Refunded to your vault");
+    expect(noMerchantRecordNote({ status: "fulfilled", disputeWindowEndsAt: NOW + 60 }, NOW)).toBe("On chain: Delivered: confirm or dispute");
+    expect(noMerchantRecordNote({ status: "fulfilled", disputeWindowEndsAt: NOW - 60 }, NOW)).toBe("On chain: Delivered");
+    expect(noMerchantRecordNote({ status: "unknown" }, NOW)).toBeNull();
+    expect(noMerchantRecordNote({ status: "constructor" }, NOW)).toBeNull();
   });
 });
 
