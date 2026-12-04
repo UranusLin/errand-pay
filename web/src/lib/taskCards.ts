@@ -64,3 +64,12 @@ export function chainTaskCard(
   const note = t.chainTaskNote ?? items.some((i) => i.type === "status" && i.lines.some((l) => l.event === "chain_task_open"));
   return note ? "orphan" : "close-ended";
 }
+
+/**
+ * Scroll the booking card into view when the run reaches `succeeded` while the page was showing
+ * it live and the user was following the tail of the timeline (never when they scrolled away,
+ * and never for a task opened already finished).
+ */
+export function revealResult(p: { prev: AgentStatus | null; status: AgentStatus; followingTail: boolean }): boolean {
+  return p.status === "succeeded" && p.prev !== null && p.prev !== "succeeded" && !["failed", "cancelled", "expired"].includes(p.prev) && p.followingTail;
+}

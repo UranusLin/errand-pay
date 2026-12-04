@@ -1,13 +1,13 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useQueries } from "@tanstack/react-query";
 import { useQueryClient } from "@tanstack/react-query";
 import { ListError, PrimaryLink, TaskStatusPill, formatWhen } from "@/components/agent/bits";
 import { StepTimeline } from "@/components/agent/StepTimeline";
 import { TaskMeter } from "@/components/agent/TaskMeter";
-import { OpStatus } from "@/components/OpStatus";
+import { OpStatus, SigningSummary } from "@/components/OpStatus";
 import { Button, Card, CopyButton, ErrorPanel, ExternalLink, Skeleton, Tick, cx } from "@/components/ui";
 import { consoleMode, constraintsLine, countdown, effectiveStatus, isTaskUuid, isTerminal, type AgentTask } from "@/lib/agent";
 import {
@@ -24,10 +24,11 @@ import { apiFetch, errorMessage } from "@/lib/api";
 import { baseToUsd, formatToken, formatUsd } from "@/lib/amount";
 import { explorerTx } from "@/lib/chain";
 import type { SummaryLine } from "@/lib/describeOp";
-import { useDemoRate } from "@/lib/queries";
+import { useDemoRate, useVault } from "@/lib/queries";
 import type { Approval } from "@/lib/approvals";
 import { buildTimeline, finalPaymentRef, pendingApprovals, type PaymentItem } from "@/lib/timeline";
-import { chainTaskCard, failurePayment, resultPrice, type ChainTaskCard, type FailurePayment } from "@/lib/taskCards";
+import { chainTaskCard, failurePayment, resultPrice, revealResult, type ChainTaskCard, type FailurePayment } from "@/lib/taskCards";
+import { vaultGate } from "@/lib/vaultGate";
 import { signedTasks } from "@/lib/signedTasks";
 import { useSessionOwner } from "@/lib/session";
 import { useOwnerOp } from "@/lib/useOwnerOp";
@@ -176,7 +177,19 @@ type CloseOp = ReturnType<typeof useOwnerOp>;
  * Close the vault task. The op lives in the console (not here) so its outcome stays on screen
  * after the chain read reports the task closed and the button itself is gone.
  */
-function CloseTask({ op, run, kind }: { op: CloseOp; run: () => void; kind: ChainTaskCard }) {
+function CloseTask({
+  op,
+  run,
+  kind,
+  gate,
+  summaryBelow = false,
+}: {
+  op: CloseOp;
+  run: () => void;
+  kind: ChainTaskCard;
+  gate: { ready: boolean; note: string | null };
+  summaryBelow?: boolean;
+}) {
   const st = op.state.state;
   // One click: disabled while signing/relaying, and once it is on chain (until the read catches up).
   const done = st === "mined-not-indexed" || st === "indexed";
@@ -194,11 +207,18 @@ function CloseTask({ op, run, kind }: { op: CloseOp; run: () => void; kind: Chai
         </>
       ) : null}
       {kind ? (
-        <Button variant="secondary" className="mt-3" busy={op.busy} disabled={done} onClick={run}>
-          Close task
-        </Button>
+        <>
+          <Button variant="secondary" className="mt-3" busy={op.busy} disabled={done || !gate.ready} onClick={run}>
+            Close task
+          </Button>
+          {!gate.ready && gate.note ? (
+            <p className="mt-1.5 text-xs text-ink-2" data-testid="close-vault-gate">
+              {gate.note}
+            </p>
+          ) : null}
+        </>
       ) : null}
-      <OpStatus state={op.state} success="Task closed. Its unspent budget is free again." onRetry={run} />
+      <OpStatus state={op.state} success="Task closed. Its unspent budget is free again." onRetry={run} summaryBelow={summaryBelow} />
     </div>
   );
 }
@@ -263,6 +283,29 @@ function Console({ id }: { id: string }) {
   const [lastCard, setLastCard] = useState<ChainTaskCard>(null);
   if (card && card !== lastCard) setLastCard(card);
   const shownCard = card ?? (closeOp.state.state !== "idle" ? lastCard : null);
+  // A page opened directly may not have read the vault yet: Close waits for it.
+  const gate = vaultGate(useVault());
+
+  // Following the live tail when the run is booked → bring the result card into view.
+  const resultRef = useRef<HTMLDivElement>(null);
+  const followingTail = useRef(false);
+  useEffect(() => {
+    const onScroll = () => {
+      const d = document.documentElement;
+      followingTail.current = window.scrollY + window.innerHeight >= d.scrollHeight - 320;
+    };
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+  const prevStatus = useRef(status);
+  useEffect(() => {
+    const prev = prevStatus.current;
+    prevStatus.current = status;
+    if (!status || !revealResult({ prev, status, followingTail: followingTail.current })) return;
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    resultRef.current?.scrollIntoView({ block: "start", behavior: reduce ? "auto" : "smooth" });
+  }, [status]);
 
   if (task.isPending) return <ConsoleSkeleton />;
   if (task.isError || !t || !status) return <ListError error={task.error} onRetry={() => task.refetch()} />;
@@ -337,7 +380,7 @@ function Console({ id }: { id: string }) {
           </p>
           <p className="mt-1 text-sm text-ink-2">It was created on chain after it ended here, so no agent will run it and its budget stays reserved until you close it.</p>
           <div className="mt-4">
-            <CloseTask op={closeOp} run={runClose} kind={card} />
+            <CloseTask op={closeOp} run={runClose} kind={card} gate={gate} />
           </div>
         </section>
       ) : null}
@@ -410,17 +453,27 @@ function Console({ id }: { id: string }) {
         </div>
       ) : null}
 
+      {/* Mobile order: outcome (result / failure / close summary), then the aside, then the
+          timeline. Desktop: outcome and timeline in the left column, the aside on the right. */}
       <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_20rem] lg:items-start">
-        <div className="order-2 min-w-0 lg:order-1">
-          {status === "succeeded" ? (
-            <div className="mb-8">
-              <ResultCard t={t} rate={rate} paidBase={paid?.amountBaseUnits ?? null} />
-            </div>
-          ) : terminal ? (
-            <div className="mb-8">
+        {closeOp.state.state === "signing" && shownCard !== "orphan" || terminal ? (
+          <div className="min-w-0 space-y-8 lg:col-start-1 lg:row-start-1">
+            {/* The aside is too narrow for a signing summary: the Close card's is shown here. */}
+            {closeOp.state.state === "signing" && shownCard !== "orphan" ? (
+              <div data-testid="close-summary">
+                <SigningSummary summary={closeOp.state.summary} focus />
+              </div>
+            ) : null}
+            {status === "succeeded" ? (
+              <div ref={resultRef} className="scroll-mt-6">
+                <ResultCard t={t} rate={rate} paidBase={paid?.amountBaseUnits ?? null} />
+              </div>
+            ) : terminal ? (
               <FailureCard t={t} status={status} payment={failurePayment(ref, t.failure)} />
-            </div>
-          ) : null}
+            ) : null}
+          </div>
+        ) : null}
+        <div className="order-last min-w-0 lg:order-none lg:col-start-1">
           {mode === "unknown" || mode === "not-started" || mode === "not-signed-here" ? null : (
             <>
           <h2 className="label mb-4">What the agent did</h2>
@@ -459,7 +512,7 @@ function Console({ id }: { id: string }) {
           )}
         </div>
 
-        <aside className="order-1 space-y-6 lg:sticky lg:top-6 lg:order-2">
+        <aside className="space-y-6 lg:sticky lg:top-6 lg:col-start-2 lg:row-span-2 lg:row-start-1">
           {mode === "unknown" || mode === "not-started" || mode === "not-signed-here" ? null : (
           <Card label="Task budget">
             {!t.taskId ? (
@@ -479,7 +532,7 @@ function Console({ id }: { id: string }) {
           )}
           {shownCard === "close-ended" || shownCard === "close-succeeded" ? (
             <Card>
-              <CloseTask op={closeOp} run={runClose} kind={card} />
+              <CloseTask op={closeOp} run={runClose} kind={card} gate={gate} summaryBelow />
             </Card>
           ) : null}
           {c && !chainOpen ? <p className="text-xs text-ink-2">The vault task is {c.status === "revoked" ? "revoked" : "closed"} on chain.</p> : null}

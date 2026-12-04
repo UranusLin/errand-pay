@@ -128,3 +128,15 @@ describe("close card / orphan note (W1, W2, C2)", () => {
     expect(task({}).chainTaskNote).toBeUndefined();
   });
 });
+
+describe("reveal the result when the run finishes under the user's eyes", () => {
+  it("only on the live → succeeded transition, and only when the user was following the tail", async () => {
+    const { revealResult } = await import("./taskCards");
+    expect(revealResult({ prev: "running", status: "succeeded", followingTail: true })).toBe(true);
+    expect(revealResult({ prev: "waiting_approval", status: "succeeded", followingTail: true })).toBe(true);
+    expect(revealResult({ prev: "running", status: "succeeded", followingTail: false })).toBe(false); // scrolled away
+    expect(revealResult({ prev: "succeeded", status: "succeeded", followingTail: true })).toBe(false); // opened finished
+    expect(revealResult({ prev: null, status: "succeeded", followingTail: true })).toBe(false);
+    expect(revealResult({ prev: "running", status: "failed", followingTail: true })).toBe(false);
+  });
+});
