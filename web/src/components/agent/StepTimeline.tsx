@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { formatDual, formatToken, formatUnits } from "@/lib/amount";
 import { explorerTx } from "@/lib/chain";
 import { blockedCopy } from "@/lib/revertCopy";
@@ -9,6 +9,7 @@ import { offerTimes, offersDate, stepErrorCopy, toolErrorCopy, type PaymentItem,
 import { merchantStatusLabel } from "@/lib/orders";
 import { lookupCopy } from "@/lib/copy";
 import { approvalMatchesPayment, type Approval } from "@/lib/approvals";
+import { approvalTxs, paidTxLinks } from "@/lib/approvalTxs";
 import { ApprovalDecision } from "./ApprovalDecision";
 import { ExternalLink, StatusPill, Tick, cx } from "../ui";
 
@@ -230,6 +231,22 @@ function TxLink({ hash, label = "Transaction" }: { hash: string | null; label?: 
   );
 }
 
+/** On the approval path the owner's approve tx moved the money; the step's tx is the request. */
+function PaidTxLinks({ p, chainTaskId }: { p: PaymentItem; chainTaskId: string | null }) {
+  const approveTx = useSyncExternalStore(
+    approvalTxs.subscribe,
+    () => (chainTaskId && p.approvalId ? approvalTxs.get(chainTaskId, p.approvalId) : null),
+    () => null,
+  );
+  return (
+    <>
+      {paidTxLinks(p, approveTx).map((l) => (
+        <TxLink key={l.label} hash={l.hash} label={l.label} />
+      ))}
+    </>
+  );
+}
+
 function PaymentRow({
   p,
   approval,
@@ -237,7 +254,9 @@ function PaymentRow({
   rate,
   prompt,
   chainTaskId,
+  ended = false,
 }: {
+  ended?: boolean;
   p: PaymentItem;
   approval: Approval | undefined;
   stillPending: boolean | undefined;
@@ -283,7 +302,14 @@ function PaymentRow({
             <MerchantLine p={p} />
             {p.display ? <p className="num mt-1 text-base font-medium text-ink">{p.display}</p> : null}
             <div className="mt-3">
-              {approval && !chainTaskId ? (
+              {ended ? (
+                <p className="text-sm text-ink" data-testid="approval-ended">
+                  This run has ended.{" "}
+                  <Link href="/approvals" className="font-semibold underline underline-offset-4">
+                    Decide this request on the Approvals page.
+                  </Link>
+                </p>
+              ) : approval && !chainTaskId ? (
                 <p className="text-sm text-ink-2" data-testid="approval-checking">
                   Checking this approval…
                 </p>
@@ -297,7 +323,9 @@ function PaymentRow({
               ) : approval ? (
                 <ApprovalDecision approval={approval} stillPending={stillPending} merchantName={p.merchant} rate={rate} prompt={prompt} />
               ) : (
-                <p className="text-sm text-ink-2">Waiting for the indexer to list this request…</p>
+                <p className="flex items-center gap-2 text-sm text-ink-2" data-testid="approval-preparing">
+                  <Tick /> Preparing your approval request…
+                </p>
               )}
             </div>
           </div>
@@ -323,7 +351,7 @@ function PaymentRow({
                   View the order
                 </Link>
               ) : null}
-              <TxLink hash={p.txHash} />
+              <PaidTxLinks p={p} chainTaskId={chainTaskId} />
             </div>
           </div>
         </Rail>
@@ -411,7 +439,7 @@ function Item({ it, ctx }: { it: TimelineItem; ctx: TimelineContext }) {
     case "payment": {
       const approval = it.approvalId ? (ctx.approvals?.get(it.approvalId) ?? ctx.known?.get(it.approvalId)) : undefined;
       const stillPending = ctx.approvals === undefined || !it.approvalId ? undefined : ctx.approvals.has(it.approvalId);
-      return <PaymentRow p={it} approval={approval} stillPending={stillPending} rate={ctx.rate} prompt={ctx.prompt} chainTaskId={ctx.chainTaskId} />;
+      return <PaymentRow p={it} approval={approval} stillPending={stillPending} rate={ctx.rate} prompt={ctx.prompt} chainTaskId={ctx.chainTaskId} ended={ctx.ended ?? false} />;
     }
     case "error":
       return (

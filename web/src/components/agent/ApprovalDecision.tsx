@@ -3,6 +3,7 @@
 import { useEffect, useReducer } from "react";
 import { problemMessage } from "@/lib/api";
 import { APPROVALS_ALL_KEY, APPROVALS_PENDING_KEY, AGENT_TASKS_KEY, ORDERS_KEY } from "@/lib/agentQueries";
+import { approvalTxs } from "@/lib/approvalTxs";
 import { approvalSubject, cardDisabled, cardReducer, initialCard, type Approval, type CardOp } from "@/lib/approvals";
 import { revertCopy } from "@/lib/revertCopy";
 import type { OwnerOpState } from "@/lib/ownerOp";
@@ -72,6 +73,8 @@ export function ApprovalDecision({
       subject: approvalSubject(approval as Approval, { merchantName, rate, prompt }),
       names: merchantName ? { [approval.merchant.toLowerCase()]: merchantName } : undefined,
     });
+    // The approve tx is the one that moves the money: the paid row links it (this session only).
+    if (which === "approve" && "txHash" in out && out.txHash) approvalTxs.record(approval.taskId, approval.id, out.txHash);
     dispatch({ type: "settled", outcome: out.state, message: failMessage(out), now: Date.now() });
   };
 
