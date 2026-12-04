@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import { createWalletClient, http, parseAbi, type Hex } from "viem";
@@ -114,6 +114,11 @@ test("connect → sign in → create vault → rules → payee → reload, witho
     };
   });
   console.log(`[sse-proof] ${JSON.stringify(sse)}`);
+  // Manual proof only (never set in CI): hand the throwaway local session to curl.
+  if (process.env.E2E_SSE_COOKIE_FILE) {
+    const cookies = await page.context().cookies();
+    writeFileSync(process.env.E2E_SSE_COOKIE_FILE, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
+  }
   expect(sse.status).toBe(200);
   expect(sse.contentType).toMatch(/^text\/event-stream/);
   expect(sse.contentEncoding).toBeNull();
