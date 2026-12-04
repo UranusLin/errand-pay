@@ -52,7 +52,9 @@ services:
       - pgdata:/var/lib/postgresql/data
       - ./postgres/init-databases.sh:/docker-entrypoint-initdb.d/10-init-databases.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d errand && psql -U \"$${POSTGRES_USER}\" -d errand_air -c 'select 1' >/dev/null"]
+      # TCP (-h 127.0.0.1): during first initialisation the image runs a temporary
+      # server on the unix socket only, which must not count as healthy.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d errand && psql -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d errand_air -c 'select 1' >/dev/null"]
       interval: 5s
       timeout: 5s
       retries: 20
