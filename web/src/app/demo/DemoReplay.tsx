@@ -50,6 +50,7 @@ export function DemoReplay() {
   }, [shown]);
 
   const play = useCallback(() => {
+    started.current = true; // a manual start also counts: scrolling into view later must not restart it
     // Keep the box's full height while it refills, so nothing below it jumps.
     const h = box.current?.offsetHeight;
     setReserve((r) => (h ? Math.max(h, r ?? 0) : r));
@@ -67,7 +68,7 @@ export function DemoReplay() {
   // Start once, when the replay first scrolls into view (never under reduced motion).
   useEffect(() => {
     const el = box.current;
-    if (!el || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (!el || typeof IntersectionObserver === "undefined" || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     const io = new IntersectionObserver(
       (entries) => {
         if (started.current || !entries.some((e) => e.isIntersecting)) return;
@@ -75,7 +76,9 @@ export function DemoReplay() {
         io.disconnect();
         play();
       },
-      { threshold: 0.2 },
+      // The box is taller than a phone screen, so a visible fraction would never be reached there:
+      // start when its top edge is 30% of the way up the viewport.
+      { threshold: 0, rootMargin: "0px 0px -30% 0px" },
     );
     io.observe(el);
     return () => io.disconnect();
@@ -98,8 +101,8 @@ export function DemoReplay() {
   return (
     <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_20rem] lg:gap-10">
       <div className="min-w-0">
-        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-rule pb-4">
-          <p className="text-sm text-ink-2" aria-live="polite">
+        <div className="mb-5 flex min-h-14 flex-wrap items-center justify-between gap-3 border-b border-rule pb-4">
+          <p className="text-sm text-ink-2">
             {active ? (
               <span className="inline-flex items-center gap-2">
                 <StatusPill tone="pending">
@@ -111,7 +114,7 @@ export function DemoReplay() {
               </span>
             ) : (
               <span>
-                All {STEPS.length} recorded steps · <span className="num">{TOTAL_S} s</span> from start to booked
+                All {STEPS.length} recorded steps · <span className="num">{TOTAL_S} s</span> from start to finish
               </span>
             )}
           </p>

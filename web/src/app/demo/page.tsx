@@ -64,8 +64,8 @@ export default function DemoPage() {
                 Watch a real errand. <em className="text-leash">No wallet needed.</em>
               </h1>
               <p className="mt-6 border-l-2 border-ink pl-4 text-lg text-ink" data-testid="honest-label">
-                This is a replay of a real run, recorded on {DEMO_RUN.recordedOn} on the Aevum testnet. Nothing on this page is
-                simulated: every transaction links to the explorer.
+                This is a replay of a real run, recorded on {DEMO_RUN.recordedOn} on the Aevum testnet. The steps play back a little
+                faster than they happened. Every transaction links to the explorer.
               </p>
             </div>
           </div>
