@@ -2,6 +2,8 @@
 
 Send your AI on errands — not with your wallet.
 
+**No wallet needed:** https://errand-pay.vercel.app/demo is a replay of a real testnet run with explorer links.
+
 **Live demo:** https://errand-pay.vercel.app (QDay Aevum testnet, test tokens only). You need a browser wallet on chain 44005 with a little tQDAY and tUSD8 from the [QDay faucet](https://faucet.qday.info). The demo runs with small daily caps; if it says the agent is busy, try again later or run it yourself with Docker (below).
 
 Errand is an agent-payment platform on QDay Aevum testnet (chainId 44005): agents pay for work with scoped, signed authorizations instead of holding a wallet. Solidity contracts live in `contracts/` (Foundry, Solidity 0.8.28, EVM `shanghai`).

@@ -24,6 +24,16 @@ export function dual(usd: string, base: string, rate: string | null): string {
 
 type Route = { origin: string; destination: string } | null;
 
+/** A fixed locale and time zone for clock times (server-rendered pages); default: the device's. */
+export type Clock = { locale: string; timeZone: string } | null;
+
+function clockTime(iso: string, clock: Clock): string {
+  const opts: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit" };
+  return clock
+    ? new Date(iso).toLocaleTimeString(clock.locale, { ...opts, timeZone: clock.timeZone, timeZoneName: "short" })
+    : new Date(iso).toLocaleTimeString(undefined, opts);
+}
+
 /** The timeline's left rail: seq number in mono, hairline down the page. */
 function Rail({ seq, children, tone = "quiet", className, id }: { seq: number; children: ReactNode; tone?: "quiet" | "loud"; className?: string; id?: string }) {
   return (
@@ -94,7 +104,7 @@ const TOOL_TITLE: Record<string, (m: string) => string> = {
   pay: () => "Tried to pay",
 };
 
-function ToolCard({ t, rate, route }: { t: ToolItem; rate: string | null; route: Route }) {
+function ToolCard({ t, rate, route, clock }: { t: ToolItem; rate: string | null; route: Route; clock: Clock }) {
   const merchant = (t.view.tool === "search_flights" || t.view.tool === "get_quote" ? t.view.merchant : "") || t.merchantArg;
   const title = lookupCopy(TOOL_TITLE, t.name, () => "Used a tool")(merchant);
   return (
@@ -111,13 +121,13 @@ function ToolCard({ t, rate, route }: { t: ToolItem; rate: string | null; route:
           ) : null}
         </div>
         {!t.ok && !t.pending ? <p className="border-t border-rule px-3 py-2 text-sm text-ink">{toolErrorCopy(t.code)}</p> : null}
-        {t.ok && !t.pending ? <ToolBody t={t} rate={rate} route={route} /> : null}
+        {t.ok && !t.pending ? <ToolBody t={t} rate={rate} route={route} clock={clock} /> : null}
       </div>
     </Rail>
   );
 }
 
-function ToolBody({ t, rate, route }: { t: ToolItem; rate: string | null; route: Route }) {
+function ToolBody({ t, rate, route, clock }: { t: ToolItem; rate: string | null; route: Route; clock: Clock }) {
   const v = t.view;
   switch (v.tool) {
     case "search_flights":
@@ -175,7 +185,7 @@ function ToolBody({ t, rate, route }: { t: ToolItem; rate: string | null; route:
         <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 border-t border-rule px-3 py-2 text-sm">
           <span className="num text-ink">{dual(v.priceUsd, v.amount, rate)}</span>
           <span className="text-xs text-ink-2">
-            {v.expiresAt ? `valid until ${new Date(v.expiresAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}` : ""}
+            {v.expiresAt ? `valid until ${clockTime(v.expiresAt, clock)}` : ""}
             {v.needsApproval ? " · above your auto-approve limit: needs your approval" : ""}
           </span>
         </div>
@@ -255,8 +265,10 @@ function PaymentRow({
   prompt,
   chainTaskId,
   ended = false,
+  orderLinks = true,
 }: {
   ended?: boolean;
+  orderLinks?: boolean;
   p: PaymentItem;
   approval: Approval | undefined;
   stillPending: boolean | undefined;
@@ -346,7 +358,7 @@ function PaymentRow({
               {p.history.includes("needs_approval") ? "You approved it. " : ""}The escrow holds it until the booking is confirmed.
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
-              {p.orderKey ? (
+              {p.orderKey && orderLinks ? (
                 <Link href={`/orders#order-${p.orderKey}`} className="font-medium text-ink underline underline-offset-4">
                   View the order
                 </Link>
@@ -426,6 +438,10 @@ export interface TimelineContext {
   route?: { origin: string; destination: string } | null;
   /** The run is over: an undecided approval is decided on the Approvals page. */
   ended?: boolean;
+  /** Link paid rows to the signed-in Orders page (default true; off for the public replay). */
+  orderLinks?: boolean;
+  /** Fixed locale and time zone for clock times (default: the device's). */
+  clock?: Clock;
 }
 
 function Item({ it, ctx }: { it: TimelineItem; ctx: TimelineContext }) {
@@ -435,11 +451,11 @@ function Item({ it, ctx }: { it: TimelineItem; ctx: TimelineContext }) {
     case "thought":
       return <Thought seq={it.seq} text={it.text} />;
     case "tool":
-      return <ToolCard t={it} rate={ctx.rate} route={ctx.route ?? null} />;
+      return <ToolCard t={it} rate={ctx.rate} route={ctx.route ?? null} clock={ctx.clock ?? null} />;
     case "payment": {
       const approval = it.approvalId ? (ctx.approvals?.get(it.approvalId) ?? ctx.known?.get(it.approvalId)) : undefined;
       const stillPending = ctx.approvals === undefined || !it.approvalId ? undefined : ctx.approvals.has(it.approvalId);
-      return <PaymentRow p={it} approval={approval} stillPending={stillPending} rate={ctx.rate} prompt={ctx.prompt} chainTaskId={ctx.chainTaskId} ended={ctx.ended ?? false} />;
+      return <PaymentRow p={it} approval={approval} stillPending={stillPending} rate={ctx.rate} prompt={ctx.prompt} chainTaskId={ctx.chainTaskId} ended={ctx.ended ?? false} orderLinks={ctx.orderLinks ?? true} />;
     }
     case "error":
       return (
@@ -454,7 +470,8 @@ function Item({ it, ctx }: { it: TimelineItem; ctx: TimelineContext }) {
 
 /**
  * The run as a ledger: one numbered line per stored step. Follows new activity unless the
- * owner scrolled up; then a "New activity" pill brings them back.
+ * owner scrolled up; then a "New activity" pill brings them back. `follow={false}` turns both
+ * off (the public replay must not move the page).
  */
 export function StepTimeline({
   items,
@@ -462,12 +479,14 @@ export function StepTimeline({
   live,
   lastSeq,
   waitingForOwner = false,
+  follow = true,
 }: {
   items: TimelineItem[];
   ctx: TimelineContext;
   live: boolean;
   lastSeq: number;
   waitingForOwner?: boolean;
+  follow?: boolean;
 }) {
   const endRef = useRef<HTMLDivElement>(null);
   const following = useRef(true);
@@ -490,11 +509,11 @@ export function StepTimeline({
     if (lastSeq <= seen.current) return;
     const first = seen.current === 0;
     seen.current = lastSeq;
-    if (first || !live) return;
+    if (first || !live || !follow) return;
     if (following.current) {
       endRef.current?.scrollIntoView({ block: "end", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
     } else setUnseen(true);
-  }, [lastSeq, live]);
+  }, [lastSeq, live, follow]);
 
   return (
     <div>

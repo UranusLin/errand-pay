@@ -61,6 +61,13 @@ export default function Landing() {
               </p>
               <div className="mt-8 flex flex-wrap items-center gap-4">
                 <LandingConnect />
+                <Link
+                  href="/demo"
+                  className="inline-flex min-h-11 items-center rounded-md border border-control bg-sheet px-5 text-sm font-semibold text-ink hover:bg-sunk"
+                  data-testid="landing-demo"
+                >
+                  Watch a real run, no wallet needed
+                </Link>
                 <Link href="#how" className="text-sm font-semibold text-ink underline underline-offset-4">
                   How it works
                 </Link>
